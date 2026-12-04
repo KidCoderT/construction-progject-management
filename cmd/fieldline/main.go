@@ -1,0 +1,277 @@
+// Command fieldline runs the Fieldline server and its admin tasks.
+package main
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/term"
+
+	"fieldline/internal/api"
+	"fieldline/internal/db"
+	"fieldline/internal/store"
+	"fieldline/web"
+)
+
+const usage = `Usage: fieldline <command>
+
+  serve                                       Run the web server (default)
+  migrate                                     Apply database migrations
+  admin create [--superadmin] [--name N] <username> <email>
+                                              Create an admin (the first account is always a superadmin)
+  user reset-password <username|email>       Set a new password and sign the user out everywhere
+  seed                                        Fill the database with demo projects (re-runnable)
+  import --from <old.sqlite>                  Copy data from the previous Node/Better Auth database
+
+Configuration comes from the environment or a .env file:
+  HOST, PORT, APP_ORIGIN, DATABASE_PATH, FILES_DIR, FILES_MAX_BYTES
+`
+
+type config struct {
+	host, port, origin, databasePath, filesDir string
+	filesMaxBytes                              int64
+}
+
+func loadConfig() (config, error) {
+	loadDotEnv(".env")
+	c := config{
+		host:         env("HOST", "127.0.0.1"),
+		port:         env("PORT", "3000"),
+		origin:       strings.TrimRight(env("APP_ORIGIN", "http://localhost:5173"), "/"),
+		databasePath: env("DATABASE_PATH", "./data/fieldline.db"),
+		filesDir:     env("FILES_DIR", "./data/files"),
+	}
+	maxBytes, err := strconv.ParseInt(env("FILES_MAX_BYTES", "26214400"), 10, 64)
+	if err != nil || maxBytes <= 0 {
+		return c, errors.New("FILES_MAX_BYTES must be a positive number of bytes")
+	}
+	c.filesMaxBytes = maxBytes
+	return c, nil
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		args = []string{"serve"}
+	}
+	if err := run(args); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	switch strings.Join(args[:min(2, len(args))], " ") {
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return nil
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := os.MkdirAll(filepath.Dir(cfg.databasePath), 0o750); err != nil {
+		return err
+	}
+	database, err := db.Open(cfg.databasePath)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	st := store.New(database, cfg.filesDir, cfg.origin)
+	if args[0] != "import" && database.IsLegacy(ctx) {
+		return fmt.Errorf("%s was written by the old Node server; import it into a new file instead:\n"+
+			"  set DATABASE_PATH to a new path, run `fieldline migrate`, then `fieldline import --from %s`", cfg.databasePath, cfg.databasePath)
+	}
+
+	switch args[0] {
+	case "serve":
+		return serve(ctx, cfg, database, st)
+	case "migrate":
+		applied, err := database.Migrate(ctx)
+		for _, name := range applied {
+			fmt.Println("applied", name)
+		}
+		if err == nil && len(applied) == 0 {
+			fmt.Println("database is up to date")
+		}
+		return err
+	}
+	if pending, _ := database.Pending(ctx); pending {
+		return errors.New("database is not migrated; run: fieldline migrate")
+	}
+	switch {
+	case len(args) >= 2 && args[0] == "admin" && args[1] == "create":
+		return adminCreate(ctx, st, args[2:])
+	case len(args) == 3 && args[0] == "user" && args[1] == "reset-password":
+		password, err := readPassword()
+		if err != nil {
+			return err
+		}
+		u, err := st.SetPassword(ctx, args[2], password)
+		if err == nil {
+			fmt.Printf("Password updated for %s; all their sessions were signed out.\n", u.Username)
+		}
+		return err
+	case args[0] == "seed":
+		if err := os.MkdirAll(cfg.filesDir, 0o750); err != nil {
+			return err
+		}
+		summary, err := st.SeedDemo(ctx)
+		if err == nil {
+			fmt.Println(summary)
+		}
+		return err
+	case args[0] == "import":
+		fs := flag.NewFlagSet("import", flag.ContinueOnError)
+		from := fs.String("from", "", "path to the old database")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *from == "" {
+			return errors.New("usage: fieldline import --from <old.sqlite>")
+		}
+		summary, err := st.ImportLegacy(ctx, *from)
+		if err == nil {
+			fmt.Println(summary)
+		}
+		return err
+	}
+	fmt.Print(usage)
+	return fmt.Errorf("unknown command %q", strings.Join(args, " "))
+}
+
+func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) error {
+	if pending, _ := database.Pending(ctx); pending {
+		return errors.New("database is not migrated; run: fieldline migrate")
+	}
+	if err := os.MkdirAll(cfg.filesDir, 0o750); err != nil {
+		return err
+	}
+	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS()})
+	srv := &http.Server{
+		Addr:              net.JoinHostPort(cfg.host, cfg.port),
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		// Generous body/response limits: site crews upload photos over slow mobile links.
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	slog.Info("Fieldline listening", "url", "http://"+srv.Addr+"/projects/", "origin", cfg.origin)
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdown)
+}
+
+func adminCreate(ctx context.Context, st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("admin create", flag.ContinueOnError)
+	superadmin := fs.Bool("superadmin", false, "grant superadmin")
+	name := fs.String("name", "", "display name (defaults to the username)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return errors.New("usage: fieldline admin create [--superadmin] [--name N] <username> <email>")
+	}
+	role := store.Admin
+	if n, err := st.CountUsers(ctx); err != nil {
+		return err
+	} else if *superadmin || n == 0 {
+		role = store.Superadmin
+	}
+	password, err := readPassword()
+	if err != nil {
+		return err
+	}
+	u, err := st.CreateUser(ctx, store.NewUser{Username: fs.Arg(0), Email: fs.Arg(1), Name: cmp.Or(*name, fs.Arg(0)), Password: password, Role: role})
+	if err == nil {
+		fmt.Printf("Created %s (%s). Sign in at APP_ORIGIN/projects/.\n", u.Username, u.PlatformRole)
+	}
+	return err
+}
+
+// readPassword prompts twice on a terminal, or reads one line from piped stdin.
+func readPassword() (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return "", errors.New("pipe the password on stdin or run in a terminal")
+		}
+		return strings.TrimRight(line, "\r\n"), nil
+	}
+	ask := func(prompt string) (string, error) {
+		fmt.Fprint(os.Stderr, prompt)
+		b, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		return string(b), err
+	}
+	first, err := ask("Password (12–128 characters): ")
+	if err != nil {
+		return "", err
+	}
+	second, err := ask("Repeat password: ")
+	if err != nil {
+		return "", err
+	}
+	if first != second {
+		return "", errors.New("passwords do not match")
+	}
+	return first, nil
+}
+
+// loadDotEnv sets KEY=VALUE lines from path without overriding the real environment.
+func loadDotEnv(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if quoted := len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0]; quoted {
+			value = value[1 : len(value)-1]
+		} else if i := strings.Index(" "+value, " #"); i >= 0 { // dotenv: unquoted # starts a comment
+			value = strings.TrimSpace(value[:max(0, i-1)])
+		}
+		if _, set := os.LookupEnv(key); !set {
+			os.Setenv(key, value)
+		}
+	}
+}
+
+func env(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

@@ -1,0 +1,313 @@
+package api
+
+import (
+	"context"
+	"net/http"
+
+	"fieldline/internal/auth"
+	"fieldline/internal/store"
+)
+
+// --- auth -----------------------------------------------------------------------
+
+func (s *server) session(w http.ResponseWriter, r *http.Request) {
+	u, err := s.currentUser(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"user": u})
+}
+
+func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	token, err := s.Store.CreateSession(r.Context(), u.ID, clientIP(r), r.UserAgent())
+	if err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: token, Path: "/projects", MaxAge: int(store.SessionMaxAge.Seconds()),
+		HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode,
+	})
+	return writeJSON(w, 200, map[string]any{"user": u})
+}
+
+func (s *server) signIn(w http.ResponseWriter, r *http.Request) {
+	err := func() error {
+		in, err := decode[struct {
+			Identifier string `json:"identifier"`
+			Password   string `json:"password"`
+		}](w, r)
+		if err != nil {
+			return err
+		}
+		if !s.signInByIP.Allow(clientIP(r)) || !s.signInByName.Allow(in.Identifier) {
+			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
+		}
+		u, err := s.Store.Authenticate(r.Context(), in.Identifier, in.Password)
+		if err != nil {
+			return err
+		}
+		return s.startSession(w, r, u)
+	}()
+	if err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *server) signOut(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		if err := s.Store.DeleteSession(r.Context(), c.Value); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/projects", MaxAge: -1, HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode})
+	noContent(w)
+}
+
+func (s *server) invitation(w http.ResponseWriter, r *http.Request) {
+	if !s.invites.Allow(clientIP(r)) {
+		writeError(w, &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()})
+		return
+	}
+	info, err := s.Store.Invitation(r.Context(), r.PathValue("token"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, 200, info)
+}
+
+// acceptInvitation creates the account and signs it in.
+func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
+	err := func() error {
+		if !s.invites.Allow(clientIP(r)) {
+			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
+		}
+		in, err := decode[store.AcceptInput](w, r)
+		if err != nil {
+			return err
+		}
+		u, err := s.Store.AcceptInvitation(r.Context(), in)
+		if err != nil {
+			return err
+		}
+		return s.startSession(w, r, u)
+	}()
+	if err != nil {
+		writeError(w, err)
+	}
+}
+
+// --- workspace and projects ---------------------------------------------------
+
+func (s *server) workspace(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	ws, err := s.Store.Workspace(r.Context(), u.ID)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, ws)
+}
+
+func (s *server) createProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	in, err := decode[store.ProjectInput](w, r)
+	if err != nil {
+		return err
+	}
+	p, err := s.Store.CreateProject(r.Context(), u, in)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 201, p)
+}
+
+func (s *server) updateProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return patch(w, r, u, s.Store.UpdateProject)
+}
+
+func (s *server) deleteProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.DeleteProject)
+}
+
+func (s *server) listMembers(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	m, err := s.Store.ListMembers(r.Context(), u.ID, id)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, m)
+}
+
+func (s *server) setMemberRole(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	projectID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	memberID, err := pathID(r, "userId")
+	if err != nil {
+		return err
+	}
+	in, err := decode[struct {
+		Role store.Role `json:"role"`
+	}](w, r)
+	if err != nil {
+		return err
+	}
+	m, err := s.Store.SetMemberRole(r.Context(), u.ID, projectID, memberID, in.Role)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, m)
+}
+
+func (s *server) removeMember(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	projectID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	memberID, err := pathID(r, "userId")
+	if err != nil {
+		return err
+	}
+	if err := s.Store.RemoveMember(r.Context(), u.ID, projectID, memberID); err != nil {
+		return err
+	}
+	return noContent(w)
+}
+
+func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	projectID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	in, err := decode[store.InviteInput](w, r)
+	if err != nil {
+		return err
+	}
+	res, err := s.Store.Invite(r.Context(), u, projectID, in)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 201, res)
+}
+
+func (s *server) revokeInvitation(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	projectID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	id, err := pathID(r, "invitationId")
+	if err != nil {
+		return err
+	}
+	if err := s.Store.RevokeInvitation(r.Context(), u.ID, projectID, id); err != nil {
+		return err
+	}
+	return noContent(w)
+}
+
+// --- milestones, tasks, subtasks, notes -----------------------------------------
+
+func (s *server) createMilestone(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return create(w, r, u, s.Store.CreateMilestone)
+}
+
+func (s *server) updateMilestone(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return patch(w, r, u, s.Store.UpdateMilestone)
+}
+
+func (s *server) deleteMilestone(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.DeleteMilestone)
+}
+
+func (s *server) createTask(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return create(w, r, u, s.Store.CreateTask)
+}
+
+func (s *server) updateTask(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return patch(w, r, u, s.Store.UpdateTask)
+}
+
+func (s *server) deleteTask(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.DeleteTask)
+}
+
+func (s *server) createSubtask(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return create(w, r, u, s.Store.CreateSubtask)
+}
+
+func (s *server) updateSubtask(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return patch(w, r, u, s.Store.UpdateSubtask)
+}
+
+func (s *server) deleteSubtask(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.DeleteSubtask)
+}
+
+func (s *server) addNote(parentType string) userHandler {
+	return func(w http.ResponseWriter, r *http.Request, u *store.User) error {
+		id, err := pathID(r, "id")
+		if err != nil {
+			return err
+		}
+		in, err := decode[struct {
+			Body string `json:"body"`
+		}](w, r)
+		if err != nil {
+			return err
+		}
+		n, err := s.Store.AddNote(r.Context(), u, parentType, id, in.Body)
+		if err != nil {
+			return err
+		}
+		return writeJSON(w, 201, n)
+	}
+}
+
+func (s *server) deleteNote(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.DeleteNote)
+}
+
+// --- shared shapes --------------------------------------------------------------
+
+func create[In, Out any](w http.ResponseWriter, r *http.Request, u *store.User, fn func(context.Context, string, In) (Out, error)) error {
+	in, err := decode[In](w, r)
+	if err != nil {
+		return err
+	}
+	out, err := fn(r.Context(), u.ID, in)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 201, out)
+}
+
+func patch[In, Out any](w http.ResponseWriter, r *http.Request, u *store.User, fn func(context.Context, string, string, In) (Out, error)) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	in, err := decode[In](w, r)
+	if err != nil {
+		return err
+	}
+	out, err := fn(r.Context(), u.ID, id, in)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, out)
+}
+
+func remove(w http.ResponseWriter, r *http.Request, u *store.User, fn func(context.Context, string, string) error) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	if err := fn(r.Context(), u.ID, id); err != nil {
+		return err
+	}
+	return noContent(w)
+}

@@ -1,40 +1,13 @@
 {
   "name": "fieldline-construction-tracker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev:web": "vite --host localhost",
-    "dev:api": "tsx watch server/index.ts",
-    "build": "vite build",
-    "start": "tsx server/index.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.server.json",
-    "test:db": "tsx --test server/db/schema.test.ts",
-    "test:api": "tsx --test server/api/integration.test.ts server/mail/send-mail.test.ts",
-    "db:generate": "drizzle-kit generate",
-    "db:migrate": "tsx server/db/migrate.ts",
-    "db:check": "drizzle-kit check",
-    "owner:create": "tsx scripts/create-owner.ts",
-    "reset-password": "tsx scripts/reset-password.ts",
-    "seed:demo": "tsx scripts/seed-demo.ts",
-    "mail:test": "tsx scripts/send-test-mail.ts"
-  },
-  "dependencies": {
-    "@better-auth/drizzle-adapter": "1.7.7",
-    "better-auth": "1.7.7",
-    "dotenv": "18.0.5",
-    "drizzle-orm": "0.45.3",
-    "express": "5.2.1",
-    "multer": "^2.5.0",
-    "tsx": "4.23.15",
-    "zod": "4.6.5"
+    "build": "vite build"
   },
   "devDependencies": {
-    "@types/express": "*",
-    "@types/multer": "^2.3.0",
-    "@types/node": "*",
-    "drizzle-kit": "0.31.11",
-    "typescript": "^5.9.3",
     "vite": "8.3.2"
   },
   "engines": {

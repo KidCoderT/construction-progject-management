@@ -1,5 +1,7 @@
 node_modules/
-dist/
+/dist/
+web/dist/*
+!web/dist/.gitkeep
 data/
 .env
 .env.*

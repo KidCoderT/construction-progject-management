@@ -1,0 +1,123 @@
+# AGENTS.md
+
+Fieldline is a small construction project tracker. It has two parts:
+
+- **Backend.** One Go binary that serves the API, the embedded Vite build and
+  uploaded files, backed by a single SQLite database.
+- **Frontend.** Vanilla JS, built with Vite.
+
+The browser only talks to the same-origin server under `/projects/api/`.
+
+## Toolchain
+
+- **Go.** The version is in `go.mod`.
+  - SQLite is `modernc.org/sqlite`, which is pure Go. There is **no cgo**: no
+    gcc, and no `-race`.
+  - Data access is hand-written `database/sql`. There is no ORM and no sqlc.
+- **Node 22+.** Used for Vite only. `package.json` has a single dev dependency.
+  - `package-lock.json` is the lockfile, so use `npm`.
+  - The old pnpm/corepack shim on this machine is broken.
+
+## Commands
+
+- `go run ./cmd/fieldline` starts the server on `HOST:PORT`, default
+  `127.0.0.1:3000`. Config comes from the environment or `.env`; see
+  `.env.example`.
+- `go run ./cmd/fieldline migrate`. The server refuses to start while
+  migrations are pending.
+- `go run ./cmd/fieldline admin create [--superadmin] [--name N] <username> <email>`.
+  - The first account is always a superadmin.
+  - It prompts for the password, or reads it from stdin when piped.
+- `go run ./cmd/fieldline user reset-password <username|email>`.
+- `go run ./cmd/fieldline seed` loads demo data. It is re-runnable and replaces
+  only the demo-named projects.
+- `go run ./cmd/fieldline import --from <old.sqlite>` copies a database from the
+  old Node/Better Auth server into an empty, migrated database.
+  - The server refuses to open a legacy database directly. It detects one by its
+    `__drizzle_migrations` table.
+- `npm run dev:web` starts Vite on **5173, with `strictPort`**. Kill any earlier
+  Vite first. It proxies `/projects/api` to `127.0.0.1:3000`.
+- `npm run build` writes `web/dist/`. **Run it before `go build`**, because the
+  UI is embedded with `//go:embed`.
+  - A Vite plugin re-creates `web/dist/.gitkeep`, so the binary still builds on
+    a clean checkout.
+  - Without a build, `/projects/` returns 503.
+- `go test ./...` runs in-process API parity tests against a temp database
+  (about 1–2 s), plus auth tests.
+- `go vet ./...`, `gofmt -l .`
+
+## Layout
+
+- `cmd/fieldline`: the CLI and config loading.
+- `internal/db`: the connection and migrations.
+  - One writer connection (`_txlock=immediate`) plus a read-only pool, in WAL
+    mode.
+  - Migrations are embedded from `internal/db/migrations/*.sql` and recorded in
+    `schema_migrations`.
+- `internal/store`: every query and business rule. Errors are `*store.Error{Status, Msg}`.
+- `internal/api`: the HTTP layer.
+  - Standard-library mux.
+  - `http.CrossOriginProtection`, trusting `APP_ORIGIN`.
+  - JSON decoding is strict: unknown fields and trailing data are rejected, and
+    the body limit is 100 KB.
+- `internal/auth`: password hashing, tokens and rate limiting.
+  - Passwords use argon2id.
+  - Legacy Better Auth scrypt hashes are verified, then rehashed.
+  - Session tokens are opaque; only their SHA-256 hash is stored.
+  - Rate limiting is an in-memory fixed window.
+- `web/`: the Vite root (`index.html`, `src/`) and `embed.go`.
+
+## Rules that matter
+
+- **Platform roles** are `superadmin`, `admin` and `member`.
+  - Only admins and superadmins create projects; the UI hides the button for
+    everyone else.
+  - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
+    `web/src/admin.js`) returns 404 to members. You manage only accounts ranked
+    below you; a superadmin manages everyone but themselves.
+- **Audit log.** Account changes, project create/delete, member role changes
+  and removals, and invitations call `audit()` inside the same transaction.
+  Summaries are written as text at the time, so they survive deletions.
+- **Project roles** are membership rows: `owner`, `editor` or `viewer`.
+  - Every store method re-checks membership.
+  - Non-members get **404**.
+  - Never use the free-text `owner`, `crew` or `lead` fields for access.
+- **Optimistic concurrency.** Mutations run `WHERE id = ? AND version = ?`, and
+  a conflict returns **409**.
+- **Completion stamp.** `tasks.completed_at` is set only on the transition into
+  `Done` and cleared when the task leaves `Done`.
+- **Deadline roll-up.** `subtasks.due` sets `tasks.due`, which sets
+  `milestones.due`.
+  - Each parent's date is the latest of its children's dates.
+  - `planned_due` restores the date entered by hand once the last child is
+    gone.
+  - The recalculation runs in the same transaction as the change.
+- **Task dependencies.**
+  - Self links, cycles and cross-project links are rejected.
+  - "Blocked" is display-only.
+- **Invitations.** An owner adds people by email, optionally with a name.
+  - An existing account joins immediately (`added: true`).
+  - Otherwise the owner gets a one-time link.
+  - Accepting the link creates the account (name, username, password), signs
+    the person in, and accepts **all** open invitations for that email in one
+    transaction.
+  - Work assigned before sign-up uses `pending:` + base64url(sha256(email)).
+  - Revoking an invitation clears that pending work; an invitation that expires
+    keeps it.
+- **Files.** Each attachment's `id` is its filename on disk inside `FILES_DIR`.
+  - The MIME type is sniffed from the content.
+  - Allowed types are jpeg, png, gif, webp, svg and pdf.
+  - SVG is always served as an attachment, with a sandbox CSP.
+  - The size cap is `FILES_MAX_BYTES`.
+- **Timestamps** are RFC 3339 UTC text. Keep SQL portable, because Postgres is
+  planned (see `docs/go-rewrite-plan.md`).
+
+## Local quirks
+
+- Mail and Telegram are not wired up yet. Copy invitation links from the
+  "Share the creation link" dialog.
+- `APP_ORIGIN` must be the address the browser uses, which is
+  `http://localhost:5173` with Vite.
+- `.env` and `data/` are git-ignored.
+- The old Node database is `./data/fieldline.sqlite`. The Go default is
+  `./data/fieldline.db`.
