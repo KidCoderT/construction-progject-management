@@ -49,7 +49,7 @@ Phase 0 records a baseline. Every performance claim afterwards is measured again
 | Migrations | SQL files embedded with `embed`, applied by a ~40-line runner (`schema_migrations` table) | No migration framework needed |
 | Passwords | `golang.org/x/crypto/argon2` (argon2id) + `x/crypto/scrypt` (only to verify legacy hashes) | |
 | Validation | Plain Go `Validate() error` methods on request structs | No reflection validator |
-| Email | Resend HTTP API via `net/http` | Already the provider today |
+| Email | **Gmail SMTP** via `net/smtp` (STARTTLS, app password) behind a small `internal/mail` package; Resend stays an option for production volume | One mailbox now, no extra provider; the sender is swappable behind one type |
 | Telegram | Bot API via `net/http` (sendMessage, setWebhook, answerCallbackQuery) | No SDK needed for ~4 calls |
 | Config | env vars parsed into one `Config` struct at startup, fail fast | |
 | Lint/sec | `go vet`, `staticcheck`, `govulncheck`, `gosec` in CI | |
@@ -210,6 +210,21 @@ domain change ──(same tx)──► notifications + notification_outbox(chann
 
 Email in dev uses a `log` sender that prints to stdout. This replaces the current copy-the-link workaround, and the link dialog stays too.
 
+### Email transport and display names
+
+One Gmail mailbox sits behind every message (`GMAIL_ACCOUNT` + `APP_PASSWORD`). That address is the envelope `From`; personalisation is the **display name only**, so recipients see a clean human name while a single account does the sending. `internal/mail` builds the header safely (quoted display name, CR/LF stripped, RFC 2047 subject) and is wired in now for invitations.
+
+| Purpose | Display name | Used by |
+|---|---|---|
+| Brand / transactional | **Fieldline** | default, security and account mail |
+| Product and project updates | **Fieldline Updates** | assignments, unblocked tasks, digests, status changes |
+| Support and recovery | **Fieldline Support** | password resets, support replies |
+| Person-triggered | **`<Name> via Fieldline`** | invitations and member-triggered updates |
+
+Rationale: a site crew opens mail from a person they know more readily than mail from an app. Invitations and member-triggered updates therefore use `ViaName(actor)` → `"Raj via Fieldline"`; the address never changes. Batch and system mail use `Fieldline Updates`, and account or support mail uses the safe defaults above.
+
+The API injects the interface via `api.Options.Mailer`, so tests and dev run without credentials (`Enabled()` is false and sending is skipped). Invitation mail is best effort: the invite and its link exist even if delivery fails, and the failure is logged.
+
 ## 8. Telegram
 
 **Setup.** Settings: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET`.
@@ -304,7 +319,7 @@ Telegram never creates accounts, and an unlinked account never receives a code.
 | 3 | **Core API parity.** All 30 existing routes: workspace (set-based), projects, milestones, tasks, subtasks, dependencies, deadlines, notes, files, invitations, members | **Parity suite green against the Go binary.** Frontend works with only the auth-ui change |
 | 4 | **Roles.** Platform roles, multi-owner memberships, last-owner guard, admin UI (superadmin manages admins), audit log | Tests: admin creates a project, owner promotes a co-owner, a member can't create projects, the last owner can't leave |
 | 5 | **Import.** `fieldline import` + verification | The real DB imports. Every user can sign in. Files open |
-| 6 | **Notifications.** Outbox, worker, email sender, templates, prefs UI | Assignment email delivered through Resend. Retry and dedupe tests pass |
+| 6 | **Notifications.** Outbox, worker, email sender, templates, prefs UI | Invitations and assignment email delivered (Gmail now, Resend optional). Retry and dedupe tests pass |
 | 7 | **Telegram.** Webhook/poll, link, one-time code sign-in, commands, Telegram sender | Link → get an assignment ping → enter email on a fresh browser → code arrives in Telegram → signed in. A code used from another browser fails, and the 6th wrong attempt fails. A blocked bot revokes the link |
 | 8 | **Hardening + perf.** Security headers, SVG fix, govulncheck/gosec clean, rerun the Phase 0 load test | Beats the baseline on p99 and RSS. Report recorded here |
 | 9 | **Cutover.** Remove `server/`, Node deps and drizzle. Update README/AGENTS.md. Single-binary deploy (systemd unit or Dockerfile `FROM scratch`) | `main` runs Go only |

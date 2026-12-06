@@ -24,6 +24,7 @@ import (
 
 	"fieldline/internal/api"
 	"fieldline/internal/db"
+	"fieldline/internal/mail"
 	"fieldline/internal/store"
 )
 
@@ -36,6 +37,19 @@ type harness struct {
 	origin string
 	db     *db.DB
 	store  *store.Store
+	mail   chan mail.Message // invitation emails the server sent
+}
+
+// fakeMailer records messages instead of sending them.
+type fakeMailer chan mail.Message
+
+func (fakeMailer) Enabled() bool { return true }
+func (f fakeMailer) Send(m mail.Message) error {
+	select {
+	case f <- m:
+	default: // a test that doesn't read mail must not block the server
+	}
+	return nil
 }
 
 type resp struct {
@@ -61,10 +75,11 @@ func newHarness(t *testing.T) *harness {
 	srv := httptest.NewUnstartedServer(nil)
 	origin := "http://" + srv.Listener.Addr().String()
 	st := store.New(d, files, origin)
-	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir)})
+	sent := make(chan mail.Message, 16)
+	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent)})
 	srv.Start()
 	t.Cleanup(srv.Close)
-	return &harness{t: t, origin: origin, db: d, store: st}
+	return &harness{t: t, origin: origin, db: d, store: st, mail: sent}
 }
 
 func (h *harness) request(method, path string, body any, cookie string) resp {

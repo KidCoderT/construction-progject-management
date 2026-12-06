@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fieldline/internal/auth"
+	"fieldline/internal/mail"
 	"fieldline/internal/store"
 )
 
@@ -28,6 +29,13 @@ type Options struct {
 	Origin        string // the browser origin, e.g. https://example.com
 	FilesMaxBytes int64
 	Web           fs.FS // built frontend (index.html at the root)
+	Mailer        Mailer
+}
+
+// Mailer sends an email. Implemented by *mail.Mailer; nil disables sending.
+type Mailer interface {
+	Enabled() bool
+	Send(mail.Message) error
 }
 
 type server struct {

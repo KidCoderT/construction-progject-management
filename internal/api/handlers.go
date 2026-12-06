@@ -1,10 +1,15 @@
 package api
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"time"
 
 	"fieldline/internal/auth"
+	"fieldline/internal/mail"
 	"fieldline/internal/store"
 )
 
@@ -191,7 +196,37 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 	if err != nil {
 		return err
 	}
+	// A new email invite also goes out by mail, in the background so a slow
+	// SMTP server never delays the response. Delivery is best effort: the
+	// invite exists and its link is in the response either way.
+	if !res.Added && s.Mailer != nil && s.Mailer.Enabled() {
+		go s.sendInvite(u, res)
+	}
 	return writeJSON(w, 201, res)
+}
+
+// sendInvite mails the one-time link under "<inviter> via Fieldline".
+func (s *server) sendInvite(inviter *store.User, res *store.InviteResult) {
+	name := cmp.Or(inviter.Name, inviter.Username)
+	subject := fmt.Sprintf("%s invited you to %s on Fieldline", name, res.ProjectName)
+	text := fmt.Sprintf("%s added you to %q as %s.\n\nOpen this link to set your name, username and password:\n\n%s\n\nThis link expires on %s. If you were not expecting this, ignore this email.\n",
+		name, res.ProjectName, res.Role, res.InviteURL, expiryDate(res.ExpiresAt))
+	if err := s.Mailer.Send(mail.Message{
+		To:      res.Email,
+		From:    mail.ViaName(name),
+		Subject: subject,
+		Text:    text,
+	}); err != nil {
+		slog.Error("invitation email failed", "err", err, "to", res.Email)
+	}
+}
+
+func expiryDate(stamp string) string {
+	t, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return stamp
+	}
+	return t.Format("2 January 2006")
 }
 
 func (s *server) revokeInvitation(w http.ResponseWriter, r *http.Request, u *store.User) error {

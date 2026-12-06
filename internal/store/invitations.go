@@ -22,14 +22,15 @@ type InviteInput struct {
 // InviteResult is either a new invitation (with its one-time link) or, when
 // the email already has an account, Added = true and the person is a member now.
 type InviteResult struct {
-	Added     bool   `json:"added"`
-	ID        string `json:"id,omitempty"`
-	UserID    string `json:"userId,omitempty"`
-	Email     string `json:"email"`
-	Name      string `json:"name"`
-	Role      Role   `json:"role"`
-	ExpiresAt string `json:"expiresAt,omitempty"`
-	InviteURL string `json:"inviteUrl,omitempty"`
+	Added       bool   `json:"added"`
+	ID          string `json:"id,omitempty"`
+	UserID      string `json:"userId,omitempty"`
+	Email       string `json:"email"`
+	Name        string `json:"name"`
+	Role        Role   `json:"role"`
+	ProjectName string `json:"projectName,omitempty"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
+	InviteURL   string `json:"inviteUrl,omitempty"`
 }
 
 func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in InviteInput) (*InviteResult, error) {
@@ -47,6 +48,9 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 	res := &InviteResult{Email: email, Name: name, Role: in.Role}
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := requireRole(ctx, tx, projectID, inviter.ID, Owner); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, projectID).Scan(&res.ProjectName); err != nil {
 			return err
 		}
 		var userID, existingName string

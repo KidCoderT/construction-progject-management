@@ -23,6 +23,7 @@ import (
 
 	"fieldline/internal/api"
 	"fieldline/internal/db"
+	"fieldline/internal/mail"
 	"fieldline/internal/store"
 	"fieldline/web"
 )
@@ -36,14 +37,17 @@ const usage = `Usage: fieldline <command>
   user reset-password <username|email>       Set a new password and sign the user out everywhere
   seed                                        Fill the database with demo projects (re-runnable)
   import --from <old.sqlite>                  Copy data from the previous Node/Better Auth database
+  mail test <to-address>                      Send one test email with the configured Gmail account
 
 Configuration comes from the environment or a .env file:
   HOST, PORT, APP_ORIGIN, DATABASE_PATH, FILES_DIR, FILES_MAX_BYTES
+  GMAIL_ACCOUNT, APP_PASSWORD (invitation email; unset disables sending)
 `
 
 type config struct {
 	host, port, origin, databasePath, filesDir string
 	filesMaxBytes                              int64
+	gmailAccount, appPassword                  string
 }
 
 func loadConfig() (config, error) {
@@ -54,6 +58,8 @@ func loadConfig() (config, error) {
 		origin:       strings.TrimRight(env("APP_ORIGIN", "http://localhost:5173"), "/"),
 		databasePath: env("DATABASE_PATH", "./data/fieldline.db"),
 		filesDir:     env("FILES_DIR", "./data/files"),
+		gmailAccount: env("GMAIL_ACCOUNT", ""),
+		appPassword:  env("APP_PASSWORD", ""),
 	}
 	maxBytes, err := strconv.ParseInt(env("FILES_MAX_BYTES", "26214400"), 10, 64)
 	if err != nil || maxBytes <= 0 {
@@ -82,6 +88,19 @@ func run(args []string) error {
 	switch strings.Join(args[:min(2, len(args))], " ") {
 	case "help", "-h", "--help":
 		fmt.Print(usage)
+		return nil
+	case "mail test":
+		if len(args) != 3 {
+			return errors.New("usage: fieldline mail test <to-address>")
+		}
+		m := mail.New(cfg.gmailAccount, cfg.appPassword)
+		if !m.Enabled() {
+			return errors.New("GMAIL_ACCOUNT and APP_PASSWORD must be set")
+		}
+		if err := m.Send(mail.Message{To: args[2], Subject: "Fieldline email test", Text: "If you can read this, Fieldline can send email.\n"}); err != nil {
+			return err
+		}
+		fmt.Println("sent to", args[2])
 		return nil
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -165,7 +184,7 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	if err := os.MkdirAll(cfg.filesDir, 0o750); err != nil {
 		return err
 	}
-	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS()})
+	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(), Mailer: mail.New(cfg.gmailAccount, cfg.appPassword)})
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.host, cfg.port),
 		Handler:           handler,

@@ -108,9 +108,13 @@ Notes on the dev setup:
 projects. It is re-runnable and only replaces projects whose names are in the
 demo list.
 
-**Invitations.** Email and Telegram delivery are not wired up yet. After you
-add someone who has no account, copy the link from the "Share the creation
-link" dialog and send it to them yourself.
+**Invitations.** With `GMAIL_ACCOUNT` and `APP_PASSWORD` (a Gmail app
+password) set, adding someone who has no account emails them the link from
+"<your name> via Fieldline". Sending is best effort and failures are logged;
+the "Share the creation link" dialog always shows the link too. Check the
+credentials with `fieldline mail test <address>`. The link uses `APP_ORIGIN`,
+so set it to the public address before inviting real people. Telegram is not
+wired up yet.
 
 ## Commands
 
@@ -122,6 +126,7 @@ link" dialog and send it to them yourself.
 | `fieldline user reset-password <username or email>` | Set a new password and sign that user out everywhere. |
 | `fieldline seed` | Demo data (development only). |
 | `fieldline import --from <old.sqlite>` | Copy a database from the previous Node server into an empty, migrated one. |
+| `fieldline mail test <address>` | Send one test email with the configured Gmail account. |
 | `npm run dev:web` | Vite dev server on 5173. |
 | `npm run build` | Build the UI into `web/dist/` (embedded on the next `go build`). |
 | `go test ./...` | API parity suite (in-process, temp DB) and auth tests. |

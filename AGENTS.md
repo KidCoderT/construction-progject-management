@@ -31,6 +31,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - `go run ./cmd/fieldline user reset-password <username|email>`.
 - `go run ./cmd/fieldline seed` loads demo data. It is re-runnable and replaces
   only the demo-named projects.
+- `go run ./cmd/fieldline mail test <address>` sends one email to check the
+  Gmail credentials.
 - `go run ./cmd/fieldline import --from <old.sqlite>` copies a database from the
   old Node/Better Auth server into an empty, migrated database.
   - The server refuses to open a legacy database directly. It detects one by its
@@ -114,8 +116,11 @@ The browser only talks to the same-origin server under `/projects/api/`.
 
 ## Local quirks
 
-- Mail and Telegram are not wired up yet. Copy invitation links from the
-  "Share the creation link" dialog.
+- Invitation email goes through Gmail SMTP (`internal/mail`) when
+  `GMAIL_ACCOUNT` and `APP_PASSWORD` are set. It is sent in a goroutine after
+  the response and is best effort. Without credentials, copy the link from the
+  "Share the creation link" dialog. Telegram is not wired up yet.
+- Tests inject a fake `api.Options.Mailer`; never send real mail from tests.
 - `APP_ORIGIN` must be the address the browser uses, which is
   `http://localhost:5173` with Vite.
 - `.env` and `data/` are git-ignored.
