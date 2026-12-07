@@ -133,7 +133,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     Store mutations build `store.Notice`s inside their transaction and emit
     them after commit through `Store.OnNotice`. Recipients mirror visibility:
     viewers hear only about tasks assigned to them, and the actor is never
-    notified. Delivery is best effort; a blocked bot unlinks the chat.
+    notified. Finishing a task's last open predecessor tells its assignees
+    it can start. Delivery is best effort; a blocked bot unlinks the chat.
   - Ops bot (`TELEGRAM_OPS_TOKEN`): `telegram.Alerts` wraps the slog handler,
     so any `slog.Error` alerts the developer. Never log at Error level from the
     alert path itself.

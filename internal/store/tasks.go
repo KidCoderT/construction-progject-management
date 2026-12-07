@@ -336,7 +336,11 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 			if err != nil {
 				return err
 			}
-			notices = append(notices, n)
+			unblocked, err := s.unblockedNotices(ctx, tx, userID, id)
+			if err != nil {
+				return err
+			}
+			notices = append(append(notices, n), unblocked...)
 		}
 		if in.PredecessorTaskIDs != nil {
 			if err := setPredecessors(ctx, tx, cur.ProjectID, id, preds); err != nil {

@@ -66,6 +66,28 @@ func (s *Store) taskDoneNotice(ctx context.Context, q querier, actorID, projectI
 		task, project, milestone, displayName(ctx, q, actorID), s.origin)}, err
 }
 
+// unblockedNotices go to the linked assignees, except the actor, of each open
+// task whose last unfinished predecessor is doneID. Run it after the update.
+func (s *Store) unblockedNotices(ctx context.Context, q querier, actorID, doneID string) ([]Notice, error) {
+	next, err := list(ctx, q, scanPair, `SELECT t.id, t.name FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
+		WHERE d.predecessor_task_id = ? AND t.status <> 'Done' AND NOT EXISTS (SELECT 1 FROM task_dependencies o
+		  JOIN tasks p ON p.id = o.predecessor_task_id WHERE o.task_id = t.id AND p.status <> 'Done')`, doneID)
+	if err != nil {
+		return nil, err
+	}
+	done, project, _ := taskContext(ctx, q, doneID)
+	var notices []Notice
+	for _, t := range next {
+		ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM task_assignments a JOIN telegram_links l ON l.user_id = a.user_id
+			WHERE a.task_id = ? AND a.user_id <> ?`, t[0], actorID)
+		if err != nil {
+			return nil, err
+		}
+		notices = append(notices, Notice{ChatIDs: ids, Text: fmt.Sprintf("🔓 %s is done, so %s can start\n%s\n%s/projects/", done, t[1], project, s.origin)})
+	}
+	return notices, nil
+}
+
 // assignedNotice tells newly assigned people, except the actor.
 func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID string, before, after []string) (Notice, error) {
 	var added []any

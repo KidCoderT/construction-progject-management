@@ -125,7 +125,8 @@ public URL or webhook needed):
 - *Client bot* (`TELEGRAM_BOT_TOKEN`). Users press **Connect Telegram** in the
   top bar, tap the link, and tap **Start**; the bot receives a one-time code
   and links that chat. They then get a message when a task they can see is
-  finished, a milestone is completed, or they are assigned work. Never for
+  finished, a milestone is completed, they are assigned work, or a task
+  assigned to them can start because its last predecessor is done. Never for
   their own changes. `/stop` in Telegram or **Disconnect** in the app unlinks.
 - *Ops bot* (`TELEGRAM_OPS_TOKEN`). Every error the server logs is sent to the
   developer's chat (repeats of one error are muted for 10 minutes), plus a

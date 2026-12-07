@@ -98,6 +98,22 @@ func TestTelegram(t *testing.T) {
 	h.expect(200, "PATCH", "/milestones/"+str(milestone, "id"), J{"version": version, "status": "Complete"}, raj)
 	check(t, strings.Contains(next(101).Text, "Milestone complete: Foundation"), "milestone notice")
 
+	// Finishing the last blocker tells the waiting task's assignees, except the actor.
+	newTask := func(name string, assignees []string, preds ...string) string {
+		return str(h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": name, "due": "2026-05-10",
+			"assigneeUserIds": assignees, "predecessorTaskIds": preds}, raj).body, "id")
+	}
+	rebar, forms := newTask("Tie rebar", []string{}), newTask("Set formwork", []string{})
+	newTask("Pour slab", []string{ids["raj"], ids["eddie"], ids["vee"]}, rebar, forms)
+	next(101, 202) // assigned
+	h.expect(200, "PATCH", "/tasks/"+rebar, J{"version": 1, "status": "Done"}, raj)
+	next(101)
+	quiet() // formwork still open
+	h.expect(200, "PATCH", "/tasks/"+forms, J{"version": 1, "status": "Done"}, ed)
+	next(303)
+	n = next(202, 303)
+	check(t, n.Text == "🔓 Set formwork is done, so Pour slab can start\nTower B\n"+h.origin+"/projects/", "unblocked: %q", n.Text)
+
 	// Disconnecting: /stop in Telegram, or the button in the app.
 	check(t, strings.HasPrefix(Reply(msg("/stop", 202, "private")), "Disconnected"), "/stop unlinks")
 	check(t, h.expect(200, "GET", "/telegram", nil, vee).body.(J)["connected"] == false, "vee unlinked")
