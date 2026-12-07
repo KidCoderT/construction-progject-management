@@ -793,7 +793,48 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   $('#adminNav').addEventListener('click', () => { adminOpen = true; render(); });
   $('#newProjectButton').addEventListener('click', () => openDialog('project'));
   $('#addProjectNav').addEventListener('click', () => openDialog('project'));
+  // Telegram: the link opens the bot with a one-time code; tapping Start links
+  // the chat. The dialog polls until the server sees the link.
+  let telegramPoll = null;
+  const stopTelegramPoll = () => { clearInterval(telegramPoll); telegramPoll = null; };
+  function renderTelegram(status, link) {
+    $('#telegramButton').hidden = !status.enabled;
+    $('#telegramButton').textContent = status.connected ? 'Telegram ✓' : 'Connect Telegram';
+    $('#telegramUnlinkButton').hidden = !status.connected;
+    if (status.connected) {
+      $('#telegramBody').innerHTML = '<p class="subhead">Connected. You get a Telegram message when a task you can see is finished, a milestone is completed, or you are assigned work.</p>';
+    } else if (link) {
+      $('#telegramBody').innerHTML = `<p class="subhead">1. Tap the button and Telegram opens.<br>2. Tap <strong>Start</strong>. That's it.</p><p><a class="button primary" href="${escapeHtml(link.url)}" target="_blank" rel="noopener">Open Telegram</a></p><p class="muted">No button in Telegram? Send <strong>@${escapeHtml(link.bot)}</strong> this code: <strong>${escapeHtml(link.code)}</strong> (valid for 10 minutes). This page updates when you're connected.</p>`;
+    }
+  }
+  async function refreshTelegram() {
+    try { renderTelegram(await api.telegram()); } catch { /* Telegram status is optional */ }
+  }
+  $('#telegramButton').addEventListener('click', async () => {
+    try {
+      const status = await api.telegram();
+      renderTelegram(status, status.connected ? null : await api.telegramLink());
+      $('#telegramDialog').showModal();
+      stopTelegramPoll();
+      if (!status.connected) {
+        telegramPoll = setInterval(async () => {
+          if (!$('#telegramDialog').open) { stopTelegramPoll(); return; }
+          const next = await api.telegram().catch(() => null);
+          if (next?.connected) { stopTelegramPoll(); renderTelegram(next); toast('Telegram connected'); }
+        }, 3000);
+      }
+    } catch (error) { toast(error.message); }
+  });
+  $('#telegramUnlinkButton').addEventListener('click', async () => {
+    try {
+      await api.telegramUnlink();
+      $('#telegramDialog').close();
+      await refreshTelegram();
+      toast('Telegram disconnected');
+    } catch (error) { toast(error.message); }
+  });
   const showAccount = () => {
+    refreshTelegram();
     $('#accountName').textContent = currentUser.name || currentUser.username;
     $('#newProjectButton').hidden = $('#addProjectNav').hidden = $('#adminNav').hidden = !canCreateProjects();
   };

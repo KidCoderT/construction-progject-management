@@ -65,5 +65,8 @@ export const api = {
   adminUpdateUser: (userId, values) => request(`/admin/users/${segment(userId)}`, { method: 'PATCH', body: values }),
   adminSetPassword: (userId, password) => request(`/admin/users/${segment(userId)}/password`, { method: 'POST', body: { password } }),
   adminAudit: () => request('/admin/audit'),
+  telegram: () => request('/telegram'),
+  telegramLink: () => request('/telegram/link', { method: 'POST' }),
+  telegramUnlink: () => request('/telegram', { method: 'DELETE' }),
   fileUrl: (fileId, download = false) => `${API_ROOT}/files/${segment(fileId)}${download ? '?download=1' : ''}`,
 };

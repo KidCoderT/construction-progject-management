@@ -24,6 +24,7 @@ type Store struct {
 	db       *db.DB
 	filesDir string
 	origin   string // used to build invitation links
+	onNotice func(Notice)
 }
 
 func New(d *db.DB, filesDir, origin string) *Store {

@@ -25,6 +25,7 @@ import (
 	"fieldline/internal/db"
 	"fieldline/internal/mail"
 	"fieldline/internal/store"
+	"fieldline/internal/telegram"
 	"fieldline/web"
 )
 
@@ -38,28 +39,36 @@ const usage = `Usage: fieldline <command>
   seed                                        Fill the database with demo projects (re-runnable)
   import --from <old.sqlite>                  Copy data from the previous Node/Better Auth database
   mail test <to-address>                      Send one test email with the configured Gmail account
+  telegram connect-ops                        Link your Telegram chat to the developer alerts bot
 
 Configuration comes from the environment or a .env file:
   HOST, PORT, APP_ORIGIN, DATABASE_PATH, FILES_DIR, FILES_MAX_BYTES
   GMAIL_ACCOUNT, APP_PASSWORD (invitation email; unset disables sending)
+  TELEGRAM_BOT_TOKEN (client notifications bot), TELEGRAM_OPS_TOKEN (developer alerts bot)
 `
 
 type config struct {
 	host, port, origin, databasePath, filesDir string
 	filesMaxBytes                              int64
 	gmailAccount, appPassword                  string
+	telegramToken, opsToken                    string
 }
 
 func loadConfig() (config, error) {
 	loadDotEnv(".env")
 	c := config{
-		host:         env("HOST", "127.0.0.1"),
-		port:         env("PORT", "3000"),
-		origin:       strings.TrimRight(env("APP_ORIGIN", "http://localhost:5173"), "/"),
-		databasePath: env("DATABASE_PATH", "./data/fieldline.db"),
-		filesDir:     env("FILES_DIR", "./data/files"),
-		gmailAccount: env("GMAIL_ACCOUNT", ""),
-		appPassword:  env("APP_PASSWORD", ""),
+		host:          env("HOST", "127.0.0.1"),
+		port:          env("PORT", "3000"),
+		origin:        strings.TrimRight(env("APP_ORIGIN", "http://localhost:5173"), "/"),
+		databasePath:  env("DATABASE_PATH", "./data/fieldline.db"),
+		filesDir:      env("FILES_DIR", "./data/files"),
+		gmailAccount:  env("GMAIL_ACCOUNT", ""),
+		appPassword:   env("APP_PASSWORD", ""),
+		telegramToken: env("TELEGRAM_BOT_TOKEN", ""),
+		opsToken:      env("TELEGRAM_OPS_TOKEN", ""),
+	}
+	if c.telegramToken != "" && c.telegramToken == c.opsToken {
+		return c, errors.New("TELEGRAM_BOT_TOKEN and TELEGRAM_OPS_TOKEN must be two different bots")
 	}
 	maxBytes, err := strconv.ParseInt(env("FILES_MAX_BYTES", "26214400"), 10, 64)
 	if err != nil || maxBytes <= 0 {
@@ -139,6 +148,15 @@ func run(args []string) error {
 	switch {
 	case len(args) >= 2 && args[0] == "admin" && args[1] == "create":
 		return adminCreate(ctx, st, args[2:])
+	case len(args) == 2 && args[0] == "telegram" && args[1] == "connect-ops":
+		if cfg.opsToken == "" {
+			return errors.New("set TELEGRAM_OPS_TOKEN first (the token @BotFather gave you for the alerts bot)")
+		}
+		if err := telegram.ConnectOps(ctx, &telegram.Bot{Token: cfg.opsToken}, st, func(s string) { fmt.Println(s) }); err != nil {
+			return err
+		}
+		fmt.Println("Connected. Restart the server to start sending alerts.")
+		return nil
 	case len(args) == 3 && args[0] == "user" && args[1] == "reset-password":
 		password, err := readPassword()
 		if err != nil {
@@ -184,7 +202,20 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	if err := os.MkdirAll(cfg.filesDir, 0o750); err != nil {
 		return err
 	}
-	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(), Mailer: mail.New(cfg.gmailAccount, cfg.appPassword)})
+	stopAlerts := startOpsAlerts(ctx, cfg, st)
+	defer stopAlerts()
+	var botName string
+	if cfg.telegramToken != "" {
+		bot := &telegram.Bot{Token: cfg.telegramToken}
+		if name, err := bot.Username(ctx); err != nil {
+			slog.Error("Telegram client bot disabled: check TELEGRAM_BOT_TOKEN", "err", err)
+		} else {
+			botName = name
+			telegram.ServeClient(ctx, bot, st)
+		}
+	}
+	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(),
+		Mailer: mail.New(cfg.gmailAccount, cfg.appPassword), TelegramBot: botName})
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.host, cfg.port),
 		Handler:           handler,
@@ -205,6 +236,32 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdown)
+}
+
+// startOpsAlerts sends error logs to the developer's Telegram chat, plus a
+// message on start and on clean shutdown. A crash shows up as a start
+// without a stop before it. The returned func sends the stop message.
+func startOpsAlerts(ctx context.Context, cfg config, st *store.Store) func() {
+	if cfg.opsToken == "" {
+		return func() {}
+	}
+	chat, err := telegram.OpsChat(ctx, st)
+	if err != nil || chat == 0 {
+		slog.Warn("TELEGRAM_OPS_TOKEN is set but no chat is connected; run: fieldline telegram connect-ops", "err", err)
+		return func() {}
+	}
+	ops := &telegram.Bot{Token: cfg.opsToken}
+	slog.SetDefault(slog.New(telegram.NewAlerts(slog.NewTextHandler(os.Stderr, nil), ops, chat)))
+	host, _ := os.Hostname()
+	say := func(text string) {
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := ops.Send(c, chat, text); err != nil {
+			slog.Warn("ops message failed", "err", err)
+		}
+	}
+	say("✅ Fieldline started on " + host + "\n" + cfg.origin)
+	return func() { say("⏹ Fieldline stopped on " + host) }
 }
 
 func adminCreate(ctx context.Context, st *store.Store, args []string) error {

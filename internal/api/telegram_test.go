@@ -1,0 +1,106 @@
+package api_test
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"fieldline/internal/store"
+	"fieldline/internal/telegram"
+)
+
+func TestTelegram(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	ids := map[string]string{}
+	for _, u := range []store.NewUser{
+		{Email: "raj@example.test", Username: "raj", Name: "Raj", Password: password, Role: store.Admin},
+		{Email: "ed@example.test", Username: "eddie", Name: "Ed", Password: password},
+		{Email: "vee@example.test", Username: "vee", Name: "Vee", Password: password},
+	} {
+		created, err := h.store.CreateUser(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[u.Username] = created.ID
+	}
+	raj, ed, vee := h.signIn("raj"), h.signIn("eddie"), h.signIn("vee")
+	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
+	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "ed@example.test", "role": "editor"}, raj)
+	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "vee@example.test", "role": "viewer"}, raj)
+	milestone := h.expect(201, "POST", "/milestones", J{"projectId": projectID, "name": "Foundation", "due": "2026-06-01", "status": "Upcoming"}, raj).body
+	task := h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": "Pour footings", "due": "2026-05-01", "assigneeUserIds": []string{}}, raj).body
+
+	Reply := func(m telegram.Message) string { return telegram.Reply(ctx, h.store, m) }
+	msg := func(text string, chat int64, kind string) telegram.Message {
+		var m telegram.Message
+		m.Text, m.Chat.ID, m.Chat.Type = text, chat, kind
+		return m
+	}
+	next := func(want ...int64) store.Notice {
+		t.Helper()
+		select {
+		case n := <-h.notices:
+			slices.Sort(n.ChatIDs)
+			check(t, slices.Equal(n.ChatIDs, want), "notice to %v, want %v: %q", n.ChatIDs, want, n.Text)
+			return n
+		default:
+			t.Fatalf("no notice, want one to %v", want)
+			return store.Notice{}
+		}
+	}
+	quiet := func() {
+		t.Helper()
+		select {
+		case n := <-h.notices:
+			t.Fatalf("unexpected notice to %v: %q", n.ChatIDs, n.Text)
+		default:
+		}
+	}
+
+	// Linking: the deep link carries the code; tapping Start sends "/start <code>".
+	check(t, h.expect(200, "GET", "/telegram", nil, ed).body.(J)["connected"] == false, "ed starts unlinked")
+	link := h.expect(200, "POST", "/telegram/link", nil, ed).body
+	code := str(link, "code")
+	check(t, len(code) == 8 && str(link, "url") == "https://t.me/fieldline_test_bot?start="+code, "link: %v", link)
+	check(t, Reply(msg("/start "+code, 101, "group")) == "", "group chats are ignored")
+	check(t, strings.HasPrefix(Reply(msg("/start "+code, 101, "private")), "Connected as Ed"), "deep link links")
+	check(t, strings.Contains(Reply(msg("/start "+code, 102, "private")), "invalid"), "a code works once")
+	check(t, h.expect(200, "GET", "/telegram", nil, ed).body.(J)["connected"] == true, "ed is linked")
+	// Typed by hand, in lower case with a space.
+	code = str(h.expect(200, "POST", "/telegram/link", nil, vee).body, "code")
+	check(t, strings.HasPrefix(Reply(msg(strings.ToLower(code[:4]+" "+code[4:]), 202, "private")), "Connected as Vee"), "typed code links")
+	code = str(h.expect(200, "POST", "/telegram/link", nil, raj).body, "code")
+	Reply(msg(code, 303, "private"))
+
+	// Done: editors hear about it; the viewer isn't assigned, so can't see it.
+	// The actor (raj, chat 303) is never told about their own change.
+	taskID := str(task, "id")
+	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, raj).body
+	n := next(101)
+	check(t, strings.Contains(n.Text, "Pour footings is done") && strings.Contains(n.Text, "Tower B") && strings.Contains(n.Text, "Raj"), "text: %q", n.Text)
+	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done", "name": "Pour footings"}, raj).body
+	quiet() // still Done: no repeat
+
+	// Assigning tells only the newly assigned.
+	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "In progress", "assigneeUserIds": []string{ids["vee"]}}, raj).body
+	check(t, strings.Contains(next(202).Text, "Raj assigned you to Pour footings"), "assignment notice")
+	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "assigneeUserIds": []string{ids["vee"], ids["eddie"]}}, raj).body
+	next(101)
+	// Now assigned, the viewer hears about Done too.
+	h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, ed)
+	next(202, 303)
+
+	// Milestones go to owners and editors.
+	var version int // task edits re-sync the milestone deadline and bump its version
+	h.db.W.QueryRow(`SELECT version FROM milestones WHERE id = ?`, str(milestone, "id")).Scan(&version)
+	h.expect(200, "PATCH", "/milestones/"+str(milestone, "id"), J{"version": version, "status": "Complete"}, raj)
+	check(t, strings.Contains(next(101).Text, "Milestone complete: Foundation"), "milestone notice")
+
+	// Disconnecting: /stop in Telegram, or the button in the app.
+	check(t, strings.HasPrefix(Reply(msg("/stop", 202, "private")), "Disconnected"), "/stop unlinks")
+	check(t, h.expect(200, "GET", "/telegram", nil, vee).body.(J)["connected"] == false, "vee unlinked")
+	h.expect(204, "DELETE", "/telegram", nil, ed)
+	check(t, h.expect(200, "GET", "/telegram", nil, ed).body.(J)["connected"] == false, "ed unlinked")
+}

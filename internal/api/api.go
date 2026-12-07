@@ -30,6 +30,7 @@ type Options struct {
 	FilesMaxBytes int64
 	Web           fs.FS // built frontend (index.html at the root)
 	Mailer        Mailer
+	TelegramBot   string // client bot @username without the @; empty disables Telegram
 }
 
 // Mailer sends an email. Implemented by *mail.Mailer; nil disables sending.
@@ -46,6 +47,7 @@ type server struct {
 	invites      *auth.Limiter
 	resetsByIP   *auth.Limiter
 	resetsByName *auth.Limiter
+	tgCodes      *auth.Limiter
 }
 
 func New(o Options) http.Handler {
@@ -57,6 +59,7 @@ func New(o Options) http.Handler {
 		invites:      auth.NewLimiter(30, 10*time.Minute),
 		resetsByIP:   auth.NewLimiter(10, 10*time.Minute),
 		resetsByName: auth.NewLimiter(3, time.Hour),
+		tgCodes:      auth.NewLimiter(10, 10*time.Minute),
 	}
 	mux := http.NewServeMux()
 	route := func(pattern string, h http.HandlerFunc) {
@@ -95,6 +98,9 @@ func New(o Options) http.Handler {
 	route("DELETE /subtasks/{id}", s.authed(s.deleteSubtask))
 	route("POST /subtasks/{id}/notes", s.authed(s.addNote("subtask")))
 	route("DELETE /notes/{id}", s.authed(s.deleteNote))
+	route("GET /telegram", s.authed(s.telegramStatus))
+	route("POST /telegram/link", s.authed(s.telegramLink))
+	route("DELETE /telegram", s.authed(s.telegramUnlink))
 	route("GET /admin/users", s.authed(s.adminUsers))
 	route("POST /admin/users", s.authed(s.adminCreateUser))
 	route("PATCH /admin/users/{id}", s.authed(s.adminUpdateUser))

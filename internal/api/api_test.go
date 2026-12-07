@@ -33,11 +33,12 @@ const password = "CorrectHorseBatteryStaple42!"
 type J = map[string]any
 
 type harness struct {
-	t      *testing.T
-	origin string
-	db     *db.DB
-	store  *store.Store
-	mail   chan mail.Message // invitation emails the server sent
+	t       *testing.T
+	origin  string
+	db      *db.DB
+	store   *store.Store
+	mail    chan mail.Message // invitation emails the server sent
+	notices chan store.Notice // Telegram notices the store emitted
 }
 
 // fakeMailer records messages instead of sending them.
@@ -76,10 +77,17 @@ func newHarness(t *testing.T) *harness {
 	origin := "http://" + srv.Listener.Addr().String()
 	st := store.New(d, files, origin)
 	sent := make(chan mail.Message, 16)
-	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent)})
+	notices := make(chan store.Notice, 64)
+	st.OnNotice(func(n store.Notice) {
+		select {
+		case notices <- n:
+		default:
+		}
+	})
+	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent), TelegramBot: "fieldline_test_bot"})
 	srv.Start()
 	t.Cleanup(srv.Close)
-	return &harness{t: t, origin: origin, db: d, store: st, mail: sent}
+	return &harness{t: t, origin: origin, db: d, store: st, mail: sent, notices: notices}
 }
 
 func (h *harness) request(method, path string, body any, cookie string) resp {

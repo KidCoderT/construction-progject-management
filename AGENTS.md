@@ -33,6 +33,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
   only the demo-named projects.
 - `go run ./cmd/fieldline mail test <address>` sends one email to check the
   Gmail credentials.
+- `go run ./cmd/fieldline telegram connect-ops` links the developer's chat to
+  the ops bot (saved in the `settings` table).
 - `go run ./cmd/fieldline import --from <old.sqlite>` copies a database from the
   old Node/Better Auth server into an empty, migrated database.
   - The server refuses to open a legacy database directly. It detects one by its
@@ -124,7 +126,20 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - Invitation email goes through Gmail SMTP (`internal/mail`) when
   `GMAIL_ACCOUNT` and `APP_PASSWORD` are set. It is sent in a goroutine after
   the response and is best effort. Without credentials, copy the link from the
-  "Share the creation link" dialog. Telegram is not wired up yet.
+  "Share the creation link" dialog.
+- Telegram (`internal/telegram`) is two bots over long polling:
+  - Client bot (`TELEGRAM_BOT_TOKEN`): links a chat with an 8-character
+    one-time code (hashed, 10 minutes) carried by `t.me/<bot>?start=<code>`.
+    Store mutations build `store.Notice`s inside their transaction and emit
+    them after commit through `Store.OnNotice`. Recipients mirror visibility:
+    viewers hear only about tasks assigned to them, and the actor is never
+    notified. Delivery is best effort; a blocked bot unlinks the chat.
+  - Ops bot (`TELEGRAM_OPS_TOKEN`): `telegram.Alerts` wraps the slog handler,
+    so any `slog.Error` alerts the developer. Never log at Error level from the
+    alert path itself.
+  - Bot API errors drop the request URL, because it contains the token.
+- Tests read emitted notices from the harness's `notices` channel and call
+  `telegram.Reply` directly; nothing talks to Telegram.
 - Tests inject a fake `api.Options.Mailer`; never send real mail from tests.
 - `APP_ORIGIN` must be the address the browser uses, which is
   `http://localhost:5173` with Vite.

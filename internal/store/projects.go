@@ -190,6 +190,7 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 		return nil, err
 	}
 	var m *Milestone
+	var notices []Notice
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if m, err = getMilestone(ctx, tx, id); err != nil {
@@ -214,9 +215,22 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 		if err != nil {
 			return err
 		}
-		m, err = getMilestone(ctx, tx, id)
-		return err
+		wasComplete := m.Status == "Complete"
+		if m, err = getMilestone(ctx, tx, id); err != nil {
+			return err
+		}
+		if m.Status == "Complete" && !wasComplete {
+			n, err := s.milestoneDoneNotice(ctx, tx, userID, m)
+			if err != nil {
+				return err
+			}
+			notices = append(notices, n)
+		}
+		return nil
 	})
+	if err == nil {
+		s.emit(notices)
+	}
 	return m, err
 }
 

@@ -203,6 +203,7 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 		return nil, err
 	}
 	var t *Task
+	var notices []Notice
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := requireRole(ctx, tx, in.ProjectID, userID, canEdit...); err != nil {
 			return err
@@ -233,9 +234,17 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 			syncMilestoneDeadline(ctx, tx, in.MilestoneID)); err != nil {
 			return err
 		}
+		n, err := s.assignedNotice(ctx, tx, userID, id, nil, a.userIDs)
+		if err != nil {
+			return err
+		}
+		notices = append(notices, n)
 		t, err = fullTask(ctx, tx, id)
 		return err
 	})
+	if err == nil {
+		s.emit(notices)
+	}
 	return t, err
 }
 
@@ -254,6 +263,7 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		return nil, err
 	}
 	var t *Task
+	var notices []Notice
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		cur, err := getTask(ctx, tx, id)
 		if err != nil {
@@ -308,9 +318,25 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 			return err
 		}
 		if a != nil {
+			before, err := list(ctx, tx, scanString, `SELECT user_id FROM task_assignments WHERE task_id = ?`, id)
+			if err != nil {
+				return err
+			}
 			if err := setAssignees(ctx, tx, cur.ProjectID, id, a); err != nil {
 				return err
 			}
+			n, err := s.assignedNotice(ctx, tx, userID, id, before, a.userIDs)
+			if err != nil {
+				return err
+			}
+			notices = append(notices, n)
+		}
+		if status == "Done" && cur.Status != "Done" {
+			n, err := s.taskDoneNotice(ctx, tx, userID, cur.ProjectID, id)
+			if err != nil {
+				return err
+			}
+			notices = append(notices, n)
 		}
 		if in.PredecessorTaskIDs != nil {
 			if err := setPredecessors(ctx, tx, cur.ProjectID, id, preds); err != nil {
@@ -328,6 +354,9 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		t, err = fullTask(ctx, tx, id)
 		return err
 	})
+	if err == nil {
+		s.emit(notices)
+	}
 	return t, err
 }
 

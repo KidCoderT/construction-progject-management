@@ -410,3 +410,36 @@ func remove(w http.ResponseWriter, r *http.Request, u *store.User, fn func(conte
 	}
 	return noContent(w)
 }
+
+// --- telegram -------------------------------------------------------------------
+
+func (s *server) telegramStatus(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	linked, err := s.Store.TelegramLinked(r.Context(), u.ID)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"enabled": s.TelegramBot != "", "connected": linked, "bot": s.TelegramBot})
+}
+
+// telegramLink returns a one-time code and the t.me link that carries it.
+// Tapping Start in Telegram sends the code to the bot, which links the chat.
+func (s *server) telegramLink(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	if s.TelegramBot == "" {
+		return &store.Error{Status: 503, Msg: "Telegram isn't set up on this server"}
+	}
+	if !s.tgCodes.Allow(u.ID) {
+		return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
+	}
+	code, err := s.Store.NewTelegramCode(r.Context(), u.ID)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]string{"code": code, "bot": s.TelegramBot, "url": "https://t.me/" + s.TelegramBot + "?start=" + code})
+}
+
+func (s *server) telegramUnlink(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	if err := s.Store.UnlinkTelegram(r.Context(), u.ID); err != nil {
+		return err
+	}
+	return noContent(w)
+}

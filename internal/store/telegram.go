@@ -1,0 +1,199 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"fieldline/internal/auth"
+	"fieldline/internal/db"
+)
+
+const telegramCodeLifetime = 10 * time.Minute
+
+// Notice is a Telegram message for linked chats. It is worked out inside the
+// transaction that caused it and handed to OnNotice after the commit.
+type Notice struct {
+	ChatIDs []int64
+	Text    string
+}
+
+// OnNotice sets where notices go. Without it they are dropped. Set it before
+// serving; it is not safe to change while requests run.
+func (s *Store) OnNotice(f func(Notice)) { s.onNotice = f }
+
+func (s *Store) emit(notices []Notice) {
+	if s.onNotice == nil {
+		return
+	}
+	for _, n := range notices {
+		if len(n.ChatIDs) > 0 {
+			s.onNotice(n)
+		}
+	}
+}
+
+func chatIDs(ctx context.Context, q querier, query string, args ...any) ([]int64, error) {
+	return list(ctx, q, func(r scanner) (id int64, err error) { return id, r.Scan(&id) }, query, args...)
+}
+
+func displayName(ctx context.Context, q querier, userID string) string {
+	var name string
+	q.QueryRowContext(ctx, `SELECT coalesce(nullif(name, ''), username) FROM users WHERE id = ?`, userID).Scan(&name)
+	return name
+}
+
+// taskContext names a task's project and milestone for a notice.
+func taskContext(ctx context.Context, q querier, taskID string) (task, project, milestone string) {
+	q.QueryRowContext(ctx, `SELECT t.name, p.name, m.name FROM tasks t JOIN projects p ON p.id = t.project_id
+		JOIN milestones m ON m.id = t.milestone_id WHERE t.id = ?`, taskID).Scan(&task, &project, &milestone)
+	return
+}
+
+// taskDoneNotice goes to every linked member except the actor. Viewers hear
+// only about tasks assigned to them, because that is all they can see.
+func (s *Store) taskDoneNotice(ctx context.Context, q querier, actorID, projectID, taskID string) (Notice, error) {
+	ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM project_memberships m JOIN telegram_links l ON l.user_id = m.user_id
+		WHERE m.project_id = ? AND m.user_id <> ? AND (m.role <> 'viewer'
+		  OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = ? AND a.user_id = m.user_id))`, projectID, actorID, taskID)
+	task, project, milestone := taskContext(ctx, q, taskID)
+	return Notice{ChatIDs: ids, Text: fmt.Sprintf("✅ %s is done\n%s · %s\nMarked by %s\n%s/projects/",
+		task, project, milestone, displayName(ctx, q, actorID), s.origin)}, err
+}
+
+// assignedNotice tells newly assigned people, except the actor.
+func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID string, before, after []string) (Notice, error) {
+	var added []any
+	for _, id := range after {
+		if id != actorID && !slices.Contains(before, id) {
+			added = append(added, id)
+		}
+	}
+	if len(added) == 0 {
+		return Notice{}, nil
+	}
+	ids, err := chatIDs(ctx, q, `SELECT chat_id FROM telegram_links WHERE user_id IN (?`+strings.Repeat(", ?", len(added)-1)+`)`, added...)
+	task, project, milestone := taskContext(ctx, q, taskID)
+	return Notice{ChatIDs: ids, Text: fmt.Sprintf("📋 %s assigned you to %s\n%s · %s\n%s/projects/",
+		displayName(ctx, q, actorID), task, project, milestone, s.origin)}, err
+}
+
+// milestoneDoneNotice goes to linked owners and editors except the actor.
+func (s *Store) milestoneDoneNotice(ctx context.Context, q querier, actorID string, m *Milestone) (Notice, error) {
+	ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM project_memberships pm JOIN telegram_links l ON l.user_id = pm.user_id
+		WHERE pm.project_id = ? AND pm.user_id <> ? AND pm.role <> 'viewer'`, m.ProjectID, actorID)
+	var project string
+	q.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, m.ProjectID).Scan(&project)
+	return Notice{ChatIDs: ids, Text: fmt.Sprintf("🏁 Milestone complete: %s\n%s\nMarked by %s\n%s/projects/",
+		m.Name, project, displayName(ctx, q, actorID), s.origin)}, err
+}
+
+// --- linking ------------------------------------------------------------------
+
+// NormalizeTelegramCode accepts a code as typed ("abcd efgh", "/start ABCDEFGH").
+func NormalizeTelegramCode(s string) string {
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "/start"))
+	return strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(s))
+}
+
+// NewTelegramCode makes an 8-character one-time code (base32, about 40 bits)
+// that links the user's Telegram chat. It replaces the user's older codes.
+// ponytail: short so it can be typed; the 10-minute life and the per-user
+// rate limit in the API keep guessing out of reach.
+func (s *Store) NewTelegramCode(ctx context.Context, userID string) (string, error) {
+	code := rand.Text()[:8]
+	now := time.Now()
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_link_codes WHERE user_id = ? OR expires_at <= ?`, userID, db.Time(now)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO telegram_link_codes (code_hash, user_id, expires_at) VALUES (?, ?, ?)`,
+			auth.HashToken(code), userID, db.Time(now.Add(telegramCodeLifetime)))
+		return err
+	})
+	return code, err
+}
+
+// LinkTelegram consumes a code and links chatID to its account, replacing any
+// earlier link of that account or of that chat.
+func (s *Store) LinkTelegram(ctx context.Context, code string, chatID int64) (*User, error) {
+	var u *User
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM telegram_link_codes c JOIN users u ON u.id = c.user_id
+			WHERE c.code_hash = ? AND c.expires_at > ? AND u.disabled_at IS NULL`, auth.HashToken(NormalizeTelegramCode(code)), db.Now())
+		if u, err = scanUser(row.Scan); errors.Is(err, sql.ErrNoRows) {
+			return fail(400, "That code is invalid or has expired")
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_link_codes WHERE user_id = ?`, u.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_links WHERE user_id = ? OR chat_id = ?`, u.ID, chatID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO telegram_links (user_id, chat_id, linked_at) VALUES (?, ?, ?)`, u.ID, chatID, db.Now()); err != nil {
+			return err
+		}
+		return audit(ctx, tx, u.ID, "user.telegram", "%s connected Telegram", describe(ctx, tx, u.ID))
+	})
+	return u, err
+}
+
+// TelegramLinked reports whether the user has a linked chat.
+func (s *Store) TelegramLinked(ctx context.Context, userID string) (bool, error) {
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM telegram_links WHERE user_id = ?`, userID).Scan(&n)
+	return n > 0, err
+}
+
+// UnlinkTelegram removes the user's link.
+func (s *Store) UnlinkTelegram(ctx context.Context, userID string) error {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if ok, err := changed(tx.ExecContext(ctx, `DELETE FROM telegram_links WHERE user_id = ?`, userID)); err != nil || !ok {
+			return err
+		}
+		return audit(ctx, tx, userID, "user.telegram", "%s disconnected Telegram", describe(ctx, tx, userID))
+	})
+}
+
+// UnlinkTelegramChat removes the link of a chat (the user sent /stop or
+// blocked the bot). It reports whether there was one.
+func (s *Store) UnlinkTelegramChat(ctx context.Context, chatID int64) (bool, error) {
+	var userID string
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `DELETE FROM telegram_links WHERE chat_id = ? RETURNING user_id`, chatID).Scan(&userID); err != nil {
+			return err
+		}
+		return audit(ctx, tx, userID, "user.telegram", "%s disconnected Telegram", describe(ctx, tx, userID))
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// --- settings -----------------------------------------------------------------
+
+// Setting reads a server-wide value; a missing key is "".
+func (s *Store) Setting(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.db.R.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
+		return err
+	})
+}

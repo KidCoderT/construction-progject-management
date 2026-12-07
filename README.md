@@ -117,8 +117,23 @@ password) set, adding someone who has no account emails them the link from
 "<your name> via Fieldline". Sending is best effort and failures are logged;
 the "Share the creation link" dialog always shows the link too. Check the
 credentials with `fieldline mail test <address>`. The link uses `APP_ORIGIN`,
-so set it to the public address before inviting real people. Telegram is not
-wired up yet.
+so set it to the public address before inviting real people.
+
+**Telegram.** Two separate bots, both optional, both use long polling (no
+public URL or webhook needed):
+
+- *Client bot* (`TELEGRAM_BOT_TOKEN`). Users press **Connect Telegram** in the
+  top bar, tap the link, and tap **Start**; the bot receives a one-time code
+  and links that chat. They then get a message when a task they can see is
+  finished, a milestone is completed, or they are assigned work. Never for
+  their own changes. `/stop` in Telegram or **Disconnect** in the app unlinks.
+- *Ops bot* (`TELEGRAM_OPS_TOKEN`). Every error the server logs is sent to the
+  developer's chat (repeats of one error are muted for 10 minutes), plus a
+  message on start and on clean stop. Link it once with
+  `fieldline telegram connect-ops`, then restart the server.
+
+A dead server can't report itself. For downtime alerts, point a free uptime
+monitor (UptimeRobot, Healthchecks.io) at the site; both can message Telegram.
 
 ## Commands
 
@@ -131,6 +146,7 @@ wired up yet.
 | `fieldline seed` | Demo data (development only). |
 | `fieldline import --from <old.sqlite>` | Copy a database from the previous Node server into an empty, migrated one. |
 | `fieldline mail test <address>` | Send one test email with the configured Gmail account. |
+| `fieldline telegram connect-ops` | Link your Telegram chat to the alerts bot (prints a link, waits for Start). |
 | `npm run dev:web` | Vite dev server on 5173. |
 | `npm run build` | Build the UI into `web/dist/` (embedded on the next `go build`). |
 | `go test ./...` | API parity suite (in-process, temp DB) and auth tests. |
@@ -158,9 +174,11 @@ Set these in the environment or in a private `.env` next to the binary:
 | `DATABASE_PATH` | An absolute path outside any public web directory. |
 | `FILES_DIR` | An absolute path outside any public web directory. `FILES_MAX_BYTES` caps uploads (default 25 MB). |
 | `HOST`, `PORT` | `127.0.0.1` and an unused local port. |
+| `GMAIL_ACCOUNT`, `APP_PASSWORD` | Optional. Invitation and password reset email. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OPS_TOKEN` | Optional. The client notifications bot and the developer alerts bot; must be two different bots. |
 
-There are no other secrets. Sessions are random tokens, and the database
-stores only their hashes.
+Treat the app password and bot tokens as secrets. Sessions are random tokens,
+and the database stores only their hashes.
 
 ### First start and upgrades
 

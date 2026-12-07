@@ -227,6 +227,14 @@ The API injects the interface via `api.Options.Mailer`, so tests and dev run wit
 
 ## 8. Telegram
 
+> **As built (2026-12-07).** Two bots, both on long polling; no webhook.
+> The *client bot* (`TELEGRAM_BOT_TOKEN`) links accounts with an 8-character
+> one-time code in `t.me/<bot>?start=<code>` (typed by hand as a fallback) and
+> sends task-done, milestone-complete and assignment notices, best effort.
+> The *ops bot* (`TELEGRAM_OPS_TOKEN`) sends every `slog.Error` to the
+> developer, linked once with `fieldline telegram connect-ops`. The webhook,
+> the outbox and Telegram sign-in codes below are not built yet.
+
 **Setup.** Settings: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET`.
 
 - `fieldline serve` calls `setWebhook` with `secret_token` at startup.
