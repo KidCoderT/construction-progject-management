@@ -193,12 +193,16 @@ func (s *Store) SetPassword(ctx context.Context, identifier, password string) (*
 	return u, err
 }
 
-// setPassword replaces the hash and signs the account out everywhere.
+// setPassword replaces the hash, signs the account out everywhere and voids
+// any reset links.
 func setPassword(ctx context.Context, tx *sql.Tx, userID, hash string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, hash, db.Now(), userID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM password_resets WHERE user_id = ?`, userID)
 	return err
 }
 

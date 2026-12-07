@@ -106,6 +106,11 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Work assigned before sign-up uses `pending:` + base64url(sha256(email)).
   - Revoking an invitation clears that pending work; an invitation that expires
     keeps it.
+- **Password reset.** `POST /auth/password-reset` always answers 204, so it
+  never reveals whether an account exists (503 when mail isn't configured).
+  Links live in `password_resets` (token SHA-256 only, 1 hour). `setPassword`
+  deletes the account's sessions and reset links, so every password change
+  voids outstanding links.
 - **Files.** Each attachment's `id` is its filename on disk inside `FILES_DIR`.
   - The MIME type is sniffed from the content.
   - Allowed types are jpeg, png, gif, webp, svg and pdf.

@@ -24,9 +24,34 @@ function onSubmit(form, action) {
 }
 
 function renderLogin(onAuthenticated) {
-  card(`${brand}<p class="eyebrow">Welcome back</p><h1>Sign in to your workspace</h1><p class="auth-intro">Use your email or username.</p><form id="loginForm"><label>Email or username<input name="identifier" required autocomplete="username" autofocus></label><label>Password<input name="password" type="password" required autocomplete="current-password"></label><p class="auth-error" role="alert" hidden></p><button class="button primary" type="submit">Sign in</button></form>`);
+  card(`${brand}<p class="eyebrow">Welcome back</p><h1>Sign in to your workspace</h1><p class="auth-intro">Use your email or username.</p><form id="loginForm"><label>Email or username<input name="identifier" required autocomplete="username" autofocus></label><label>Password<input name="password" type="password" required autocomplete="current-password"></label><p class="auth-error" role="alert" hidden></p><button class="button primary" type="submit">Sign in</button></form><button class="auth-link" id="forgotPassword" type="button">Forgot password?</button>`);
   onSubmit(authScreen.querySelector('#loginForm'), async ({ identifier, password }) => {
     await api.signIn(identifier.trim(), password);
+    await onAuthenticated();
+  });
+  authScreen.querySelector('#forgotPassword').addEventListener('click', () => renderForgot(onAuthenticated, authScreen.querySelector('#loginForm').elements.identifier.value));
+}
+
+function renderForgot(onAuthenticated, identifier = '') {
+  card(`${brand}<p class="eyebrow">Password help</p><h1>Reset your password</h1><p class="auth-intro">Enter your email or username. If it matches an account, we'll email a link to choose a new password.</p><form id="forgotForm"><label>Email or username<input name="identifier" required autocomplete="username" autofocus></label><p class="auth-error" role="alert" hidden></p><button class="button primary" type="submit">Email me a link</button></form><button class="auth-link" id="backToLogin" type="button">Back to sign in</button>`);
+  const form = authScreen.querySelector('#forgotForm');
+  form.elements.identifier.value = identifier;
+  authScreen.querySelector('#backToLogin').addEventListener('click', () => renderLogin(onAuthenticated));
+  onSubmit(form, async ({ identifier: value }) => {
+    await api.requestPasswordReset(value.trim());
+    card(`${brand}<h1>Check your email</h1><p class="auth-intro">If <strong>${escapeHtml(value.trim())}</strong> matches an account, a reset link is on its way. It works once and expires in 1 hour. Check spam if it doesn't arrive.</p><button class="button primary" id="backToLogin" type="button">Back to sign in</button>`);
+    authScreen.querySelector('#backToLogin').addEventListener('click', () => renderLogin(onAuthenticated));
+  });
+}
+
+function renderReset(token, onAuthenticated) {
+  const leave = () => history.replaceState({}, '', location.pathname);
+  card(`${brand}<p class="eyebrow">Password help</p><h1>Choose a new password</h1><p class="auth-intro">You'll be signed out on every other device.</p><form id="resetForm"><label>New password<input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" autofocus></label><label>Confirm password<input name="confirmPassword" type="password" required minlength="12" autocomplete="new-password"></label><p class="auth-error" role="alert" hidden></p><button class="button primary" type="submit">Set password and sign in</button></form><button class="auth-link" id="backToLogin" type="button">Back to sign in</button>`);
+  authScreen.querySelector('#backToLogin').addEventListener('click', () => { leave(); renderLogin(onAuthenticated); });
+  onSubmit(authScreen.querySelector('#resetForm'), async ({ password, confirmPassword }) => {
+    if (password !== confirmPassword) throw new Error('Passwords do not match');
+    await api.resetPassword(token, password);
+    leave();
     await onAuthenticated();
   });
 }
@@ -56,8 +81,9 @@ async function renderInvitation(token, onAuthenticated) {
 
 export async function showAuthScreen(onAuthenticated) {
   document.querySelector('#appShell').hidden = true;
-  const token = new URLSearchParams(location.search).get('invite');
-  if (token) await renderInvitation(token, onAuthenticated);
+  const params = new URLSearchParams(location.search);
+  if (params.get('invite')) await renderInvitation(params.get('invite'), onAuthenticated);
+  else if (params.get('reset')) renderReset(params.get('reset'), onAuthenticated);
   else renderLogin(onAuthenticated);
 }
 

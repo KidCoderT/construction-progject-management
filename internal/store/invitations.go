@@ -31,6 +31,7 @@ type InviteResult struct {
 	ProjectName string `json:"projectName,omitempty"`
 	ExpiresAt   string `json:"expiresAt,omitempty"`
 	InviteURL   string `json:"inviteUrl,omitempty"`
+	Emailed     bool   `json:"emailed,omitempty"` // set by the API when it mails the link
 }
 
 func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in InviteInput) (*InviteResult, error) {

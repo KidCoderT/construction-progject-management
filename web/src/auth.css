@@ -8,6 +8,8 @@
 .auth-card label{display:block;color:#3d5664;font-size:12px;font-weight:700;margin-bottom:17px}
 .auth-card input{display:block;width:100%;margin-top:8px;padding:12px 13px;border:1px solid #cfdbdf;border-radius:6px;background:#fff;color:#1d3848;font-size:14px}
 .auth-card .button.primary{width:100%;margin-top:7px;padding:12px}
+.auth-link{display:block;margin:16px auto 0;padding:4px;border:0;background:none;color:#245b75;font-size:13px;font-weight:700;cursor:pointer}
+.auth-link:hover{text-decoration:underline}
 .auth-error{background:#fae9e7;color:#9e3c37;border-radius:6px;padding:10px 12px;font-size:12px}
 .account-name{color:#526c79;font-weight:700;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .role-label{display:inline-block;text-transform:capitalize;font-size:11px;font-weight:750;color:#dba73e;margin-left:6px}

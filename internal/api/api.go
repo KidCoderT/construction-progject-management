@@ -44,6 +44,8 @@ type server struct {
 	signInByIP   *auth.Limiter
 	signInByName *auth.Limiter
 	invites      *auth.Limiter
+	resetsByIP   *auth.Limiter
+	resetsByName *auth.Limiter
 }
 
 func New(o Options) http.Handler {
@@ -53,6 +55,8 @@ func New(o Options) http.Handler {
 		signInByIP:   auth.NewLimiter(30, 10*time.Minute),
 		signInByName: auth.NewLimiter(10, 10*time.Minute),
 		invites:      auth.NewLimiter(30, 10*time.Minute),
+		resetsByIP:   auth.NewLimiter(10, 10*time.Minute),
+		resetsByName: auth.NewLimiter(3, time.Hour),
 	}
 	mux := http.NewServeMux()
 	route := func(pattern string, h http.HandlerFunc) {
@@ -63,6 +67,8 @@ func New(o Options) http.Handler {
 	route("GET /session", s.session)
 	route("POST /auth/sign-in", s.signIn)
 	route("POST /auth/sign-out", s.signOut)
+	route("POST /auth/password-reset", s.requestPasswordReset)
+	route("POST /auth/password-reset/confirm", s.confirmPasswordReset)
 	route("GET /invitations/{token}", s.invitation)
 	route("POST /invitations/accept", s.acceptInvitation)
 

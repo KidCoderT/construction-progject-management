@@ -765,13 +765,16 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       renderMembers(projectId, await api.members(projectId));
       event.target.reset();
       if (invite.added) await refreshWorkspace(`${invite.name || invite.email} added to the project`);
-      else showInviteLink(invite.inviteUrl);
+      else showInviteLink(invite);
     } catch (error) { showFormError(event.target, error.message); }
     finally { button.disabled = false; }
   });
 
-  function showInviteLink(inviteUrl) {
-    $('#inviteLinkField').value = inviteUrl;
+  function showInviteLink(invite) {
+    $('#inviteLinkIntro').textContent = invite.emailed
+      ? `We emailed this link to ${invite.email}. You can also copy it and send it yourself.`
+      : 'Send this link to the person so they can create their account and join the project.';
+    $('#inviteLinkField').value = invite.inviteUrl;
     $('#inviteLinkDialog').showModal();
   }
 

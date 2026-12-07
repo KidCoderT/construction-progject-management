@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"fieldline/internal/auth"
@@ -68,6 +69,68 @@ func (s *server) signOut(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/projects", MaxAge: -1, HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode})
 	noContent(w)
+}
+
+// requestPasswordReset emails a one-time link. It answers 204 whether or not
+// the account exists, so the form can't be used to find accounts.
+func (s *server) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
+	err := func() error {
+		in, err := decode[struct {
+			Identifier string `json:"identifier"`
+		}](w, r)
+		if err != nil {
+			return err
+		}
+		if s.Mailer == nil || !s.Mailer.Enabled() {
+			return &store.Error{Status: 503, Msg: "Password reset email isn't set up here. Ask an admin to reset your password."}
+		}
+		id := strings.ToLower(strings.TrimSpace(in.Identifier))
+		if !s.resetsByIP.Allow(clientIP(r)) || !s.resetsByName.Allow(id) {
+			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
+		}
+		u, link, err := s.Store.RequestPasswordReset(r.Context(), id)
+		if err != nil {
+			return err
+		}
+		if u != nil {
+			go s.sendPasswordReset(u, link)
+		}
+		return noContent(w)
+	}()
+	if err != nil {
+		writeError(w, err)
+	}
+}
+
+func (s *server) sendPasswordReset(u *store.User, link string) {
+	text := fmt.Sprintf("Hi %s,\n\nSomeone asked to reset the password for your Fieldline account (@%s). Open this link within 1 hour to choose a new one:\n\n%s\n\nThe link works once. If you didn't ask for this, ignore this email; your password stays the same.\n",
+		cmp.Or(u.Name, u.Username), u.Username, link)
+	if err := s.Mailer.Send(mail.Message{To: u.Email, From: mail.NameSupport, Subject: "Reset your Fieldline password", Text: text}); err != nil {
+		slog.Error("password reset email failed", "err", err, "user", u.ID)
+	}
+}
+
+func (s *server) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
+	err := func() error {
+		if !s.resetsByIP.Allow(clientIP(r)) {
+			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
+		}
+		in, err := decode[struct {
+			Token    string `json:"token"`
+			Password string `json:"password"`
+		}](w, r)
+		if err != nil {
+			return err
+		}
+		u, err := s.Store.ResetPassword(r.Context(), in.Token, in.Password)
+		if err != nil {
+			return err
+		}
+		return s.startSession(w, r, u)
+	}()
+	if err != nil {
+		writeError(w, err)
+	}
 }
 
 func (s *server) invitation(w http.ResponseWriter, r *http.Request) {
@@ -200,13 +263,14 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 	// SMTP server never delays the response. Delivery is best effort: the
 	// invite exists and its link is in the response either way.
 	if !res.Added && s.Mailer != nil && s.Mailer.Enabled() {
-		go s.sendInvite(u, res)
+		res.Emailed = true
+		go s.sendInvite(u, *res)
 	}
 	return writeJSON(w, 201, res)
 }
 
 // sendInvite mails the one-time link under "<inviter> via Fieldline".
-func (s *server) sendInvite(inviter *store.User, res *store.InviteResult) {
+func (s *server) sendInvite(inviter *store.User, res store.InviteResult) {
 	name := cmp.Or(inviter.Name, inviter.Username)
 	subject := fmt.Sprintf("%s invited you to %s on Fieldline", name, res.ProjectName)
 	text := fmt.Sprintf("%s added you to %q as %s.\n\nOpen this link to set your name, username and password:\n\n%s\n\nThis link expires on %s. If you were not expecting this, ignore this email.\n",

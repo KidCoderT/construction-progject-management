@@ -27,6 +27,10 @@ is online only.
   opens it, picks a name, username, and password, and is signed in. Opening
   the link accepts every open invitation for that email at once.
 - **Sign-in.** Use your email or username, plus your password.
+- **Forgot password.** "Forgot password?" on the sign-in page emails a link
+  from "Fieldline Support". It works once, expires in 1 hour, and signs the
+  account out everywhere else. It needs email set up (see below); without it,
+  an admin resets the password from the admin panel.
 - **Project roles.** Each person can have a different role in each project:
   - Owners manage the project, its people, and its milestones.
   - Editors can view and change every task.
