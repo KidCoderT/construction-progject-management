@@ -16,8 +16,10 @@ async function request(path, { method = 'GET', body, ...options } = {}) {
     window.dispatchEvent(new Event('fieldline:connection-lost'));
     throw error;
   }
-  if (response.status >= 500) window.dispatchEvent(new Event('fieldline:connection-lost'));
   const contentType = response.headers.get('content-type') || '';
+  // A 5xx without our JSON body came from a proxy, not the app: the server is down.
+  // The app's own 5xx (e.g. 503 "email isn't set up") is shown like any other error.
+  if (response.status >= 500 && !contentType.includes('application/json')) window.dispatchEvent(new Event('fieldline:connection-lost'));
   const result = contentType.includes('application/json') ? await response.json() : await response.text();
   if (!response.ok) {
     const message = typeof result === 'object' && result !== null

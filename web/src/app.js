@@ -20,10 +20,11 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   const formatDate = (value, options = { day: 'numeric', month: 'short', year: 'numeric' }) => value ? new Date(`${value}T12:00:00`).toLocaleDateString(undefined, options) : '—';
   const daysUntil = (value) => Math.round((new Date(`${value}T12:00:00`) - new Date(`${localDate()}T12:00:00`)) / 86400000);
   const isOverdue = (value) => Boolean(value) && daysUntil(value) < 0;
-  const formatDue = (value) => {
+  const formatDue = (value, status) => {
     if (!value) return '—';
     const days = daysUntil(value);
     const date = formatDate(value);
+    if (status === 'Done') return date;
     if (days < 0) return `Overdue ${Math.abs(days)}d · ${date}`;
     if (days === 0) return `Today · ${date}`;
     if (days === 1) return `Tomorrow · ${date}`;
@@ -250,10 +251,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       : '';
     const children = data.subtasks.filter((subtask) => subtask.taskId === task.id);
     const doneCount = children.filter((subtask) => subtask.status === 'Done').length;
-    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state">${editable ? `<input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} aria-label="Mark ${escapeHtml(subtask.name)} done">` : subtask.status === 'Done' ? '✓' : '○'}</span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${editable ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
+    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state">${editable ? `<input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} aria-label="Mark ${escapeHtml(subtask.name)} done">` : subtask.status === 'Done' ? '✓' : '○'}</span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${editable ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
     const childList = children.length ? `<div class="subtask-list"><span class="subtask-summary">Subtasks · ${doneCount}/${children.length} done</span><div role="list">${childRows}</div></div>` : '';
     const addSubtask = editable ? `<button class="text-button add-subtask" type="button" data-add-subtask="${escapeHtml(task.id)}">＋ Add subtask</button>` : '';
-    return `<tr><td><strong>${escapeHtml(task.name)}</strong>${blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${badge(task.status)}</td><td>${controls}</td></tr>`;
+    return `<tr><td><strong>${escapeHtml(task.name)}</strong>${blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${badge(task.status)}</td><td>${controls}</td></tr>`;
   }
 
   function renderProject(project) {
@@ -370,7 +371,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
         .sort((a, b) => a.due.localeCompare(b.due) || a.name.localeCompare(b.name));
       const predecessorSet = new Set(item?.predecessorTaskIds || []);
       $('#predecessorOptions').innerHTML = otherTasks.length
-        ? otherTasks.map((candidate) => `<label class="assignee-option"><input type="checkbox" name="predecessorTaskIds" value="${escapeHtml(candidate.id)}" ${predecessorSet.has(candidate.id) ? 'checked' : ''}><span>${escapeHtml(candidate.name)}<small>${escapeHtml(candidate.status)} · ${escapeHtml(formatDue(candidate.due))}</small></span></label>`).join('')
+        ? otherTasks.map((candidate) => `<label class="assignee-option"><input type="checkbox" name="predecessorTaskIds" value="${escapeHtml(candidate.id)}" ${predecessorSet.has(candidate.id) ? 'checked' : ''}><span>${escapeHtml(candidate.name)}<small>${escapeHtml(candidate.status)} · ${escapeHtml(formatDue(candidate.due, candidate.status))}</small></span></label>`).join('')
         : '<p class="muted">No other tasks in this project yet.</p>';
     }
     if (item) Object.keys(item).forEach((key) => { if (key !== 'assigneeUserIds' && key !== 'predecessorTaskIds' && form.elements[key]) form.elements[key].value = item[key]; });
@@ -458,7 +459,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     const preview = kind === 'image'
       ? `<a class="file-preview" href="${downloadUrl}" target="_blank" rel="noopener"><img class="file-thumb" src="${previewUrl}" alt="${escapeHtml(file.originalName)}" loading="lazy"></a>`
       : kind === 'pdf'
-        ? `<a class="file-preview" href="${downloadUrl}" target="_blank" rel="noopener"><iframe class="file-pdf" src="${previewUrl}" title="${escapeHtml(file.originalName)}"></iframe></a>`
+        ? `<a class="file-preview" href="${previewUrl}" target="_blank" rel="noopener" aria-label="Open ${escapeHtml(file.originalName)}"><span class="file-icon">PDF</span></a>`
         : '<span class="file-icon" aria-hidden="true">FILE</span>';
     return `<article class="file-item">${preview}<div class="file-meta"><a class="file-name" href="${downloadUrl}">${escapeHtml(file.originalName)}</a><small>${escapeHtml(formatBytes(file.sizeBytes))}</small></div>${canManage ? `<button class="icon-button" type="button" data-delete-file="${escapeHtml(file.id)}" aria-label="Delete file">×</button>` : ''}</article>`;
   }
@@ -574,6 +575,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       return openFilesDialog(parentType, parentId);
     }
     if (target.dataset.deleteNote) {
+      if (!confirm('Delete this note?')) return;
       try {
         await api.deleteNote(target.dataset.deleteNote);
         await refreshWorkspace();
@@ -607,6 +609,15 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     }
   });
 
+  // Unticking Done restores the status the item had when it was ticked here;
+  // otherwise it goes back to In progress, since someone already worked on it.
+  const statusBeforeDone = new Map();
+  const toggledStatus = (item, checked) => {
+    if (checked) { statusBeforeDone.set(item.id, item.status); return 'Done'; }
+    const before = statusBeforeDone.get(item.id);
+    statusBeforeDone.delete(item.id);
+    return before && before !== 'Done' ? before : 'In progress';
+  };
   document.addEventListener('change', async (event) => {
     if (event.target.id === 'taskFilter') { taskFilter = event.target.value; render(); }
     if (event.target.id === 'taskOwnerFilter') { taskOwnerFilter = event.target.value; render(); }
@@ -615,7 +626,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     if (event.target.dataset.toggleTask) {
       const task = data.tasks.find((item) => item.id === event.target.dataset.toggleTask);
       if (task && canEditTasks(task.projectId)) {
-        try { await runMutation(() => api.update('task', task.id, { status: event.target.checked ? 'Done' : 'Not started', version: task.version }), 'Task updated'); }
+        try { await runMutation(() => api.update('task', task.id, { status: toggledStatus(task, event.target.checked), version: task.version }), 'Task updated'); }
         catch { render(); }
       }
     }
@@ -623,7 +634,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       const subtask = data.subtasks.find((item) => item.id === event.target.dataset.toggleSubtask);
       if (subtask && canEditTasks(subtask.projectId)) {
         try { await runMutation(() => api.update('subtask', subtask.id, {
-          status: event.target.checked ? 'Done' : 'Not started', version: subtask.version,
+          status: toggledStatus(subtask, event.target.checked), version: subtask.version,
         }), 'Subtask updated'); }
         catch { render(); }
       }
