@@ -33,7 +33,8 @@ func TestTelegram(t *testing.T) {
 	milestone := h.expect(201, "POST", "/milestones", J{"projectId": projectID, "name": "Foundation", "due": "2026-06-01", "status": "Upcoming"}, raj).body
 	task := h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": "Pour footings", "due": "2026-05-01", "assigneeUserIds": []string{}}, raj).body
 
-	Reply := func(m telegram.Message) string { return telegram.Reply(ctx, h.store, m) }
+	bot := &telegram.Client{Store: h.store}
+	Reply := func(m telegram.Message) string { return bot.Reply(ctx, m) }
 	msg := func(text string, chat int64, kind string) telegram.Message {
 		var m telegram.Message
 		m.Text, m.Chat.ID, m.Chat.Type = text, chat, kind
@@ -135,6 +136,32 @@ func TestTelegram(t *testing.T) {
 	check(t, reminders[0].Text == "⏰ Due tomorrow\n• Pour slab (Tower B)\n• Strip forms (Tower B)", "ed's reminder: %q", reminders[0].Text)
 	remind(morning.Add(3 * time.Hour))
 	check(t, len(reminders) == 3, "sent twice in a day")
+
+	// /today lists ed's open tasks, soonest first.
+	day := func(days int) string { return time.Now().AddDate(0, 0, days).Format(time.DateOnly) }
+	for name, due := range map[string]string{"Backfill": day(0), "Cure slab": day(3)} {
+		h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": name, "due": due,
+			"assigneeUserIds": []string{ids["eddie"]}}, raj)
+		next(101)
+	}
+	later, _ := time.Parse(time.DateOnly, day(3))
+	got := Reply(msg("/today", 101, "private"))
+	check(t, got == "Your open tasks:\n• Pour slab (Tower B): overdue\n• Strip forms (Tower B): overdue\n• Backfill (Tower B): today\n• Cure slab (Tower B): "+later.Format("Mon 2 Jan"), "/today: %q", got)
+	check(t, strings.HasPrefix(Reply(msg("/today", 999, "private")), "This chat isn't connected"), "/today from an unlinked chat")
+
+	// /done: one match is marked Done like in the app; several ask for more.
+	got = Reply(msg("/done slab", 101, "private"))
+	check(t, got == "Several tasks match. Send a more exact name:\n• Pour slab (Tower B)\n• Cure slab (Tower B)", "ambiguous: %q", got)
+	got = Reply(msg("/done strip forms, all stacked", 101, "private"))
+	check(t, got == "✅ Strip forms is done", "/done: %q", got)
+	check(t, strings.Contains(next(303).Text, "Strip forms is done"), "done notice")
+	// A viewer can't edit, so nothing matches and nothing changes.
+	got = Reply(msg("/done Pour slab", 202, "private"))
+	check(t, strings.HasPrefix(got, "No open task you can edit"), "viewer /done: %q", got)
+	var status string
+	h.db.W.QueryRow(`SELECT status FROM tasks WHERE name = 'Pour slab'`).Scan(&status)
+	check(t, status == "Not started", "viewer changed the task: %s", status)
+	quiet()
 
 	// Disconnecting: /stop in Telegram, or the button in the app.
 	check(t, strings.HasPrefix(Reply(msg("/stop", 202, "private")), "Disconnected"), "/stop unlinks")

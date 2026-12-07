@@ -136,13 +136,15 @@ The browser only talks to the same-origin server under `/projects/api/`.
     notified. Finishing a task's last open predecessor tells its assignees
     it can start. `SendReminders` runs at start and every 15 minutes; from
     08:00 in `time.Local` (`TZ`) it sends "due tomorrow" lists once a day,
-    recording the day in `settings` first. Delivery is best effort; a blocked bot unlinks the chat.
+    recording the day in `settings` first. `telegram.Client.Reply` answers
+    `/today` and `/done <task>`; `/done` goes through `Store.UpdateTask`, so
+    roles, the version check and notices apply as in the app. Delivery is best effort; a blocked bot unlinks the chat.
   - Ops bot (`TELEGRAM_OPS_TOKEN`): `telegram.Alerts` wraps the slog handler,
     so any `slog.Error` alerts the developer. Never log at Error level from the
     alert path itself.
   - Bot API errors drop the request URL, because it contains the token.
 - Tests read emitted notices from the harness's `notices` channel and call
-  `telegram.Reply` directly; nothing talks to Telegram.
+  `telegram.Client.Reply` directly; nothing talks to Telegram.
 - Tests inject a fake `api.Options.Mailer`; never send real mail from tests.
 - `APP_ORIGIN` must be the address the browser uses, which is
   `http://localhost:5173` with Vite.

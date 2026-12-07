@@ -136,6 +136,61 @@ func (s *Store) DueReminders(ctx context.Context, day string) ([]Notice, error) 
 	return notices, err
 }
 
+// --- bot commands -------------------------------------------------------------
+
+// TaskRef is a task as the bot shows it.
+type TaskRef struct {
+	ID, Name, Project, Due string
+	Version                int
+}
+
+const taskRefFrom = `SELECT t.id, t.name, p.name, t.due, t.version FROM tasks t JOIN projects p ON p.id = t.project_id`
+
+func scanTaskRef(r scanner) (t TaskRef, err error) {
+	return t, r.Scan(&t.ID, &t.Name, &t.Project, &t.Due, &t.Version)
+}
+
+// ChatUser returns the enabled account linked to chatID.
+func (s *Store) ChatUser(ctx context.Context, chatID int64) (*User, error) {
+	u, err := scanUser(s.db.R.QueryRowContext(ctx, `SELECT `+userCols+` FROM telegram_links l JOIN users u ON u.id = l.user_id
+		WHERE l.chat_id = ? AND u.disabled_at IS NULL`, chatID).Scan)
+	return u, notFoundIf(err, "This chat isn't connected to Fieldline. Send /start for how to connect.")
+}
+
+// OpenTasks lists the user's assigned tasks that aren't Done, soonest first.
+func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error) {
+	return list(ctx, s.db.R, scanTaskRef, taskRefFrom+` JOIN task_assignments a ON a.task_id = t.id AND a.user_id = ?
+		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
+}
+
+// MatchTasks finds the open tasks the user may edit that text names, ignoring
+// case: the name contains text, or text starts with the name ("/done Pour
+// slab, all good"). Exact names win over partial matches.
+// ponytail: filters every open task the user can edit in Go, which keeps
+// LIKE escaping and Unicode case out of SQL. Move it into SQL if that list
+// gets large.
+func (s *Store) MatchTasks(ctx context.Context, userID, text string) ([]TaskRef, error) {
+	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t")+` AND pm.role IN ('owner', 'editor')
+		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
+	if err != nil {
+		return nil, err
+	}
+	text = strings.ToLower(strings.TrimSpace(text))
+	var exact, partial []TaskRef
+	for _, t := range open {
+		switch name := strings.ToLower(t.Name); {
+		case name == text:
+			exact = append(exact, t)
+		case strings.Contains(name, text) || strings.HasPrefix(text, name):
+			partial = append(partial, t)
+		}
+	}
+	if len(exact) > 0 {
+		return exact, nil
+	}
+	return partial, nil
+}
+
 // --- linking ------------------------------------------------------------------
 
 // NormalizeTelegramCode accepts a code as typed ("abcd efgh", "/start ABCDEFGH").

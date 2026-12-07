@@ -3,6 +3,7 @@ package telegram
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -10,17 +11,30 @@ import (
 	"fieldline/internal/store"
 )
 
-// Reply answers one message to the client bot. Messages in groups are
-// ignored (""), so a code pasted in a group chat links nothing.
-func Reply(ctx context.Context, st *store.Store, m Message) string {
+// Client answers messages to the client bot.
+type Client struct {
+	Store *store.Store
+}
+
+// Reply answers one message. Messages in groups are ignored (""), so a code
+// pasted in a group chat links nothing.
+func (c *Client) Reply(ctx context.Context, m Message) string {
 	if m.Chat.Type != "private" {
 		return ""
 	}
+	st := c.Store
 	text := strings.TrimSpace(m.Text)
+	command, arg, _ := strings.Cut(text, " ")
 	switch {
 	case text == "/start" || text == "/help":
-		return "Hi! I send Fieldline updates: finished tasks, completed milestones and new assignments.\n\n" +
-			"To connect, open Fieldline, choose Connect Telegram, and tap the link (or send me the code it shows)."
+		return "Hi! I send Fieldline updates: finished tasks, completed milestones, new assignments, tasks you can start, " +
+			"and each morning what's due tomorrow.\n\n" +
+			"To connect, open Fieldline, choose Connect Telegram, and tap the link (or send me the code it shows).\n\n" +
+			"Once connected:\n/today: your open tasks\n/done <task>: mark a task done\n/stop: disconnect"
+	case command == "/today":
+		return c.today(ctx, m.Chat.ID)
+	case command == "/done":
+		return c.done(ctx, m.Chat.ID, strings.TrimSpace(arg))
 	case text == "/stop":
 		if ok, err := st.UnlinkTelegramChat(ctx, m.Chat.ID); err != nil {
 			slog.Error("telegram unlink failed", "err", err)
@@ -30,7 +44,7 @@ func Reply(ctx context.Context, st *store.Store, m Message) string {
 		}
 		return "Disconnected. You won't get Fieldline updates here any more."
 	case strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "/start "):
-		return "I know /start, /stop and /help."
+		return "I know /today, /done, /stop and /help."
 	}
 	u, err := st.LinkTelegram(ctx, text, m.Chat.ID)
 	if err != nil {
@@ -43,10 +57,96 @@ func Reply(ctx context.Context, st *store.Store, m Message) string {
 	return "Connected as " + cmp.Or(u.Name, u.Username) + " ✅\nYou'll get updates here when tasks are finished, milestones complete or you're assigned work. Send /stop to disconnect."
 }
 
+// today lists the user's open tasks, soonest first.
+func (c *Client) today(ctx context.Context, chatID int64) string {
+	u, err := c.Store.ChatUser(ctx, chatID)
+	if err != nil {
+		return failed(err)
+	}
+	tasks, err := c.Store.OpenTasks(ctx, u.ID)
+	if err != nil {
+		return failed(err)
+	}
+	if len(tasks) == 0 {
+		return "Nothing open assigned to you 🎉"
+	}
+	const limit = 15
+	today := time.Now().Format(time.DateOnly)
+	var b strings.Builder
+	b.WriteString("Your open tasks:")
+	for _, t := range tasks[:min(limit, len(tasks))] {
+		due, _ := time.Parse(time.DateOnly, t.Due)
+		when := due.Format("Mon 2 Jan")
+		switch {
+		case t.Due < today:
+			when = "overdue"
+		case t.Due == today:
+			when = "today"
+		}
+		fmt.Fprintf(&b, "\n• %s (%s): %s", t.Name, t.Project, when)
+	}
+	if len(tasks) > limit {
+		fmt.Fprintf(&b, "\n…and %d more in Fieldline", len(tasks)-limit)
+	}
+	return b.String()
+}
+
+// done marks the task the user names as Done through the same store call as
+// the app, so roles, the version check and notices all apply.
+func (c *Client) done(ctx context.Context, chatID int64, name string) string {
+	if name == "" {
+		return "Send /done and the task's name, e.g. /done Pour footings"
+	}
+	u, t, reply := c.task(ctx, chatID, name)
+	if reply != "" {
+		return reply
+	}
+	status := "Done"
+	if _, err := c.Store.UpdateTask(ctx, u.ID, t.ID, store.TaskPatch{Status: &status, Version: t.Version}); err != nil {
+		return failed(err)
+	}
+	return "✅ " + t.Name + " is done"
+}
+
+// task finds the one open task that text names for the chat's user. If
+// there isn't exactly one, reply says why.
+func (c *Client) task(ctx context.Context, chatID int64, text string) (u *store.User, t store.TaskRef, reply string) {
+	u, err := c.Store.ChatUser(ctx, chatID)
+	if err != nil {
+		return nil, t, failed(err)
+	}
+	tasks, err := c.Store.MatchTasks(ctx, u.ID, text)
+	switch {
+	case err != nil:
+		return nil, t, failed(err)
+	case len(tasks) == 0:
+		return nil, t, "No open task you can edit matches \"" + text + "\". Send /today for your tasks."
+	case len(tasks) > 1:
+		var b strings.Builder
+		b.WriteString("Several tasks match. Send a more exact name:")
+		for _, m := range tasks[:min(5, len(tasks))] {
+			fmt.Fprintf(&b, "\n• %s (%s)", m.Name, m.Project)
+		}
+		return nil, t, b.String()
+	}
+	return u, tasks[0], ""
+}
+
+// failed turns an error into a reply. Store errors are written for users;
+// anything else is logged.
+func failed(err error) string {
+	if se, ok := err.(*store.Error); ok {
+		return se.Msg
+	}
+	slog.Error("telegram reply failed", "err", err)
+	return "Something went wrong. Try again in a minute."
+}
+
 // ServeClient starts the client bot: store notices are delivered from now on,
 // and messages and the morning reminders are handled in the background until
 // ctx ends.
-func ServeClient(ctx context.Context, b *Bot, st *store.Store) {
+func ServeClient(ctx context.Context, b *Bot, c *Client) {
+	st := c.Store
 	st.OnNotice(func(n store.Notice) { go deliver(b, st, n) })
 	go func() {
 		tick := time.NewTicker(15 * time.Minute)
@@ -64,7 +164,7 @@ func ServeClient(ctx context.Context, b *Bot, st *store.Store) {
 	}()
 	go func() {
 		err := b.Poll(ctx, func(m Message) {
-			if reply := Reply(ctx, st, m); reply != "" {
+			if reply := c.Reply(ctx, m); reply != "" {
 				if err := b.Send(ctx, m.Chat.ID, reply); err != nil {
 					slog.Warn("telegram reply failed", "err", err)
 				}
