@@ -31,6 +31,11 @@ func New(d *db.DB, filesDir, origin string) *Store {
 	return &Store{db: d, filesDir: filesDir, origin: origin}
 }
 
+// Ping checks that the database answers a query.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.db.R.QueryRowContext(ctx, `SELECT 1`).Scan(new(int))
+}
+
 // Error carries the HTTP status the API should answer with.
 type Error struct {
 	Status int

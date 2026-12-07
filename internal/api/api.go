@@ -117,6 +117,16 @@ func New(o Options) http.Handler {
 
 	mux.Handle("/projects/", s.spa())
 	mux.Handle("GET /{$}", http.RedirectHandler("/projects/", http.StatusFound))
+	// For uptime checks and the host's deploy health check: 200 while the
+	// database answers.
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.Store.Ping(r.Context()); err != nil {
+			slog.Error("health check failed", "err", err)
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ok"))
+	})
 
 	// Rejects cross-site state-changing requests (Sec-Fetch-Site / Origin).
 	csrf := http.NewCrossOriginProtection()
