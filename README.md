@@ -127,7 +127,8 @@ public URL or webhook needed):
   and links that chat. They then get a message when a task they can see is
   finished, a milestone is completed, they are assigned work, or a task
   assigned to them can start because its last predecessor is done. Never for
-  their own changes. `/stop` in Telegram or **Disconnect** in the app unlinks.
+  their own changes. Every morning from 08:00 (in `TZ`) each linked user also
+  gets a list of their open tasks due tomorrow. `/stop` in Telegram or **Disconnect** in the app unlinks.
 - *Ops bot* (`TELEGRAM_OPS_TOKEN`). Every error the server logs is sent to the
   developer's chat (repeats of one error are muted for 10 minutes), plus a
   message on start and on clean stop. Link it once with
@@ -177,6 +178,7 @@ Set these in the environment or in a private `.env` next to the binary:
 | `HOST`, `PORT` | `127.0.0.1` and an unused local port. |
 | `GMAIL_ACCOUNT`, `APP_PASSWORD` | Optional. Invitation and password reset email. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OPS_TOKEN` | Optional. The client notifications bot and the developer alerts bot; must be two different bots. |
+| `TZ` | The local time zone, e.g. `Asia/Kolkata`. Telegram reminders go out from 08:00 in it. Unset uses the system zone. |
 
 Treat the app password and bot tokens as secrets. Sessions are random tokens,
 and the database stores only their hashes.

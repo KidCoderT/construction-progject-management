@@ -134,7 +134,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     them after commit through `Store.OnNotice`. Recipients mirror visibility:
     viewers hear only about tasks assigned to them, and the actor is never
     notified. Finishing a task's last open predecessor tells its assignees
-    it can start. Delivery is best effort; a blocked bot unlinks the chat.
+    it can start. `SendReminders` runs at start and every 15 minutes; from
+    08:00 in `time.Local` (`TZ`) it sends "due tomorrow" lists once a day,
+    recording the day in `settings` first. Delivery is best effort; a blocked bot unlinks the chat.
   - Ops bot (`TELEGRAM_OPS_TOKEN`): `telegram.Alerts` wraps the slog handler,
     so any `slog.Error` alerts the developer. Never log at Error level from the
     alert path itself.

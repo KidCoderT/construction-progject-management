@@ -45,6 +45,7 @@ Configuration comes from the environment or a .env file:
   HOST, PORT, APP_ORIGIN, DATABASE_PATH, FILES_DIR, FILES_MAX_BYTES
   GMAIL_ACCOUNT, APP_PASSWORD (invitation email; unset disables sending)
   TELEGRAM_BOT_TOKEN (client notifications bot), TELEGRAM_OPS_TOKEN (developer alerts bot)
+  TZ (local time zone for the 08:00 reminders, e.g. Asia/Kolkata)
 `
 
 type config struct {
@@ -67,6 +68,15 @@ func loadConfig() (config, error) {
 		telegramToken: env("TELEGRAM_BOT_TOKEN", ""),
 		opsToken:      env("TELEGRAM_OPS_TOKEN", ""),
 		ipHeader:      env("CLIENT_IP_HEADER", ""),
+	}
+	// Set here, not left to the runtime: TZ may come from .env, and Go on
+	// Windows ignores it.
+	if tz := env("TZ", ""); tz != "" {
+		loc, err := time.LoadLocation(tz)
+		if err != nil {
+			return c, fmt.Errorf("TZ: %w", err)
+		}
+		time.Local = loc
 	}
 	if c.telegramToken != "" && c.telegramToken == c.opsToken {
 		return c, errors.New("TELEGRAM_BOT_TOKEN and TELEGRAM_OPS_TOKEN must be two different bots")

@@ -115,6 +115,27 @@ func (s *Store) milestoneDoneNotice(ctx context.Context, q querier, actorID stri
 		m.Name, project, displayName(ctx, q, actorID), s.origin)}, err
 }
 
+// DueReminders gives each linked chat one notice listing its user's open
+// tasks due on day (YYYY-MM-DD). Chats with nothing due get none.
+func (s *Store) DueReminders(ctx context.Context, day string) ([]Notice, error) {
+	type row struct {
+		chat          int64
+		task, project string
+	}
+	rows, err := list(ctx, s.db.R, func(r scanner) (x row, err error) { return x, r.Scan(&x.chat, &x.task, &x.project) },
+		`SELECT l.chat_id, t.name, p.name FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
+		JOIN task_assignments a ON a.user_id = l.user_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+		WHERE t.due = ? AND t.status <> 'Done' ORDER BY l.chat_id, p.name, t.name`, day)
+	var notices []Notice
+	for _, x := range rows {
+		if len(notices) == 0 || notices[len(notices)-1].ChatIDs[0] != x.chat {
+			notices = append(notices, Notice{ChatIDs: []int64{x.chat}, Text: "⏰ Due tomorrow"})
+		}
+		notices[len(notices)-1].Text += fmt.Sprintf("\n• %s (%s)", x.task, x.project)
+	}
+	return notices, err
+}
+
 // --- linking ------------------------------------------------------------------
 
 // NormalizeTelegramCode accepts a code as typed ("abcd efgh", "/start ABCDEFGH").

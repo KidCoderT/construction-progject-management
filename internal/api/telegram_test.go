@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"fieldline/internal/store"
 	"fieldline/internal/telegram"
@@ -113,6 +114,27 @@ func TestTelegram(t *testing.T) {
 	next(303)
 	n = next(202, 303)
 	check(t, n.Text == "🔓 Set formwork is done, so Pour slab can start\nTower B\n"+h.origin+"/projects/", "unblocked: %q", n.Text)
+
+	// Reminders: once a day from 08:00, each linked assignee gets their open
+	// tasks due tomorrow.
+	newTask("Strip forms", []string{ids["eddie"]})
+	next(101)
+	var reminders []store.Notice
+	remind := func(at time.Time) {
+		t.Helper()
+		if err := telegram.SendReminders(ctx, h.store, at, func(n store.Notice) { reminders = append(reminders, n) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	morning := time.Date(2026, 5, 9, 7, 59, 0, 0, time.Local)
+	remind(morning)
+	check(t, len(reminders) == 0, "nothing before 08:00: %v", reminders)
+	remind(morning.Add(time.Minute))
+	slices.SortFunc(reminders, func(a, b store.Notice) int { return int(a.ChatIDs[0] - b.ChatIDs[0]) })
+	check(t, len(reminders) == 3 && reminders[0].ChatIDs[0] == 101 && reminders[1].ChatIDs[0] == 202 && reminders[2].ChatIDs[0] == 303, "reminders: %v", reminders)
+	check(t, reminders[0].Text == "⏰ Due tomorrow\n• Pour slab (Tower B)\n• Strip forms (Tower B)", "ed's reminder: %q", reminders[0].Text)
+	remind(morning.Add(3 * time.Hour))
+	check(t, len(reminders) == 3, "sent twice in a day")
 
 	// Disconnecting: /stop in Telegram, or the button in the app.
 	check(t, strings.HasPrefix(Reply(msg("/stop", 202, "private")), "Disconnected"), "/stop unlinks")

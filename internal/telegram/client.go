@@ -44,9 +44,24 @@ func Reply(ctx context.Context, st *store.Store, m Message) string {
 }
 
 // ServeClient starts the client bot: store notices are delivered from now on,
-// and messages are answered in the background until ctx ends.
+// and messages and the morning reminders are handled in the background until
+// ctx ends.
 func ServeClient(ctx context.Context, b *Bot, st *store.Store) {
 	st.OnNotice(func(n store.Notice) { go deliver(b, st, n) })
+	go func() {
+		tick := time.NewTicker(15 * time.Minute)
+		defer tick.Stop()
+		for {
+			if err := SendReminders(ctx, st, time.Now(), func(n store.Notice) { deliver(b, st, n) }); err != nil {
+				slog.Error("telegram reminders failed", "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
 	go func() {
 		err := b.Poll(ctx, func(m Message) {
 			if reply := Reply(ctx, st, m); reply != "" {
@@ -59,6 +74,31 @@ func ServeClient(ctx context.Context, b *Bot, st *store.Store) {
 			slog.Error("telegram client bot stopped", "err", err)
 		}
 	}()
+}
+
+const remindersKey = "telegram_reminders_day"
+
+// SendReminders sends tomorrow's due-date reminders once a day, from 08:00 in
+// now's time zone. The day is recorded before sending, so a restart or the
+// next tick never sends twice.
+// ponytail: a crash mid-send loses the rest of that day's reminders. Add an
+// outbox if they must survive one.
+func SendReminders(ctx context.Context, st *store.Store, now time.Time, send func(store.Notice)) error {
+	today := now.Format(time.DateOnly)
+	if now.Hour() < 8 {
+		return nil
+	}
+	if last, err := st.Setting(ctx, remindersKey); err != nil || last == today {
+		return err
+	}
+	if err := st.SetSetting(ctx, remindersKey, today); err != nil {
+		return err
+	}
+	notices, err := st.DueReminders(ctx, now.AddDate(0, 0, 1).Format(time.DateOnly))
+	for _, n := range notices {
+		send(n)
+	}
+	return err
 }
 
 // deliver sends one notice to each chat, best effort. A chat that blocked the
