@@ -4,16 +4,21 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
 	"fieldline/internal/store"
 )
 
-// Client answers messages to the client bot.
+// Client answers messages to the client bot. Photos are saved like
+// uploads, capped at MaxBytes and fetched with Download.
 type Client struct {
-	Store *store.Store
+	Store    *store.Store
+	MaxBytes int64
+	Download func(ctx context.Context, fileID string) (io.ReadCloser, error)
 }
 
 // Reply answers one message. Messages in groups are ignored (""), so a code
@@ -22,7 +27,9 @@ func (c *Client) Reply(ctx context.Context, m Message) string {
 	if m.Chat.Type != "private" {
 		return ""
 	}
-	st := c.Store
+	if len(m.Photo) > 0 {
+		return c.photo(ctx, m)
+	}
 	text := strings.TrimSpace(m.Text)
 	command, arg, _ := strings.Cut(text, " ")
 	switch {
@@ -30,13 +37,14 @@ func (c *Client) Reply(ctx context.Context, m Message) string {
 		return "Hi! I send Fieldline updates: finished tasks, completed milestones, new assignments, tasks you can start, " +
 			"and each morning what's due tomorrow.\n\n" +
 			"To connect, open Fieldline, choose Connect Telegram, and tap the link (or send me the code it shows).\n\n" +
-			"Once connected:\n/today: your open tasks\n/done <task>: mark a task done\n/stop: disconnect"
+			"Once connected:\n/today: your open tasks\n/done <task>: mark a task done\n/stop: disconnect\n" +
+			"Send a photo captioned with a task's name to add it to that task, with the caption as a note."
 	case command == "/today":
 		return c.today(ctx, m.Chat.ID)
 	case command == "/done":
 		return c.done(ctx, m.Chat.ID, strings.TrimSpace(arg))
 	case text == "/stop":
-		if ok, err := st.UnlinkTelegramChat(ctx, m.Chat.ID); err != nil {
+		if ok, err := c.Store.UnlinkTelegramChat(ctx, m.Chat.ID); err != nil {
 			slog.Error("telegram unlink failed", "err", err)
 			return "Something went wrong. Try again in a minute."
 		} else if !ok {
@@ -46,7 +54,7 @@ func (c *Client) Reply(ctx context.Context, m Message) string {
 	case strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "/start "):
 		return "I know /today, /done, /stop and /help."
 	}
-	u, err := st.LinkTelegram(ctx, text, m.Chat.ID)
+	u, err := c.Store.LinkTelegram(ctx, text, m.Chat.ID)
 	if err != nil {
 		if se, ok := err.(*store.Error); ok {
 			return se.Msg + ". Get a new one from Fieldline: Connect Telegram."
@@ -54,7 +62,7 @@ func (c *Client) Reply(ctx context.Context, m Message) string {
 		slog.Error("telegram link failed", "err", err)
 		return "Something went wrong. Try again in a minute."
 	}
-	return "Connected as " + cmp.Or(u.Name, u.Username) + " ✅\nYou'll get updates here when tasks are finished, milestones complete or you're assigned work. Send /stop to disconnect."
+	return "Connected as " + cmp.Or(u.Name, u.Username) + " ✅\nYou'll get updates here when tasks are finished, milestones complete or you're assigned work. Send /help for what else I can do."
 }
 
 // today lists the user's open tasks, soonest first.
@@ -106,6 +114,41 @@ func (c *Client) done(ctx context.Context, chatID int64, name string) string {
 		return failed(err)
 	}
 	return "✅ " + t.Name + " is done"
+}
+
+// photo adds the largest size of a photo to the task its caption names, and
+// the caption as a note.
+func (c *Client) photo(ctx context.Context, m Message) string {
+	caption := strings.TrimSpace(m.Caption)
+	if caption == "" {
+		return "Send the photo again with a caption that starts with the task's name, e.g. \"Pour footings, east side done\"."
+	}
+	u, t, reply := c.task(ctx, m.Chat.ID, caption)
+	if reply != "" {
+		return reply
+	}
+	projectID, err := c.Store.UploadTarget(ctx, u.ID, "task", t.ID)
+	if err != nil {
+		return failed(err)
+	}
+	body, err := c.Download(ctx, m.Photo[len(m.Photo)-1].FileID)
+	if err != nil {
+		return failed(err)
+	}
+	defer body.Close()
+	a, err := c.Store.SaveFile(body, "telegram-photo.jpg", c.MaxBytes)
+	if err != nil {
+		return failed(err)
+	}
+	a.ProjectID, a.ParentType, a.ParentID = projectID, "task", t.ID
+	if err := c.Store.AddAttachment(ctx, u.ID, a); err != nil {
+		os.Remove(c.Store.FilePath(a.ID))
+		return failed(err)
+	}
+	if _, err := c.Store.AddNote(ctx, u, "task", t.ID, caption); err != nil {
+		return failed(err)
+	}
+	return "📷 Added to " + t.Name
 }
 
 // task finds the one open task that text names for the chat's user. If
@@ -163,6 +206,9 @@ func ServeClient(ctx context.Context, b *Bot, c *Client) {
 		}
 	}()
 	go func() {
+		if err := b.SetCommands(ctx); err != nil {
+			slog.Warn("telegram setMyCommands failed", "err", err)
+		}
 		err := b.Poll(ctx, func(m Message) {
 			if reply := c.Reply(ctx, m); reply != "" {
 				if err := b.Send(ctx, m.Chat.ID, reply); err != nil {

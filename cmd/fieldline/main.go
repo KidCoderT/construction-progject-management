@@ -222,7 +222,7 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 			slog.Error("Telegram client bot disabled: check TELEGRAM_BOT_TOKEN", "err", err)
 		} else {
 			botName = name
-			telegram.ServeClient(ctx, bot, &telegram.Client{Store: st})
+			telegram.ServeClient(ctx, bot, &telegram.Client{Store: st, MaxBytes: cfg.filesMaxBytes, Download: bot.Download})
 		}
 	}
 	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(),

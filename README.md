@@ -130,7 +130,9 @@ public URL or webhook needed):
   their own changes. Every morning from 08:00 (in `TZ`) each linked user also
   gets a list of their open tasks due tomorrow. In the chat, `/today` lists
   their open tasks and `/done <task name>` marks one done (owners and editors
-  only; part of the name is enough when it is unique). `/stop` in Telegram or **Disconnect** in the app unlinks.
+  only; part of the name is enough when it is unique). A photo whose caption
+  starts with a task's name is attached to that task, and the caption is
+  added as a note. `/stop` in Telegram or **Disconnect** in the app unlinks.
 - *Ops bot* (`TELEGRAM_OPS_TOKEN`). Every error the server logs is sent to the
   developer's chat (repeats of one error are muted for 10 minutes), plus a
   message on start and on clean stop. Link it once with

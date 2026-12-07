@@ -138,7 +138,10 @@ The browser only talks to the same-origin server under `/projects/api/`.
     08:00 in `time.Local` (`TZ`) it sends "due tomorrow" lists once a day,
     recording the day in `settings` first. `telegram.Client.Reply` answers
     `/today` and `/done <task>`; `/done` goes through `Store.UpdateTask`, so
-    roles, the version check and notices apply as in the app. Delivery is best effort; a blocked bot unlinks the chat.
+    roles, the version check and notices apply as in the app. A captioned
+    photo is fetched with `Client.Download`, saved with `Store.SaveFile` and
+    `AddAttachment` on the task the caption names, plus the caption as a
+    note. Delivery is best effort; a blocked bot unlinks the chat.
   - Ops bot (`TELEGRAM_OPS_TOKEN`): `telegram.Alerts` wraps the slog handler,
     so any `slog.Error` alerts the developer. Never log at Error level from the
     alert path itself.

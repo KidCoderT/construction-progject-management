@@ -1,7 +1,10 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -162,6 +165,27 @@ func TestTelegram(t *testing.T) {
 	h.db.W.QueryRow(`SELECT status FROM tasks WHERE name = 'Pour slab'`).Scan(&status)
 	check(t, status == "Not started", "viewer changed the task: %s", status)
 	quiet()
+
+	// A captioned photo lands on the task its caption names, plus a note.
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0}
+	var fetched string
+	bot.MaxBytes = 2048
+	bot.Download = func(_ context.Context, fileID string) (io.ReadCloser, error) {
+		fetched = fileID
+		return io.NopCloser(bytes.NewReader(png)), nil
+	}
+	var photo telegram.Message
+	json.Unmarshal([]byte(`{"chat": {"id": 101, "type": "private"}, "caption": "Backfill, north side compacted",
+		"photo": [{"file_id": "small"}, {"file_id": "large"}]}`), &photo)
+	got = Reply(photo)
+	check(t, got == "📷 Added to Backfill" && fetched == "large", "photo: %q, fetched %q", got, fetched)
+	ws := h.expect(200, "GET", "/workspace", nil, ed).body
+	backfill := str(find(ws, "tasks", "name", "Backfill"), "id")
+	file := find(ws, "files", "parentId", backfill)
+	check(t, str(file, "mimeType") == "image/png" && str(file, "originalName") == "telegram-photo.jpg", "photo file: %v", file)
+	check(t, str(find(ws, "notes", "parentId", backfill), "body") == "Backfill, north side compacted", "photo note")
+	photo.Caption = ""
+	check(t, strings.Contains(Reply(photo), "caption"), "a photo needs a caption")
 
 	// Disconnecting: /stop in Telegram, or the button in the app.
 	check(t, strings.HasPrefix(Reply(msg("/stop", 202, "private")), "Disconnected"), "/stop unlinks")

@@ -7,10 +7,12 @@ package telegram
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -38,24 +40,29 @@ func Blocked(err error) bool {
 
 var client = &http.Client{Timeout: 70 * time.Second}
 
+// do sends a request to <Base><path>, where path holds the token. Errors
+// never include the URL.
+func (b *Bot) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, cmp.Or(b.Base, "https://api.telegram.org")+path, body)
+	if err != nil {
+		return nil, errors.New("bad request")
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := client.Do(req)
+	// url.Error repeats the URL; keep only the cause.
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return res, err
+}
+
 func (b *Bot) call(ctx context.Context, method string, params, out any) error {
 	body, _ := json.Marshal(params)
-	base := b.Base
-	if base == "" {
-		base = "https://api.telegram.org"
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", base+"/bot"+b.Token+"/"+method, bytes.NewReader(body))
+	res, err := b.do(ctx, "POST", "/bot"+b.Token+"/"+method, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("telegram %s: bad request", method)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := client.Do(req)
-	if err != nil {
-		// url.Error repeats the URL, which holds the token; keep only the cause.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
 		return fmt.Errorf("telegram %s: %w", method, err)
 	}
 	defer res.Body.Close()
@@ -91,9 +98,43 @@ func (b *Bot) Send(ctx context.Context, chatID int64, text string) error {
 	return b.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "link_preview_options": map[string]bool{"is_disabled": true}}, nil)
 }
 
-// Message is the part of an incoming message the bots use.
+// SetCommands publishes the client bot's command menu.
+func (b *Bot) SetCommands(ctx context.Context) error {
+	return b.call(ctx, "setMyCommands", map[string]any{"commands": []map[string]string{
+		{"command": "today", "description": "Your open tasks"},
+		{"command": "done", "description": "Mark a task done: /done <task name>"},
+		{"command": "help", "description": "What I can do"},
+		{"command": "stop", "description": "Disconnect this chat"},
+	}}, nil)
+}
+
+// Download opens a file sent to the bot. The caller closes it.
+func (b *Bot) Download(ctx context.Context, fileID string) (io.ReadCloser, error) {
+	var f struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := b.call(ctx, "getFile", map[string]string{"file_id": fileID}, &f); err != nil {
+		return nil, err
+	}
+	res, err := b.do(ctx, "GET", "/file/bot"+b.Token+"/"+f.FilePath, nil)
+	if err != nil {
+		return nil, fmt.Errorf("telegram download: %w", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
+		return nil, fmt.Errorf("telegram download: %s", res.Status)
+	}
+	return res.Body, nil
+}
+
+// Message is the part of an incoming message the bots use. Photo holds the
+// sizes of a sent photo, smallest first.
 type Message struct {
-	Text string `json:"text"`
+	Text    string `json:"text"`
+	Caption string `json:"caption"`
+	Photo   []struct {
+		FileID string `json:"file_id"`
+	} `json:"photo"`
 	Chat struct {
 		ID   int64  `json:"id"`
 		Type string `json:"type"`
