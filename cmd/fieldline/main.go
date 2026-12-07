@@ -51,7 +51,7 @@ type config struct {
 	host, port, origin, databasePath, filesDir string
 	filesMaxBytes                              int64
 	gmailAccount, appPassword                  string
-	telegramToken, opsToken                    string
+	telegramToken, opsToken, ipHeader          string
 }
 
 func loadConfig() (config, error) {
@@ -66,6 +66,7 @@ func loadConfig() (config, error) {
 		appPassword:   env("APP_PASSWORD", ""),
 		telegramToken: env("TELEGRAM_BOT_TOKEN", ""),
 		opsToken:      env("TELEGRAM_OPS_TOKEN", ""),
+		ipHeader:      env("CLIENT_IP_HEADER", ""),
 	}
 	if c.telegramToken != "" && c.telegramToken == c.opsToken {
 		return c, errors.New("TELEGRAM_BOT_TOKEN and TELEGRAM_OPS_TOKEN must be two different bots")
@@ -215,7 +216,7 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 		}
 	}
 	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(),
-		Mailer: mail.New(cfg.gmailAccount, cfg.appPassword), TelegramBot: botName})
+		Mailer: mail.New(cfg.gmailAccount, cfg.appPassword), TelegramBot: botName, IPHeader: cfg.ipHeader})
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.host, cfg.port),
 		Handler:           handler,

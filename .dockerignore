@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+data
+dist
+node_modules
+web/dist
+.opencode
+server.err
+server.out

@@ -31,6 +31,9 @@ type Options struct {
 	Web           fs.FS // built frontend (index.html at the root)
 	Mailer        Mailer
 	TelegramBot   string // client bot @username without the @; empty disables Telegram
+	// IPHeader names a header the hosting proxy sets to the client IP, e.g.
+	// X-Real-IP on Railway. Set it only behind a proxy that overwrites it.
+	IPHeader string
 }
 
 // Mailer sends an email. Implemented by *mail.Mailer; nil disables sending.
@@ -207,8 +210,14 @@ func pathID(r *http.Request, name string) (string, error) {
 	return id, nil
 }
 
-// clientIP trusts X-Forwarded-For only from a local reverse proxy.
-func clientIP(r *http.Request) string {
+// clientIP trusts IPHeader when set, else X-Forwarded-For only from a local
+// reverse proxy.
+func (s *server) clientIP(r *http.Request) string {
+	if s.IPHeader != "" {
+		if ip := strings.TrimSpace(r.Header.Get(s.IPHeader)); ip != "" {
+			return ip
+		}
+	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {

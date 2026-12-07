@@ -26,7 +26,7 @@ func (s *server) session(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) startSession(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	token, err := s.Store.CreateSession(r.Context(), u.ID, clientIP(r), r.UserAgent())
+	token, err := s.Store.CreateSession(r.Context(), u.ID, s.clientIP(r), r.UserAgent())
 	if err != nil {
 		return err
 	}
@@ -46,7 +46,7 @@ func (s *server) signIn(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if !s.signInByIP.Allow(clientIP(r)) || !s.signInByName.Allow(in.Identifier) {
+		if !s.signInByIP.Allow(s.clientIP(r)) || !s.signInByName.Allow(in.Identifier) {
 			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
 		}
 		u, err := s.Store.Authenticate(r.Context(), in.Identifier, in.Password)
@@ -85,7 +85,7 @@ func (s *server) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
 			return &store.Error{Status: 503, Msg: "Password reset email isn't set up here. Ask an admin to reset your password."}
 		}
 		id := strings.ToLower(strings.TrimSpace(in.Identifier))
-		if !s.resetsByIP.Allow(clientIP(r)) || !s.resetsByName.Allow(id) {
+		if !s.resetsByIP.Allow(s.clientIP(r)) || !s.resetsByName.Allow(id) {
 			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
 		}
 		u, link, err := s.Store.RequestPasswordReset(r.Context(), id)
@@ -112,7 +112,7 @@ func (s *server) sendPasswordReset(u *store.User, link string) {
 
 func (s *server) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 	err := func() error {
-		if !s.resetsByIP.Allow(clientIP(r)) {
+		if !s.resetsByIP.Allow(s.clientIP(r)) {
 			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
 		}
 		in, err := decode[struct {
@@ -134,7 +134,7 @@ func (s *server) confirmPasswordReset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) invitation(w http.ResponseWriter, r *http.Request) {
-	if !s.invites.Allow(clientIP(r)) {
+	if !s.invites.Allow(s.clientIP(r)) {
 		writeError(w, &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()})
 		return
 	}
@@ -149,7 +149,7 @@ func (s *server) invitation(w http.ResponseWriter, r *http.Request) {
 // acceptInvitation creates the account and signs it in.
 func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 	err := func() error {
-		if !s.invites.Allow(clientIP(r)) {
+		if !s.invites.Allow(s.clientIP(r)) {
 			return &store.Error{Status: 429, Msg: auth.ErrRateLimited.Error()}
 		}
 		in, err := decode[store.AcceptInput](w, r)
