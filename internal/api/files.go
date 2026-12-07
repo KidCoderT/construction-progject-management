@@ -1,22 +1,16 @@
 package api
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"mime"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
-	"unicode"
 
-	"fieldline/internal/db"
 	"fieldline/internal/store"
 )
 
@@ -47,7 +41,7 @@ func (s *server) uploadFile(parentType string) userHandler {
 			}
 			if err != nil {
 				s.discard(a)
-				return uploadErr(err)
+				return store.ReadError(err)
 			}
 			if part.FormName() != "file" || part.FileName() == "" {
 				continue
@@ -56,7 +50,7 @@ func (s *server) uploadFile(parentType string) userHandler {
 				s.discard(a)
 				return &store.Error{Status: 400, Msg: "Only one file can be uploaded at a time"}
 			}
-			if a, err = s.saveUpload(part); err != nil {
+			if a, err = s.Store.SaveFile(part, part.FileName(), s.FilesMaxBytes); err != nil {
 				return err
 			}
 		}
@@ -72,86 +66,10 @@ func (s *server) uploadFile(parentType string) userHandler {
 	}
 }
 
-func (s *server) saveUpload(p *multipart.Part) (*store.Attachment, error) {
-	head := make([]byte, 512)
-	n, err := io.ReadFull(p, head)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return nil, uploadErr(err)
-	}
-	head = head[:n]
-	mimeType, ok := detectType(head)
-	if !ok {
-		return nil, &store.Error{Status: 400, Msg: "Only images and PDF files can be uploaded"}
-	}
-	a := &store.Attachment{ID: db.NewID(), OriginalName: cleanName(p.FileName()), MimeType: mimeType}
-	f, err := os.Create(s.Store.FilePath(a.ID))
-	if err != nil {
-		return nil, err
-	}
-	a.SizeBytes, err = io.Copy(f, io.LimitReader(io.MultiReader(bytes.NewReader(head), p), s.FilesMaxBytes+1))
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	switch {
-	case err != nil:
-		s.discard(a)
-		return nil, uploadErr(err)
-	case a.SizeBytes > s.FilesMaxBytes:
-		s.discard(a)
-		return nil, &store.Error{Status: 413, Msg: fmt.Sprintf("File is too large (max %s)", humanBytes(s.FilesMaxBytes))}
-	}
-	return a, nil
-}
-
 func (s *server) discard(a *store.Attachment) {
 	if a != nil {
 		os.Remove(s.Store.FilePath(a.ID))
 	}
-}
-
-func uploadErr(err error) error {
-	var tooBig *http.MaxBytesError
-	if errors.As(err, &tooBig) {
-		return &store.Error{Status: 413, Msg: "File is too large"}
-	}
-	return &store.Error{Status: 400, Msg: "The upload was interrupted or malformed"}
-}
-
-// detectType sniffs the first bytes. SVG has no binary signature, so it is
-// recognised by its root element.
-func detectType(head []byte) (string, bool) {
-	switch t := http.DetectContentType(head); t {
-	case "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf":
-		return t, true
-	default:
-		if (strings.HasPrefix(t, "text/xml") || strings.HasPrefix(t, "text/plain")) && bytes.Contains(bytes.ToLower(head), []byte("<svg")) {
-			return svgType, true
-		}
-		return "", false
-	}
-}
-
-func cleanName(name string) string {
-	name = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '"' || r == '\\' {
-			return -1
-		}
-		return r
-	}, filepath.Base(strings.ReplaceAll(name, "\\", "/")))
-	if runes := []rune(strings.TrimSpace(name)); len(runes) > 200 {
-		name = string(runes[:200])
-	}
-	if name = strings.TrimSpace(name); name == "" || name == "." || name == "/" {
-		return "file"
-	}
-	return name
-}
-
-func humanBytes(n int64) string {
-	if n >= 1<<20 {
-		return fmt.Sprintf("%d MB", n>>20)
-	}
-	return fmt.Sprintf("%d KB", max(1, n>>10))
 }
 
 func (s *server) downloadFile(w http.ResponseWriter, r *http.Request, u *store.User) error {

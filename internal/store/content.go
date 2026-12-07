@@ -1,8 +1,17 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode"
 
 	"fieldline/internal/db"
 )
@@ -75,6 +84,87 @@ func (s *Store) UploadTarget(ctx context.Context, userID, parentType, parentID s
 		return err
 	})
 	return projectID, err
+}
+
+// SaveFile streams r to a new file in the files directory and returns its
+// attachment, not yet recorded (see AddAttachment). The type comes from the
+// content, not the name. On error no file is left behind.
+func (s *Store) SaveFile(r io.Reader, name string, maxBytes int64) (*Attachment, error) {
+	head := make([]byte, 512)
+	n, err := io.ReadFull(r, head)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return nil, ReadError(err)
+	}
+	head = head[:n]
+	mimeType, ok := detectType(head)
+	if !ok {
+		return nil, fail(400, "Only images and PDF files can be uploaded")
+	}
+	a := &Attachment{ID: db.NewID(), OriginalName: cleanName(name), MimeType: mimeType}
+	f, err := os.Create(s.FilePath(a.ID))
+	if err != nil {
+		return nil, err
+	}
+	a.SizeBytes, err = io.Copy(f, io.LimitReader(io.MultiReader(bytes.NewReader(head), r), maxBytes+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	switch {
+	case err != nil:
+		os.Remove(s.FilePath(a.ID))
+		return nil, ReadError(err)
+	case a.SizeBytes > maxBytes:
+		os.Remove(s.FilePath(a.ID))
+		return nil, fail(413, fmt.Sprintf("File is too large (max %s)", humanBytes(maxBytes)))
+	}
+	return a, nil
+}
+
+// ReadError turns a failed upload read into a store error: over the request
+// body limit is 413, anything else 400.
+func ReadError(err error) error {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		return fail(413, "File is too large")
+	}
+	return fail(400, "The upload was interrupted or malformed")
+}
+
+// detectType sniffs the first bytes. SVG has no binary signature, so it is
+// recognised by its root element.
+func detectType(head []byte) (string, bool) {
+	switch t := http.DetectContentType(head); t {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf":
+		return t, true
+	default:
+		if (strings.HasPrefix(t, "text/xml") || strings.HasPrefix(t, "text/plain")) && bytes.Contains(bytes.ToLower(head), []byte("<svg")) {
+			return "image/svg+xml", true
+		}
+		return "", false
+	}
+}
+
+func cleanName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '"' || r == '\\' {
+			return -1
+		}
+		return r
+	}, filepath.Base(strings.ReplaceAll(name, "\\", "/")))
+	if runes := []rune(strings.TrimSpace(name)); len(runes) > 200 {
+		name = string(runes[:200])
+	}
+	if name = strings.TrimSpace(name); name == "" || name == "." || name == "/" {
+		return "file"
+	}
+	return name
+}
+
+func humanBytes(n int64) string {
+	if n >= 1<<20 {
+		return fmt.Sprintf("%d MB", n>>20)
+	}
+	return fmt.Sprintf("%d KB", max(1, n>>10))
 }
 
 // AddAttachment records a file already written to FilePath(a.ID). The caller
