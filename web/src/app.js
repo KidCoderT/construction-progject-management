@@ -5,6 +5,7 @@ import './auth.css';
 import { api } from './api.js';
 import { hideAuthScreen, showAuthScreen } from './auth-ui.js';
 import { leaveAdmin, renderAdmin } from './admin.js';
+import { leaveSystem, renderSystem } from './system.js';
 
 (() => {
   'use strict';
@@ -37,7 +38,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   const membersByProject = new Map();
   let contacts = [];
   let selectedProjectId = null;
-  let adminOpen = false;
+  let portal = null; // 'admin' or 'system' while that page is open
   let taskFilter = 'All tasks';
   let taskOwnerFilter = 'all';
   let taskMilestoneFilter = 'all';
@@ -105,8 +106,9 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     selectedProjectId = null;
     recentlyDeleted = null;
     showArchived = false;
-    adminOpen = false;
+    portal = null;
     leaveAdmin();
+    leaveSystem();
     document.querySelectorAll('dialog').forEach((dialog) => {
       if (dialog.open) dialog.close();
       dialog.querySelectorAll('form').forEach((form) => form.reset());
@@ -222,9 +224,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   function renderNavigation() {
     $('#projectCount').textContent = data.projects.length;
     $('#projectNav').innerHTML = data.projects.map((project) => `<button type="button" class="nav-link ${selectedProjectId === project.id ? 'active' : ''}" data-open-project="${escapeHtml(project.id)}"><span class="project-initial">${escapeHtml(project.name.slice(0, 1).toUpperCase())}</span><span class="truncate">${escapeHtml(project.name)}</span></button>`).join('');
-    $('#overviewNav').classList.toggle('active', !selectedProjectId && !adminOpen);
-    $('#adminNav').classList.toggle('active', adminOpen);
-    $('#breadcrumbCurrent').textContent = adminOpen ? 'Admin' : data.projects.find((project) => project.id === selectedProjectId)?.name ?? 'Overview';
+    $('#overviewNav').classList.toggle('active', !selectedProjectId && !portal);
+    $('#adminNav').classList.toggle('active', portal === 'admin');
+    $('#systemNav').classList.toggle('active', portal === 'system');
+    $('#breadcrumbCurrent').textContent = { admin: 'Admin', system: 'System' }[portal] ?? data.projects.find((project) => project.id === selectedProjectId)?.name ?? 'Overview';
   }
 
   function renderOverview() {
@@ -345,10 +348,13 @@ import { leaveAdmin, renderAdmin } from './admin.js';
 
   function render() {
     if (selectedProjectId && !data.projects.some((project) => project.id === selectedProjectId)) selectedProjectId = null;
-    if (adminOpen) selectedProjectId = null;
+    if (portal) selectedProjectId = null;
     renderNavigation();
     const project = data.projects.find((item) => item.id === selectedProjectId);
-    if (adminOpen) renderAdmin(currentUser, toast); else if (project) renderProject(project); else renderOverview();
+    if (portal === 'admin') renderAdmin();
+    else if (portal === 'system') renderSystem(currentUser, toast, refreshWorkspace);
+    else if (project) renderProject(project);
+    else renderOverview();
   }
 
   function showFormError(form, message) {
@@ -609,7 +615,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     if (!target) return;
     if (target.dataset.close) return $(`#${target.dataset.close}`).close();
     if (target.dataset.openProject) {
-      adminOpen = false;
+      portal = null;
       selectedProjectId = target.dataset.openProject;
       taskMilestoneFilter = 'all'; resetTaskRefinements(); render();
       if (seesAll(selectedProjectId)) ensureMembers(selectedProjectId).then(render).catch(() => {});
@@ -934,9 +940,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     }
   });
 
-  $('#overviewNav').addEventListener('click', () => { selectedProjectId = null; adminOpen = false; render(); });
-  $('.brand').addEventListener('click', (event) => { event.preventDefault(); selectedProjectId = null; adminOpen = false; render(); });
-  $('#adminNav').addEventListener('click', () => { adminOpen = true; render(); });
+  $('#overviewNav').addEventListener('click', () => { selectedProjectId = null; portal = null; render(); });
+  $('.brand').addEventListener('click', (event) => { event.preventDefault(); selectedProjectId = null; portal = null; render(); });
+  $('#adminNav').addEventListener('click', () => { portal = 'admin'; render(); });
+  $('#systemNav').addEventListener('click', () => { portal = 'system'; render(); });
   $('#newProjectButton').addEventListener('click', () => openDialog('project'));
   $('#addProjectNav').addEventListener('click', () => openDialog('project'));
   // Telegram: the link opens the bot with a one-time code; tapping Start links
@@ -983,6 +990,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     refreshTelegram();
     $('#accountName').textContent = currentUser.name || currentUser.username;
     $('#newProjectButton').hidden = $('#addProjectNav').hidden = $('#adminNav').hidden = !canCreateProjects();
+    $('#systemNav').hidden = currentUser.platformRole !== 'superadmin';
   };
   $('#refreshButton').addEventListener('click', async () => {
     try { membersByProject.clear(); await refreshWorkspace('Workspace refreshed'); }

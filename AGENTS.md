@@ -81,7 +81,7 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Only admins and superadmins create projects; the UI hides the button for
     everyone else.
   - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
-    `web/src/admin.js`) returns 404 to members. An admin sees only the
+    `web/src/admin.js`, read-only) returns 404 to members. An admin sees only the
     projects they own (`ownedBy`), the people in them, and those projects'
     audit entries (`GET /admin/audit?project=&user=&before=&limit=`); a
     superadmin sees everything.
@@ -89,7 +89,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     role, so also making someone an admin) live under `/system/users` and are
     for superadmins only; everyone else gets 404 on every `/system/*` route.
     Nobody changes their own account there. Admins manage people per
-    project, through the People routes. The System portal also has
+    project, through the People routes. The System portal
+    (`web/src/system.js`, shown only to superadmins) also has
     `GET /system/status`, `GET /system/audit` (everything),
     `GET /system/projects` (every project, archived ones first) and owner
     recovery.
