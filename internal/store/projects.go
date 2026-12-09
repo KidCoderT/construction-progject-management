@@ -59,7 +59,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 	}
 	now := db.Now()
 	p := &Project{ID: db.NewID(), Name: in.Name, Location: in.Location, Lead: in.Lead, Start: in.Start, End: in.End,
-		Stage: cmp.Or(in.Stage, "Planning"), Version: 1, CreatedAt: now, UpdatedAt: now, Role: Owner}
+		Stage: cmp.Or(in.Stage, "Planning"), Version: 1, CreatedAt: now, UpdatedAt: now, Role: Owner, PrimaryOwnerID: u.ID}
 	if err := checkProject(p); err != nil {
 		return nil, err
 	}
@@ -323,28 +323,54 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 	return out, err
 }
 
-// memberTarget loads a non-owner member that the caller (an owner) may change.
-func memberTarget(ctx context.Context, tx *sql.Tx, userID, projectID, memberID string) error {
-	if _, err := requirePerm(ctx, tx, projectID, userID, PermMembers); err != nil {
+// memberChange checks that userID may move memberID to role ("" removes
+// them), following "Owners" in docs/next-features-plan.md:
+//   - nobody changes the primary owner;
+//   - a co-owner may step down or leave;
+//   - only the primary owner changes other co-owners;
+//   - only owners make or change managers and owners;
+//   - managers and owners change editors and viewers.
+func memberChange(ctx context.Context, tx *sql.Tx, userID, projectID, memberID string, role Role) error {
+	actor, err := requirePerm(ctx, tx, projectID, userID, PermMembers)
+	if err != nil {
 		return err
 	}
-	var role Role
-	err := tx.QueryRowContext(ctx, `SELECT role FROM project_memberships WHERE project_id = ? AND user_id = ?`, projectID, memberID).Scan(&role)
-	if err != nil {
-		return notFoundIf(err, "ProjectMember not found")
+	current, err := projectRole(ctx, tx, projectID, memberID)
+	if isNotFound(err) {
+		return fail(404, "ProjectMember not found")
 	}
-	if role == Owner {
-		return fail(409, "Project owners can only be changed by an admin")
+	if err != nil {
+		return err
+	}
+	primary, err := primaryOwner(ctx, tx, projectID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case memberID == primary:
+		return fail(409, "Nobody can change or remove the primary owner")
+	case memberID == userID && current == Owner:
+		return nil
+	case current == Owner && userID != primary:
+		return fail(403, "Only the primary owner can change co-owners")
+	case (can(current, PermMembers) || can(role, PermMembers)) && !can(actor, PermOwners):
+		return fail(403, "Only owners can make or change managers and owners")
 	}
 	return nil
 }
 
+func primaryOwner(ctx context.Context, q querier, projectID string) (string, error) {
+	var id string
+	err := q.QueryRowContext(ctx, `SELECT coalesce(primary_owner_id, '') FROM projects WHERE id = ?`, projectID).Scan(&id)
+	return id, notFoundIf(err, "Project not found")
+}
+
 func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID string, role Role) (*Membership, error) {
-	if err := oneOf("Role", string(role), string(Editor), string(Viewer)); err != nil {
+	if err := oneOf("Role", string(role), string(Owner), string(Manager), string(Editor), string(Viewer)); err != nil {
 		return nil, err
 	}
 	return &Membership{ProjectID: projectID, Role: role}, s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := memberTarget(ctx, tx, userID, projectID, memberID); err != nil {
+		if err := memberChange(ctx, tx, userID, projectID, memberID, role); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, role, projectID, memberID); err != nil {
@@ -354,10 +380,37 @@ func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID s
 	})
 }
 
+// SetPrimaryOwner hands the primary owner's title to a co-owner. The old
+// primary owner stays on as a co-owner.
+func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID string) error {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := projectRole(ctx, tx, projectID, userID); err != nil {
+			return err
+		}
+		primary, err := primaryOwner(ctx, tx, projectID)
+		if err != nil {
+			return err
+		}
+		if primary != userID {
+			return fail(403, "Only the primary owner can hand over the title")
+		}
+		if role, err := projectRole(ctx, tx, projectID, memberID); memberID == userID || role != Owner {
+			if err != nil && !isNotFound(err) {
+				return err
+			}
+			return invalid("Make them a co-owner first")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE projects SET primary_owner_id = ? WHERE id = ?`, memberID, projectID); err != nil {
+			return err
+		}
+		return audit(ctx, tx, userID, "project.owner", "Made %s primary owner of %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID))
+	})
+}
+
 // RemoveMember also drops the member's task assignments and subtask ownership.
 func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID string) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := memberTarget(ctx, tx, userID, projectID, memberID); err != nil {
+		if err := memberChange(ctx, tx, userID, projectID, memberID, ""); err != nil {
 			return err
 		}
 		if err := audit(ctx, tx, userID, "member.remove", "Removed %s from %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID)); err != nil {

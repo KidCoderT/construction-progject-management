@@ -246,6 +246,23 @@ func (s *server) removeMember(w http.ResponseWriter, r *http.Request, u *store.U
 	return noContent(w)
 }
 
+func (s *server) setPrimaryOwner(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	projectID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	in, err := decode[struct {
+		UserID string `json:"userId"`
+	}](w, r)
+	if err != nil {
+		return err
+	}
+	if err := s.Store.SetPrimaryOwner(r.Context(), u.ID, projectID, in.UserID); err != nil {
+		return err
+	}
+	return noContent(w)
+}
+
 func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	projectID, err := pathID(r, "id")
 	if err != nil {

@@ -497,7 +497,7 @@ func TestAPI(t *testing.T) {
 		h.expect(200, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "viewer"}, ownerCookie)
 		check(t, len(list(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "tasks")) == 1, "viewer sees assigned")
 		h.expect(409, "PATCH", "/projects/"+pA+"/members/"+owner.ID, J{"role": "viewer"}, ownerCookie)
-		h.expect(400, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "owner"}, ownerCookie)
+		h.expect(400, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "boss"}, ownerCookie)
 		h.expect(204, "DELETE", "/projects/"+pA+"/members/"+viewerID, nil, ownerCookie)
 		ws := h.expect(200, "GET", "/workspace", nil, viewerCookie).body
 		check(t, len(list(ws, "projects")) == 0 && len(list(ws, "tasks")) == 0, "removed member sees nothing")

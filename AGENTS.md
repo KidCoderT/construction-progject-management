@@ -82,9 +82,16 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - **Audit log.** Account changes, project create/delete, member role changes
   and removals, and invitations call `audit()` inside the same transaction.
   Summaries are written as text at the time, so they survive deletions.
-- **Project roles** are membership rows: `owner`, `editor` or `viewer`.
+- **Project roles** are membership rows: `owner`, `manager`, `editor` or
+  `viewer`.
+  - What each role may do lives only in `rolePerms` (`internal/store/store.go`).
+    Store methods call `requirePerm`, and SQL role lists come from `rolesWith`.
   - Every store method re-checks membership.
-  - Non-members get **404**.
+  - Non-members get **404**; a member without the permission gets **403**.
+  - `projects.primary_owner_id` is one of the owners. Nobody can demote or
+    remove the primary owner; they hand the title to a co-owner
+    (`POST /projects/{id}/primary-owner`). Only the primary owner changes
+    co-owners, and a co-owner may step down or leave (`memberChange`).
   - Never use the free-text `owner`, `crew` or `lead` fields for access.
 - **Optimistic concurrency.** Mutations run `WHERE id = ? AND version = ?`, and
   a conflict returns **409**.

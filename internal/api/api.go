@@ -85,6 +85,7 @@ func New(o Options) http.Handler {
 	route("GET /projects/{id}/members", s.authed(s.listMembers))
 	route("PATCH /projects/{id}/members/{userId}", s.authed(s.setMemberRole))
 	route("DELETE /projects/{id}/members/{userId}", s.authed(s.removeMember))
+	route("POST /projects/{id}/primary-owner", s.authed(s.setPrimaryOwner))
 	route("POST /projects/{id}/invitations", s.authed(s.invite))
 	route("DELETE /projects/{id}/invitations/{invitationId}", s.authed(s.revokeInvitation))
 	route("POST /milestones", s.authed(s.createMilestone))

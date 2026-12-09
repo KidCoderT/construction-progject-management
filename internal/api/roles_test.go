@@ -1,0 +1,214 @@
+package api_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"fieldline/internal/db"
+	"fieldline/internal/store"
+)
+
+type person struct {
+	*store.User
+	cookie string
+}
+
+// TestRoles walks the role table and the owner rules in
+// docs/next-features-plan.md, once for each kind of member.
+func TestRoles(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	n := 0
+	newPerson := func(role store.PlatformRole) person {
+		t.Helper()
+		n++
+		name := fmt.Sprintf("person%d", n)
+		u, err := h.store.CreateUser(ctx, store.NewUser{Email: name + "@example.test", Username: name, Name: name, Password: password, Role: role})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := h.store.CreateSession(ctx, u.ID, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return person{u, "fl_session=" + token}
+	}
+	primary := newPerson(store.Admin)
+	p := str(h.expect(201, "POST", "/projects", J{"name": "Roles", "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body, "id")
+	// join adds a new account to the project with role, as the primary owner would.
+	join := func(role store.Role) person {
+		t.Helper()
+		w := newPerson(store.Member)
+		first := role
+		if role == store.Owner {
+			first = store.Manager
+		}
+		if _, err := h.store.Invite(ctx, primary.User, p, store.InviteInput{Email: w.Email, Role: first}); err != nil {
+			t.Fatal(err)
+		}
+		if role == store.Owner {
+			if _, err := h.store.SetMemberRole(ctx, primary.ID, p, w.ID, store.Owner); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return w
+	}
+	coOwner, manager, editor, viewer := join(store.Owner), join(store.Manager), join(store.Editor), join(store.Viewer)
+	everyone := []person{primary, coOwner, manager, editor, viewer}
+	other := join(store.Editor)
+
+	milestone := func() string {
+		return str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, primary.cookie).body, "id")
+	}
+	m := milestone()
+	task := func() string {
+		return str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "Walls", "due": "2026-05-01",
+			"assigneeUserIds": []string{viewer.ID}}, primary.cookie).body, "id")
+	}
+	subtask := func() string {
+		return str(h.expect(201, "POST", "/subtasks", J{"taskId": task(), "name": "Studs", "due": "2026-05-01", "ownerAssigneeId": viewer.ID}, primary.cookie).body, "id")
+	}
+	note := func(author string) string {
+		id := db.NewID()
+		h.sql(`INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, 'task', ?, 'Note', ?, ?)`, id, p, task(), author, db.Now())
+		return id
+	}
+	file := func(uploader string) string {
+		id := db.NewID()
+		h.sql(`INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, uploaded_user_id, created_at)
+			VALUES (?, ?, 'task', ?, 'plan.png', 'image/png', 0, ?, ?)`, id, p, task(), uploader, db.Now())
+		return id
+	}
+	email := func() string { n++; return fmt.Sprintf("new%d@example.test", n) }
+	invitation := func(role store.Role) string {
+		res, err := h.store.Invite(ctx, primary.User, p, store.InviteInput{Email: email(), Role: role})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.ID
+	}
+	version := func() int {
+		var v int
+		h.db.R.QueryRow(`SELECT version FROM projects WHERE id = ?`, p).Scan(&v)
+		return v
+	}
+	setRole := func(target person, role string, w person) resp {
+		return h.request("PATCH", "/projects/"+p+"/members/"+target.ID, J{"role": role}, w.cookie)
+	}
+	remove := func(target person, w person) resp {
+		return h.request("DELETE", "/projects/"+p+"/members/"+target.ID, nil, w.cookie)
+	}
+
+	const skip = 0
+	rows := []struct {
+		name string
+		do   func(w person) resp
+		want [5]int // primary owner, co-owner, manager, editor, viewer
+	}{
+		{"add a task", func(w person) resp {
+			return h.request("POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "New", "due": "2026-05-01"}, w.cookie)
+		}, [5]int{201, 201, 201, 201, 403}},
+		{"edit a task", func(w person) resp {
+			return h.request("PATCH", "/tasks/"+task(), J{"version": 1, "name": "Renamed"}, w.cookie)
+		}, [5]int{200, 200, 200, 200, 403}},
+		{"add a subtask", func(w person) resp {
+			return h.request("POST", "/subtasks", J{"taskId": task(), "name": "New", "due": "2026-05-01", "ownerAssigneeId": w.ID}, w.cookie)
+		}, [5]int{201, 201, 201, 201, 403}},
+		{"edit a subtask", func(w person) resp {
+			return h.request("PATCH", "/subtasks/"+subtask(), J{"version": 1, "name": "Renamed"}, w.cookie)
+		}, [5]int{200, 200, 200, 200, 403}},
+		{"delete their own note", func(w person) resp { return h.request("DELETE", "/notes/"+note(w.ID), nil, w.cookie) }, [5]int{204, 204, 204, 204, 204}},
+		{"delete their own file", func(w person) resp { return h.request("DELETE", "/files/"+file(w.ID), nil, w.cookie) }, [5]int{204, 204, 204, 204, 204}},
+		{"delete someone else's note", func(w person) resp { return h.request("DELETE", "/notes/"+note(other.ID), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
+		{"delete someone else's file", func(w person) resp { return h.request("DELETE", "/files/"+file(other.ID), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
+		{"delete a task", func(w person) resp { return h.request("DELETE", "/tasks/"+task(), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
+		{"delete a subtask", func(w person) resp { return h.request("DELETE", "/subtasks/"+subtask(), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
+		{"add a milestone", func(w person) resp {
+			return h.request("POST", "/milestones", J{"projectId": p, "name": "New", "due": "2026-06-01"}, w.cookie)
+		}, [5]int{201, 201, 201, 403, 403}},
+		{"edit a milestone", func(w person) resp {
+			return h.request("PATCH", "/milestones/"+milestone(), J{"version": 1, "name": "Renamed"}, w.cookie)
+		}, [5]int{200, 200, 200, 403, 403}},
+		{"delete a milestone", func(w person) resp { return h.request("DELETE", "/milestones/"+milestone(), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
+		{"edit project details", func(w person) resp {
+			return h.request("PATCH", "/projects/"+p, J{"version": version(), "location": "Site " + w.Username}, w.cookie)
+		}, [5]int{200, 200, 200, 403, 403}},
+		{"list members", func(w person) resp { return h.request("GET", "/projects/"+p+"/members", nil, w.cookie) }, [5]int{200, 200, 200, 200, 403}},
+		{"invite an editor", func(w person) resp {
+			return h.request("POST", "/projects/"+p+"/invitations", J{"email": email(), "role": "editor"}, w.cookie)
+		}, [5]int{201, 201, 201, 403, 403}},
+		{"cancel a viewer's invitation", func(w person) resp {
+			return h.request("DELETE", "/projects/"+p+"/invitations/"+invitation(store.Viewer), nil, w.cookie)
+		}, [5]int{204, 204, 204, 403, 403}},
+		{"change an editor to a viewer", func(w person) resp { return setRole(join(store.Editor), "viewer", w) }, [5]int{200, 200, 200, 403, 403}},
+		{"remove a viewer", func(w person) resp { return remove(join(store.Viewer), w) }, [5]int{204, 204, 204, 403, 403}},
+		{"invite a manager", func(w person) resp {
+			return h.request("POST", "/projects/"+p+"/invitations", J{"email": email(), "role": "manager"}, w.cookie)
+		}, [5]int{201, 201, 403, 403, 403}},
+		{"cancel a manager's invitation", func(w person) resp {
+			return h.request("DELETE", "/projects/"+p+"/invitations/"+invitation(store.Manager), nil, w.cookie)
+		}, [5]int{204, 204, 403, 403, 403}},
+		{"make an editor a manager", func(w person) resp { return setRole(join(store.Editor), "manager", w) }, [5]int{200, 200, 403, 403, 403}},
+		{"make an editor an owner", func(w person) resp { return setRole(join(store.Editor), "owner", w) }, [5]int{200, 200, 403, 403, 403}},
+		{"change a manager", func(w person) resp { return setRole(join(store.Manager), "editor", w) }, [5]int{200, 200, 403, 403, 403}},
+		{"remove a manager", func(w person) resp { return remove(join(store.Manager), w) }, [5]int{204, 204, 403, 403, 403}},
+		{"demote a co-owner", func(w person) resp { return setRole(join(store.Owner), "manager", w) }, [5]int{200, 403, 403, 403, 403}},
+		{"remove a co-owner", func(w person) resp { return remove(join(store.Owner), w) }, [5]int{204, 403, 403, 403, 403}},
+		{"demote the primary owner", func(w person) resp { return setRole(primary, "manager", w) }, [5]int{409, 409, 409, 403, 403}},
+		{"remove the primary owner", func(w person) resp { return remove(primary, w) }, [5]int{409, 409, 409, 403, 403}},
+		{"hand over the primary title", func(w person) resp {
+			return h.request("POST", "/projects/"+p+"/primary-owner", J{"userId": join(store.Owner).ID}, w.cookie)
+		}, [5]int{skip, 403, 403, 403, 403}}, // the primary owner's handover is below
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			for i, w := range everyone {
+				if row.want[i] == skip {
+					continue
+				}
+				if r := row.do(w); r.status != row.want[i] {
+					t.Errorf("%s: got %d, want %d: %v", []string{"primary owner", "co-owner", "manager", "editor", "viewer"}[i], r.status, row.want[i], r.body)
+				}
+			}
+		})
+	}
+
+	outsider := newPerson(store.Member)
+	t.Run("non-members get 404", func(t *testing.T) {
+		h.expect(404, "PATCH", "/projects/"+p, J{"version": version(), "name": "Mine"}, outsider.cookie)
+		h.expect(404, "POST", "/projects/"+p+"/primary-owner", J{"userId": outsider.ID}, outsider.cookie)
+		h.expect(404, "PATCH", "/projects/"+p+"/members/"+editor.ID, J{"role": "viewer"}, outsider.cookie)
+	})
+
+	t.Run("invitations never carry the owner role", func(t *testing.T) {
+		h.expect(400, "POST", "/projects/"+p+"/invitations", J{"email": email(), "role": "owner"}, primary.cookie)
+	})
+
+	t.Run("a co-owner can step down or leave", func(t *testing.T) {
+		w := join(store.Owner)
+		h.expect(200, "PATCH", "/projects/"+p+"/members/"+w.ID, J{"role": "manager"}, w.cookie)
+		h.expect(403, "PATCH", "/projects/"+p+"/members/"+w.ID, J{"role": "owner"}, w.cookie)
+		w = join(store.Owner)
+		h.expect(204, "DELETE", "/projects/"+p+"/members/"+w.ID, nil, w.cookie)
+		h.expect(404, "GET", "/projects/"+p+"/members", nil, w.cookie)
+		w = join(store.Manager)
+		h.expect(403, "PATCH", "/projects/"+p+"/members/"+w.ID, J{"role": "editor"}, w.cookie)
+	})
+
+	t.Run("the primary owner hands the title to a co-owner", func(t *testing.T) {
+		h.expect(400, "POST", "/projects/"+p+"/primary-owner", J{"userId": editor.ID}, primary.cookie)
+		h.expect(400, "POST", "/projects/"+p+"/primary-owner", J{"userId": primary.ID}, primary.cookie)
+		h.expect(400, "POST", "/projects/"+p+"/primary-owner", J{"userId": outsider.ID}, primary.cookie)
+		h.expect(204, "POST", "/projects/"+p+"/primary-owner", J{"userId": coOwner.ID}, primary.cookie)
+		project := find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", p)
+		check(t, str(project, "primaryOwnerId") == coOwner.ID && str(project, "role") == "owner", "after handover: %v", project)
+		// The old primary owner is now a co-owner, so the new one can demote them, not the other way round.
+		h.expect(409, "PATCH", "/projects/"+p+"/members/"+coOwner.ID, J{"role": "manager"}, primary.cookie)
+		h.expect(403, "POST", "/projects/"+p+"/primary-owner", J{"userId": coOwner.ID}, primary.cookie)
+		h.expect(204, "POST", "/projects/"+p+"/primary-owner", J{"userId": primary.ID}, coOwner.cookie)
+		var audited int
+		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.owner'`).Scan(&audited)
+		check(t, audited == 2, "handovers audited: %d", audited)
+	})
+}

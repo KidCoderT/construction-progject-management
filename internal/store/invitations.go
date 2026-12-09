@@ -43,12 +43,12 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 	if err != nil {
 		return nil, err
 	}
-	if err := oneOf("Role", string(in.Role), string(Editor), string(Viewer)); err != nil {
+	if err := oneOf("Role", string(in.Role), string(Manager), string(Editor), string(Viewer)); err != nil {
 		return nil, err
 	}
 	res := &InviteResult{Email: email, Name: name, Role: in.Role}
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requirePerm(ctx, tx, projectID, inviter.ID, PermMembers); err != nil {
+		if err := requireInviter(ctx, tx, projectID, inviter.ID, in.Role); err != nil {
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, projectID).Scan(&res.ProjectName); err != nil {
@@ -98,16 +98,30 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 	return res, err
 }
 
+// requireInviter checks that userID may invite people as role, or revoke
+// such an invitation: managers invite editors and viewers, owners anyone.
+func requireInviter(ctx context.Context, tx *sql.Tx, projectID, userID string, role Role) error {
+	actor, err := requirePerm(ctx, tx, projectID, userID, PermMembers)
+	if err == nil && can(role, PermMembers) && !can(actor, PermOwners) {
+		return fail(403, "Only owners can make or change managers and owners")
+	}
+	return err
+}
+
 func (s *Store) RevokeInvitation(ctx context.Context, userID, projectID, invitationID string) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := requirePerm(ctx, tx, projectID, userID, PermMembers); err != nil {
 			return err
 		}
 		var email string
-		err := tx.QueryRowContext(ctx, `SELECT email FROM invitations WHERE id = ? AND project_id = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
-			invitationID, projectID).Scan(&email)
+		var role Role
+		err := tx.QueryRowContext(ctx, `SELECT email, role FROM invitations WHERE id = ? AND project_id = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
+			invitationID, projectID).Scan(&email, &role)
 		if err != nil {
 			return notFoundIf(err, "Pending invitation not found")
+		}
+		if err := requireInviter(ctx, tx, projectID, userID, role); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE id = ?`, db.Now(), invitationID); err != nil {
 			return err

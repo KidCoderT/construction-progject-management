@@ -51,9 +51,10 @@ func invalid(format string, args ...any) error { return fail(400, fmt.Sprintf(fo
 type Role string
 
 const (
-	Owner  Role = "owner"
-	Editor Role = "editor"
-	Viewer Role = "viewer"
+	Owner   Role = "owner"
+	Manager Role = "manager"
+	Editor  Role = "editor"
+	Viewer  Role = "viewer"
 )
 
 // Perm is something a project role allows.
@@ -61,18 +62,21 @@ type Perm string
 
 const (
 	PermTasks      Perm = "tasks"      // see and edit every task and subtask, with their notes and files
-	PermDelete     Perm = "delete"     // delete tasks and subtasks
+	PermDelete     Perm = "delete"     // delete anyone's notes and files, and tasks and subtasks
 	PermMilestones Perm = "milestones" // create, edit and delete milestones
 	PermProject    Perm = "project"    // edit project details
 	PermMembers    Perm = "members"    // invite; change and remove editors and viewers
-	PermOwners     Perm = "owners"     // delete the project
+	PermOwners     Perm = "owners"     // make managers and owners; change managers; delete the project
 )
 
 // rolePerms is the only place that says what each project role may do.
+// Changing a co-owner or the primary owner isn't a role permission; see
+// memberChange.
 var rolePerms = map[Role][]Perm{
-	Owner:  {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers, PermOwners},
-	Editor: {PermTasks},
-	Viewer: {},
+	Owner:   {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers, PermOwners},
+	Manager: {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers},
+	Editor:  {PermTasks},
+	Viewer:  {},
 }
 
 func can(role Role, perm Perm) bool { return slices.Contains(rolePerms[role], perm) }
@@ -80,7 +84,7 @@ func can(role Role, perm Perm) bool { return slices.Contains(rolePerms[role], pe
 // rolesWith lists the roles that have perm as SQL literals, for role IN (…).
 func rolesWith(perm Perm) string {
 	var out []string
-	for _, role := range []Role{Owner, Editor, Viewer} {
+	for _, role := range []Role{Owner, Manager, Editor, Viewer} {
 		if can(role, perm) {
 			out = append(out, "'"+string(role)+"'")
 		}

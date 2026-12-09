@@ -40,13 +40,14 @@ func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body
 	})
 }
 
+// DeleteNote lets authors delete their own notes, and managers and owners anyone's.
 func (s *Store) DeleteNote(ctx context.Context, userID, id string) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
-		var projectID string
-		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM notes WHERE id = ?`, id).Scan(&projectID); err != nil {
+		var projectID, author string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, coalesce(author_user_id, '') FROM notes WHERE id = ?`, id).Scan(&projectID, &author); err != nil {
 			return notFoundIf(err, "Note not found")
 		}
-		if _, err := requirePerm(ctx, tx, projectID, userID, PermTasks); err != nil {
+		if err := requireAuthorOr(ctx, tx, projectID, userID, author); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
@@ -218,13 +219,14 @@ func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment,
 	return a, err
 }
 
+// DeleteAttachment lets uploaders delete their own files, and managers and owners anyone's.
 func (s *Store) DeleteAttachment(ctx context.Context, userID, id string) error {
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
-		var projectID string
-		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM attachments WHERE id = ?`, id).Scan(&projectID); err != nil {
+		var projectID, uploader string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id, coalesce(uploaded_user_id, '') FROM attachments WHERE id = ?`, id).Scan(&projectID, &uploader); err != nil {
 			return notFoundIf(err, "File not found")
 		}
-		if _, err := requirePerm(ctx, tx, projectID, userID, PermTasks); err != nil {
+		if err := requireAuthorOr(ctx, tx, projectID, userID, uploader); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE id = ?`, id)
@@ -232,6 +234,14 @@ func (s *Store) DeleteAttachment(ctx context.Context, userID, id string) error {
 	})
 	if err == nil {
 		s.removeFiles([]string{id})
+	}
+	return err
+}
+
+func requireAuthorOr(ctx context.Context, q querier, projectID, userID, authorID string) error {
+	role, err := projectRole(ctx, q, projectID, userID)
+	if err == nil && authorID != userID && !can(role, PermDelete) {
+		return errForbidden
 	}
 	return err
 }
