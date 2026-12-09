@@ -64,8 +64,8 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		return nil, err
 	}
 	return p, s.db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Name, p.Location, p.Lead, p.Start, p.End, p.Stage, u.ID, now, now)
+		_, err := tx.ExecContext(ctx, `INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Name, p.Location, p.Lead, p.Start, p.End, p.Stage, u.ID, u.ID, now, now)
 		if err != nil {
 			return err
 		}

@@ -101,8 +101,8 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		}
 		project := func(name, location, lead string, start, end int, stage string, members map[string]Role) string {
 			id := db.NewID()
-			exec(`INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, name, location, lead, day(start), day(end), stage, people["owner"], now, now)
+			exec(`INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, name, location, lead, day(start), day(end), stage, people["owner"], people["owner"], now, now)
 			exec(`INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`, id, people["owner"], now)
 			for who, role := range members {
 				if people[who] != "" {

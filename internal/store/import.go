@@ -48,8 +48,8 @@ func (s *Store) ImportLegacy(ctx context.Context, from string) (string, error) {
 		          ELSE 'member' END,
 		        CASE WHEN u.banned THEN ` + secs("u.updated_at") + ` END, ` + secs("u.created_at") + `, ` + secs("u.updated_at") + `
 		 FROM legacy.user u`,
-		`INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, version, created_at, updated_at)
-		 SELECT id, name, location, lead, start, "end", stage, owner_user_id, version, ` + text("created_at") + `, ` + text("updated_at") + ` FROM legacy.projects`,
+		`INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, version, created_at, updated_at)
+		 SELECT id, name, location, lead, start, "end", stage, owner_user_id, owner_user_id, version, ` + text("created_at") + `, ` + text("updated_at") + ` FROM legacy.projects`,
 		`INSERT INTO project_memberships (project_id, user_id, role, created_at)
 		 SELECT id, owner_user_id, 'owner', ` + text("created_at") + ` FROM legacy.projects`,
 		`INSERT INTO project_memberships (project_id, user_id, role, created_at)
