@@ -80,12 +80,13 @@ func TestTelegram(t *testing.T) {
 	code = str(h.expect(200, "POST", "/telegram/link", nil, raj).body, "code")
 	Reply(msg(code, 303, "private"))
 
-	// Done: editors hear about it; the viewer isn't assigned, so can't see it.
-	// The actor (raj, chat 303) is never told about their own change.
+	// Done goes to owners and managers plus the task's assignees. The
+	// viewer isn't assigned, so can't see it, and the actor (ed) is never
+	// told about their own change.
 	taskID := str(task, "id")
-	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, raj).body
-	n := next(ids["eddie"])
-	check(t, strings.Contains(n.Text, "Pour footings is done") && strings.Contains(n.Text, "Tower B") && strings.Contains(n.Text, "Raj"), "text: %q", n.Text)
+	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, ed).body
+	n := next(ids["raj"])
+	check(t, strings.Contains(n.Text, "Pour footings is done") && strings.Contains(n.Text, "Tower B") && strings.Contains(n.Text, "Ed"), "text: %q", n.Text)
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done", "name": "Pour footings"}, raj).body
 	quiet() // still Done: no repeat
 
@@ -113,8 +114,7 @@ func TestTelegram(t *testing.T) {
 	newTask("Pour slab", []string{ids["raj"], ids["eddie"], ids["vee"]}, rebar, forms)
 	next(ids["eddie"], ids["vee"]) // assigned
 	h.expect(200, "PATCH", "/tasks/"+rebar, J{"version": 1, "status": "Done"}, raj)
-	next(ids["eddie"])
-	quiet() // formwork still open
+	quiet() // no assignees, so the editor isn't told; formwork is still open
 	h.expect(200, "PATCH", "/tasks/"+forms, J{"version": 1, "status": "Done"}, ed)
 	next(ids["raj"])
 	n = next(ids["vee"], ids["raj"])

@@ -86,12 +86,16 @@ func taskContext(ctx context.Context, q querier, taskID string) (task, project, 
 	return
 }
 
-// taskDoneNotice goes to every member except the actor. Viewers hear
-// only about tasks assigned to them, because that is all they can see.
+// taskFollowers are the project's owners and managers plus the task's
+// assignees, except the actor.
+func taskFollowers(ctx context.Context, q querier, actorID, projectID, taskID string) ([]string, error) {
+	return userIDs(ctx, q, `SELECT user_id FROM project_memberships WHERE project_id = ? AND role IN (`+rolesWith(PermMembers)+`) AND user_id <> ?
+		UNION SELECT user_id FROM task_assignments WHERE task_id = ? AND user_id <> ?`, projectID, actorID, taskID, actorID)
+}
+
+// taskDoneNotice goes to the task's followers.
 func (s *Store) taskDoneNotice(ctx context.Context, q querier, actorID, projectID, taskID string) (Notice, error) {
-	ids, err := userIDs(ctx, q, `SELECT m.user_id FROM project_memberships m
-		WHERE m.project_id = ? AND m.user_id <> ? AND (m.role IN (`+rolesWith(PermTasks)+`)
-		  OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = ? AND a.user_id = m.user_id))`, projectID, actorID, taskID)
+	ids, err := taskFollowers(ctx, q, actorID, projectID, taskID)
 	task, project, milestone := taskContext(ctx, q, taskID)
 	return Notice{UserIDs: ids, Text: fmt.Sprintf("✅ %s is done\n%s · %s\nMarked by %s\n%s/projects/",
 		task, project, milestone, displayName(ctx, q, actorID), s.origin)}, err

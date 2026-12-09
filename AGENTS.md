@@ -159,9 +159,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     Store mutations build `store.Notice`s (user ids and text) inside their
     transaction and emit them after commit through `Store.OnNotice`, which
     `cmd/fieldline` wires to `api.Notices`; `telegram.Deliver` looks up the
-    users' linked chats with `Store.TelegramChats`. Recipients mirror visibility:
-    viewers hear only about tasks assigned to them, and the actor is never
-    notified. Finishing a task's last open predecessor tells its assignees
+    users' linked chats with `Store.TelegramChats`. The actor is never notified.
+    A finished task goes to the project's owners and managers plus its
+    assignees. Finishing a task's last open predecessor tells its assignees
     it can start. `SendReminders` runs at start and every 15 minutes; from
     08:00 in `time.Local` (`TZ`) it sends "due tomorrow" lists once a day,
     recording the day in `settings` first. `telegram.Client.Reply` answers
