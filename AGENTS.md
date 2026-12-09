@@ -95,6 +95,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     remove the primary owner; they hand the title to a co-owner
     (`POST /projects/{id}/primary-owner`). Only the primary owner changes
     co-owners, and a co-owner may step down or leave (`memberChange`).
+  - Viewers see every milestone but only the tasks assigned to them or holding
+    a subtask they own.
   - A viewer works on a task assigned to them or holding a subtask they own,
     and on their subtasks: status, notes and files, in the app and in
     Telegram (`requireWork`). Any other field is **403**.
@@ -111,7 +113,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - The recalculation runs in the same transaction as the change.
 - **Task dependencies.**
   - Self links, cycles and cross-project links are rejected.
-  - "Blocked" is display-only.
+  - "Blocked" is display-only. The server computes each task's `blocked` flag
+    (a predecessor isn't Done), so viewers see it even when the predecessor
+    is hidden from them.
 - **Invitations.** Managers and owners add people by email, optionally with a
   name. Only owners invite managers; nobody invites an owner.
   - An existing account joins immediately (`added: true`).

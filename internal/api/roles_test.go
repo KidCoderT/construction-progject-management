@@ -223,6 +223,35 @@ func TestRoles(t *testing.T) {
 		h.expect(404, "PATCH", "/tasks/"+parent, J{"version": 1, "status": "Done"}, outsider.cookie)
 	})
 
+	t.Run("everyone sees every milestone; only viewers miss others' tasks", func(t *testing.T) {
+		ms, others := milestone(), othersTask()
+		for _, w := range everyone {
+			ws := h.expect(200, "GET", "/workspace", nil, w.cookie).body
+			check(t, find(ws, "milestones", "id", ms) != nil, "%s sees the milestone", w.Username)
+			check(t, (find(ws, "tasks", "id", others) != nil) == (w.ID != viewer.ID), "%s and someone else's task", w.Username)
+		}
+	})
+
+	t.Run("viewers see every milestone, and whether their tasks are blocked", func(t *testing.T) {
+		empty := milestone()
+		file := h.upload("/milestones/"+empty+"/files", "plan.png", png, primary.cookie)
+		check(t, file.status == 201, "upload: %v", file.body)
+		mine, before := task(), othersTask()
+		linked := h.expect(200, "PATCH", "/tasks/"+mine, J{"version": 1, "predecessorTaskIds": []string{before}}, primary.cookie).body
+		check(t, field(linked, "blocked") == true, "the response says blocked: %v", linked)
+
+		ws := h.expect(200, "GET", "/workspace", nil, viewer.cookie).body
+		check(t, find(ws, "milestones", "id", empty) != nil && find(ws, "milestones", "id", m) != nil, "every milestone: %v", idsOf(ws, "milestones"))
+		check(t, find(ws, "files", "id", str(file.body, "id")) == nil, "files on a milestone without their tasks stay hidden")
+		h.expect(404, "GET", "/files/"+str(file.body, "id"), nil, viewer.cookie)
+		got := find(ws, "tasks", "id", mine)
+		check(t, field(got, "blocked") == true && len(strs(got, "predecessorTaskIds")) == 0, "blocked by a task the viewer can't see: %v", got)
+
+		h.expect(200, "PATCH", "/tasks/"+before, J{"version": 1, "status": "Done"}, primary.cookie)
+		got = find(h.expect(200, "GET", "/workspace", nil, viewer.cookie).body, "tasks", "id", mine)
+		check(t, field(got, "blocked") == false, "unblocked once the predecessor is done: %v", got)
+	})
+
 	t.Run("non-members get 404", func(t *testing.T) {
 		h.expect(404, "PATCH", "/projects/"+p, J{"version": version(), "name": "Mine"}, outsider.cookie)
 		h.expect(404, "POST", "/projects/"+p+"/primary-owner", J{"userId": outsider.ID}, outsider.cookie)

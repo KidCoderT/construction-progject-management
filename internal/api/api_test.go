@@ -330,10 +330,10 @@ func TestAPI(t *testing.T) {
 	h.expect(201, "POST", "/tasks", taskInput(pB, milestoneB, "Other project task"), ownerCookie)
 	assignedID, hiddenID := str(assigned, "id"), str(hidden, "id")
 
-	t.Run("viewer sees only assigned tasks and linked milestone context", func(t *testing.T) {
+	t.Run("viewer sees only assigned tasks, and every milestone", func(t *testing.T) {
 		ws := h.expect(200, "GET", "/workspace", nil, viewerCookie).body
 		check(t, slices.Equal(idsOf(ws, "tasks"), []string{assignedID}), "tasks: %v", idsOf(ws, "tasks"))
-		check(t, slices.Equal(idsOf(ws, "milestones"), []string{milestoneA}), "milestones: %v", idsOf(ws, "milestones"))
+		check(t, sameSet(idsOf(ws, "milestones"), []string{milestoneA, milestoneHidden}), "milestones: %v", idsOf(ws, "milestones"))
 		check(t, slices.Equal(idsOf(ws, "projects"), []string{pA}), "projects")
 		project := list(ws, "projects")[0]
 		check(t, str(project, "name") == "Alpha" && field(project, "location") == nil, "viewer project shape: %v", project)
@@ -517,7 +517,7 @@ func TestAPI(t *testing.T) {
 		check(t, field(added, "added") == true && str(added, "inviteUrl") == "", "added: %v", added)
 		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
 		ws := h.expect(200, "GET", "/workspace", nil, outsiderCookie).body
-		check(t, slices.Equal(idsOf(ws, "projects"), []string{pB}) && len(list(ws, "tasks")) == 0 && len(list(ws, "milestones")) == 0, "outsider joined B: %v", ws)
+		check(t, slices.Equal(idsOf(ws, "projects"), []string{pB}) && len(list(ws, "tasks")) == 0 && slices.Equal(idsOf(ws, "milestones"), []string{milestoneB}), "outsider joined B: %v", ws)
 	})
 
 	t.Run("an invitee can receive tasks before signup and see them immediately after", func(t *testing.T) {
@@ -537,7 +537,7 @@ func TestAPI(t *testing.T) {
 		check(t, h.accept(token, "Future One", "future1").status == 200, "accept")
 
 		ws := h.expect(200, "GET", "/workspace", nil, h.signIn("future1")).body
-		check(t, slices.Equal(idsOf(ws, "tasks"), []string{str(planned, "id")}) && slices.Equal(idsOf(ws, "milestones"), []string{milestoneA}), "future workspace: %v", ws)
+		check(t, slices.Equal(idsOf(ws, "tasks"), []string{str(planned, "id")}) && sameSet(idsOf(ws, "milestones"), []string{milestoneA, milestoneHidden}), "future workspace: %v", ws)
 		promoted := strs(list(ws, "tasks")[0], "assigneeUserIds")
 		check(t, len(promoted) == 1 && promoted[0] != pendingID, "assignment promoted: %v", promoted)
 		sub := find(ws, "subtasks", "id", str(child, "id"))

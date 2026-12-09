@@ -40,7 +40,8 @@ func getTask(ctx context.Context, q querier, id string) (*Task, error) {
 	return t, notFoundIf(err, "Task not found")
 }
 
-// fullTask loads a task with its assignees (pending ones as pending ids) and predecessors.
+// fullTask loads a task with its assignees (pending ones as pending ids),
+// predecessors and blocked flag.
 func fullTask(ctx context.Context, q querier, id string) (*Task, error) {
 	t, err := getTask(ctx, q, id)
 	if err != nil {
@@ -56,7 +57,11 @@ func fullTask(ctx context.Context, q querier, id string) (*Task, error) {
 	for _, email := range pending {
 		t.AssigneeUserIDs = append(t.AssigneeUserIDs, pendingAssigneeID(email))
 	}
-	t.PredecessorTaskIDs, err = list(ctx, q, scanString, `SELECT predecessor_task_id FROM task_dependencies WHERE task_id = ? ORDER BY created_at, predecessor_task_id`, id)
+	if t.PredecessorTaskIDs, err = list(ctx, q, scanString, `SELECT predecessor_task_id FROM task_dependencies WHERE task_id = ? ORDER BY created_at, predecessor_task_id`, id); err != nil {
+		return nil, err
+	}
+	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks p ON p.id = d.predecessor_task_id
+		WHERE d.task_id = ? AND p.status <> 'Done')`, id).Scan(&t.Blocked)
 	return t, err
 }
 

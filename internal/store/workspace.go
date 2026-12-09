@@ -59,6 +59,7 @@ type Task struct {
 	UpdatedAt          string   `json:"updatedAt"`
 	AssigneeUserIDs    []string `json:"assigneeUserIds"`
 	PredecessorTaskIDs []string `json:"predecessorTaskIds"`
+	Blocked            bool     `json:"blocked"` // a predecessor isn't Done, even one the user can't see
 }
 
 type Subtask struct {
@@ -163,9 +164,10 @@ func set(list []string) map[string]bool {
 
 // Workspace loads everything the user can see in a fixed number of queries.
 //
-// Owners and editors see the whole project. Viewers see only tasks assigned to
-// them or that contain a subtask they own, the milestones those tasks belong
-// to, and the project name.
+// Everyone else sees the whole project. Viewers see every milestone, the
+// project name, and only the tasks assigned to them or that contain a
+// subtask they own. Of milestone files they see those on milestones holding
+// such a task.
 func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error) {
 	ws := &Workspace{}
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
@@ -209,10 +211,11 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		if err != nil {
 			return err
 		}
-		tasks := map[string]*Task{}
+		tasks, status := map[string]*Task{}, map[string]string{}
 		visibleMilestones := map[string]bool{}
 		ws.Tasks = []*Task{}
 		for _, t := range allTasks {
+			status[t.ID] = t.Status
 			if isViewer(t.ProjectID) && !directSet[t.ID] && !ownedSet[t.ID] {
 				continue
 			}
@@ -247,8 +250,13 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			return err
 		}
 		for _, d := range deps {
+			t := tasks[d[0]]
+			if t == nil {
+				continue
+			}
+			t.Blocked = t.Blocked || status[d[1]] != "Done"
 			// Viewers only see edges to tasks they can also see.
-			if t := tasks[d[0]]; t != nil && (!isViewer(t.ProjectID) || tasks[d[1]] != nil) {
+			if !isViewer(t.ProjectID) || tasks[d[1]] != nil {
 				t.PredecessorTaskIDs = append(t.PredecessorTaskIDs, d[1])
 			}
 		}
@@ -257,12 +265,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		if err != nil {
 			return err
 		}
-		ws.Milestones = []*Milestone{}
-		for _, m := range milestones {
-			if !isViewer(m.ProjectID) || visibleMilestones[m.ID] {
-				ws.Milestones = append(ws.Milestones, m)
-			}
-		}
+		ws.Milestones = milestones
 
 		subtasks, err := list(ctx, tx, scanSubtask, `SELECT `+subtaskCols+` FROM subtasks s`+memberOf("s")+` ORDER BY s.created_at, s.id`, userID)
 		if err != nil {
