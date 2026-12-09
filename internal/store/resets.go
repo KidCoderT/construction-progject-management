@@ -68,7 +68,7 @@ func (s *Store) ResetPassword(ctx context.Context, token, password string) (*Use
 		if err := setPassword(ctx, tx, u.ID, hash); err != nil {
 			return err
 		}
-		return audit(ctx, tx, u.ID, "user.password", "%s reset their password by email", describe(ctx, tx, u.ID))
+		return audit(ctx, tx, u.ID, "", "user.password", "%s reset their password by email", describe(ctx, tx, u.ID))
 	})
 	return u, err
 }

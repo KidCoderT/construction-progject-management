@@ -100,7 +100,7 @@ func (s *Store) setDeleted(ctx context.Context, userID, kind, id string, del boo
 		if _, err := tx.ExecContext(ctx, `UPDATE `+k.table+` SET deleted_at = ?, deleted_by_user_id = ? WHERE id = ?`, at, by, id); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, kind+action, "%s %s %q on %s in %s", verb, kind, excerpt(label), parentName(ctx, tx, parentType, parentID), projectName(ctx, tx, projectID))
+		return audit(ctx, tx, userID, projectID, kind+action, "%s %s %q on %s in %s", verb, kind, excerpt(label), parentName(ctx, tx, parentType, parentID), projectName(ctx, tx, projectID))
 	})
 }
 
@@ -245,7 +245,7 @@ func auditDelete(ctx context.Context, tx *sql.Tx, userID, parentType, id, projec
 	if len(lost) > 0 {
 		summary += " with " + strings.Join(lost, ", ")
 	}
-	return audit(ctx, tx, userID, parentType+".delete", "%s", summary)
+	return audit(ctx, tx, userID, projectID, parentType+".delete", "%s", summary)
 }
 
 // excerpt shortens a note or file name for an audit summary.

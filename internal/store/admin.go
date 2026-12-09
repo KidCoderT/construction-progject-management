@@ -28,14 +28,10 @@ func requireAdmin(u *User) error {
 }
 
 // audit records an action in the same transaction as the change. actorID ""
-// means the command line.
-func audit(ctx context.Context, tx *sql.Tx, actorID, action, format string, args ...any) error {
-	var actor *string
-	if actorID != "" {
-		actor = &actorID
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, actor_user_id, action, summary) VALUES (?, ?, ?, ?)`,
-		db.Now(), actor, action, fmt.Sprintf(format, args...))
+// means the command line; projectID "" means an account-level action.
+func audit(ctx context.Context, tx *sql.Tx, actorID, projectID, action, format string, args ...any) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, actor_user_id, project_id, action, summary) VALUES (?, NULLIF(?, ''), NULLIF(?, ''), ?, ?)`,
+		db.Now(), actorID, projectID, action, fmt.Sprintf(format, args...))
 	return err
 }
 
@@ -123,7 +119,7 @@ func (s *Store) AdminCreateUser(ctx context.Context, actor *User, in NewUser) (*
 		if _, err = acceptOpenInvitations(ctx, tx, u); err != nil {
 			return err
 		}
-		return audit(ctx, tx, actor.ID, "user.create", "Created %s as %s", describe(ctx, tx, u.ID), u.PlatformRole)
+		return audit(ctx, tx, actor.ID, "", "user.create", "Created %s as %s", describe(ctx, tx, u.ID), u.PlatformRole)
 	})
 	return u, err
 }
@@ -171,7 +167,7 @@ func (s *Store) AdminUpdateUser(ctx context.Context, actor *User, userID string,
 			if _, err := tx.ExecContext(ctx, `UPDATE users SET platform_role = ?, updated_at = ? WHERE id = ?`, *r, db.Now(), u.ID); err != nil {
 				return err
 			}
-			if err := audit(ctx, tx, actor.ID, "user.role", "Changed %s from %s to %s", who, u.PlatformRole, *r); err != nil {
+			if err := audit(ctx, tx, actor.ID, "", "user.role", "Changed %s from %s to %s", who, u.PlatformRole, *r); err != nil {
 				return err
 			}
 		}
@@ -186,7 +182,7 @@ func (s *Store) AdminUpdateUser(ctx context.Context, actor *User, userID string,
 			if _, err := tx.ExecContext(ctx, `UPDATE users SET disabled_at = ?, updated_at = ? WHERE id = ?`, at, db.Now(), u.ID); err != nil {
 				return err
 			}
-			return audit(ctx, tx, actor.ID, action, "%s %s", verb, who)
+			return audit(ctx, tx, actor.ID, "", action, "%s %s", verb, who)
 		}
 		return nil
 	})
@@ -205,16 +201,17 @@ func (s *Store) AdminSetPassword(ctx context.Context, actor *User, userID, passw
 		if err := setPassword(ctx, tx, u.ID, hash); err != nil {
 			return err
 		}
-		return audit(ctx, tx, actor.ID, "user.password", "Reset the password of %s", describe(ctx, tx, u.ID))
+		return audit(ctx, tx, actor.ID, "", "user.password", "Reset the password of %s", describe(ctx, tx, u.ID))
 	})
 }
 
 type AuditEntry struct {
-	ID      int64   `json:"id"`
-	At      string  `json:"at"`
-	Actor   *string `json:"actor"` // nil: the command line
-	Action  string  `json:"action"`
-	Summary string  `json:"summary"`
+	ID        int64   `json:"id"`
+	At        string  `json:"at"`
+	Actor     *string `json:"actor"`     // nil: the command line
+	ProjectID *string `json:"projectId"` // nil: an account-level action
+	Action    string  `json:"action"`
+	Summary   string  `json:"summary"`
 }
 
 // AuditLog returns the latest entries, newest first.
@@ -223,7 +220,7 @@ func (s *Store) AuditLog(ctx context.Context, actor *User, limit int) ([]AuditEn
 		return nil, err
 	}
 	return list(ctx, s.db.R, func(r scanner) (e AuditEntry, err error) {
-		return e, r.Scan(&e.ID, &e.At, &e.Actor, &e.Action, &e.Summary)
-	}, `SELECT a.id, a.at, u.name, a.action, a.summary FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
+		return e, r.Scan(&e.ID, &e.At, &e.Actor, &e.ProjectID, &e.Action, &e.Summary)
+	}, `SELECT a.id, a.at, u.name, a.project_id, a.action, a.summary FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
 		ORDER BY a.id DESC LIMIT ?`, limit)
 }

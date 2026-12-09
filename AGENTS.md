@@ -86,7 +86,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
   changes and removals, invitations, note and file deletes and restores, and
   task, subtask and milestone deletes call `audit()` inside the same
   transaction. Summaries are written as text at the time, so they survive
-  deletions.
+  deletions. Each entry records its project (`audit_log.project_id`, kept
+  after the project is deleted); account-level actions pass `""` and have
+  none.
   - A task, subtask or milestone delete names every file and note lost with
     it (`auditDelete`). `GET /tasks|subtasks|milestones/{id}/delete-preview`
     gives the confirm their counts (`{files, notes}`).

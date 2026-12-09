@@ -83,7 +83,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		if err != nil {
 			return err
 		}
-		if err := audit(ctx, tx, u.ID, "project.create", "Created project %q", p.Name); err != nil {
+		if err := audit(ctx, tx, u.ID, p.ID, "project.create", "Created project %q", p.Name); err != nil {
 			return err
 		}
 		var invite *InviteResult
@@ -120,7 +120,7 @@ func getProject(ctx context.Context, q querier, id string) (*Project, error) {
 func (s *Store) setLead(ctx context.Context, tx *sql.Tx, actorID string, p *Project, email string) (*InviteResult, []Notice, error) {
 	p.Lead, p.LeadUserID = "", nil
 	if email == "" {
-		return nil, nil, audit(ctx, tx, actorID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
+		return nil, nil, audit(ctx, tx, actorID, p.ID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
 	}
 	var userID string
 	var invite *InviteResult
@@ -148,7 +148,7 @@ func (s *Store) setLead(ctx context.Context, tx *sql.Tx, actorID string, p *Proj
 				Text: fmt.Sprintf("📋 %s made you lead and co-owner of %s\n%s/projects/", displayName(ctx, tx, actorID), p.Name, s.origin)})
 		}
 	}
-	return invite, notices, audit(ctx, tx, actorID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))
+	return invite, notices, audit(ctx, tx, actorID, p.ID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))
 }
 
 // UpdateProject edits the project's details. Changing the lead makes a
@@ -223,7 +223,7 @@ func (s *Store) DeleteProject(ctx context.Context, userID, id string) error {
 		if files, err = list(ctx, tx, scanString, `SELECT id FROM attachments WHERE project_id = ?`, id); err != nil {
 			return err
 		}
-		if err := audit(ctx, tx, userID, "project.delete", "Deleted project %s", projectName(ctx, tx, id)); err != nil {
+		if err := audit(ctx, tx, userID, id, "project.delete", "Deleted project %s", projectName(ctx, tx, id)); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id) // cascades to everything in the project
@@ -244,7 +244,7 @@ func (s *Store) ArchiveProject(ctx context.Context, userID, id string) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE projects SET archived_at = ? WHERE id = ?`, db.Now(), id); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, "project.archive", "Archived project %s", projectName(ctx, tx, id))
+		return audit(ctx, tx, userID, id, "project.archive", "Archived project %s", projectName(ctx, tx, id))
 	})
 }
 
@@ -257,7 +257,7 @@ func (s *Store) UnarchiveProject(ctx context.Context, userID, id string) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE projects SET archived_at = NULL WHERE id = ?`, id); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, "project.unarchive", "Unarchived project %s", projectName(ctx, tx, id))
+		return audit(ctx, tx, userID, id, "project.unarchive", "Unarchived project %s", projectName(ctx, tx, id))
 	})
 }
 
@@ -500,7 +500,7 @@ func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID s
 		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, role, projectID, memberID); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, "member.role", "Made %s %s on %s", describe(ctx, tx, memberID), role, projectName(ctx, tx, projectID))
+		return audit(ctx, tx, userID, projectID, "member.role", "Made %s %s on %s", describe(ctx, tx, memberID), role, projectName(ctx, tx, projectID))
 	})
 }
 
@@ -530,7 +530,7 @@ func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID
 		if _, err := tx.ExecContext(ctx, `UPDATE projects SET primary_owner_id = ? WHERE id = ?`, memberID, projectID); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, "project.owner", "Made %s primary owner of %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID))
+		return audit(ctx, tx, userID, projectID, "project.owner", "Made %s primary owner of %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID))
 	})
 }
 
@@ -568,7 +568,7 @@ func (s *Store) RecoverOwner(ctx context.Context, project, identifier string) (*
 			return err
 		}
 		p.PrimaryOwnerID = u.ID
-		return audit(ctx, tx, "", "project.owner", "Made %s primary owner of %q from the command line", describe(ctx, tx, u.ID), p.Name)
+		return audit(ctx, tx, "", p.ID, "project.owner", "Made %s primary owner of %q from the command line", describe(ctx, tx, u.ID), p.Name)
 	})
 	return p, u, err
 }
@@ -579,7 +579,7 @@ func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID st
 		if err := memberChange(ctx, tx, userID, projectID, memberID, ""); err != nil {
 			return err
 		}
-		if err := audit(ctx, tx, userID, "member.remove", "Removed %s from %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID)); err != nil {
+		if err := audit(ctx, tx, userID, projectID, "member.remove", "Removed %s from %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID)); err != nil {
 			return err
 		}
 		for _, q := range []string{

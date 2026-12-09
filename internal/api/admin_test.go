@@ -81,5 +81,7 @@ func TestAdmin(t *testing.T) {
 		check(t, str(entries[0], "actor") == "Root", "actor name: %v", entries[0])
 		check(t, entries[len(entries)-1].(J)["actor"] == nil, "CLI entries have no actor: %v", entries[len(entries)-1])
 		check(t, strings.Contains(str(entries[4], "summary"), "Crew <crew@example.test> from member to admin"), "summary: %v", entries[4])
+		check(t, str(entries[3], "projectId") != "", "project actions record the project: %v", entries[3])
+		check(t, entries[4].(J)["projectId"] == nil, "account actions have no project: %v", entries[4])
 	})
 }

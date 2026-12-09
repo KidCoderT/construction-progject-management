@@ -56,7 +56,7 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 				return fail(409, "This person already has project access")
 			}
 			res.Added, res.UserID, res.Name = true, userID, existingName
-			if err := audit(ctx, tx, inviter.ID, "member.add", "Added %s to %s as %s", describe(ctx, tx, userID), projectName(ctx, tx, projectID), in.Role); err != nil {
+			if err := audit(ctx, tx, inviter.ID, projectID, "member.add", "Added %s to %s as %s", describe(ctx, tx, userID), projectName(ctx, tx, projectID), in.Role); err != nil {
 				return err
 			}
 			return joinProject(ctx, tx, projectID, email, userID, in.Role)
@@ -96,7 +96,7 @@ func (s *Store) newInvitation(ctx context.Context, tx *sql.Tx, inviterID, projec
 	if err != nil {
 		return err
 	}
-	return audit(ctx, tx, inviterID, "invite.create", "Invited <%s> to %s as %s", res.Email, projectName(ctx, tx, projectID), res.Role)
+	return audit(ctx, tx, inviterID, projectID, "invite.create", "Invited <%s> to %s as %s", res.Email, projectName(ctx, tx, projectID), res.Role)
 }
 
 // requireInviter checks that userID may invite people as role, or revoke
@@ -127,7 +127,7 @@ func (s *Store) RevokeInvitation(ctx context.Context, userID, projectID, invitat
 		if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE id = ?`, db.Now(), invitationID); err != nil {
 			return err
 		}
-		if err := audit(ctx, tx, userID, "invite.revoke", "Revoked the invitation for <%s> to %s", email, projectName(ctx, tx, projectID)); err != nil {
+		if err := audit(ctx, tx, userID, projectID, "invite.revoke", "Revoked the invitation for <%s> to %s", email, projectName(ctx, tx, projectID)); err != nil {
 			return err
 		}
 		// Revocation, unlike expiry, drops the work held for this email.
@@ -204,7 +204,7 @@ func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, er
 		if _, err = acceptOpenInvitations(ctx, tx, u); err != nil {
 			return err
 		}
-		return audit(ctx, tx, u.ID, "invite.accept", "Created an account from an invitation as @%s", u.Username)
+		return audit(ctx, tx, u.ID, "", "invite.accept", "Created an account from an invitation as @%s", u.Username)
 	})
 	return u, err
 }

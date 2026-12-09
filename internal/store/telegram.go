@@ -304,7 +304,7 @@ func (s *Store) LinkTelegram(ctx context.Context, code string, chatID int64) (*U
 		if _, err := tx.ExecContext(ctx, `INSERT INTO telegram_links (user_id, chat_id, linked_at) VALUES (?, ?, ?)`, u.ID, chatID, db.Now()); err != nil {
 			return err
 		}
-		return audit(ctx, tx, u.ID, "user.telegram", "%s connected Telegram", describe(ctx, tx, u.ID))
+		return audit(ctx, tx, u.ID, "", "user.telegram", "%s connected Telegram", describe(ctx, tx, u.ID))
 	})
 	return u, err
 }
@@ -322,7 +322,7 @@ func (s *Store) UnlinkTelegram(ctx context.Context, userID string) error {
 		if ok, err := changed(tx.ExecContext(ctx, `DELETE FROM telegram_links WHERE user_id = ?`, userID)); err != nil || !ok {
 			return err
 		}
-		return audit(ctx, tx, userID, "user.telegram", "%s disconnected Telegram", describe(ctx, tx, userID))
+		return audit(ctx, tx, userID, "", "user.telegram", "%s disconnected Telegram", describe(ctx, tx, userID))
 	})
 }
 
@@ -334,7 +334,7 @@ func (s *Store) UnlinkTelegramChat(ctx context.Context, chatID int64) (bool, err
 		if err := tx.QueryRowContext(ctx, `DELETE FROM telegram_links WHERE chat_id = ? RETURNING user_id`, chatID).Scan(&userID); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, "user.telegram", "%s disconnected Telegram", describe(ctx, tx, userID))
+		return audit(ctx, tx, userID, "", "user.telegram", "%s disconnected Telegram", describe(ctx, tx, userID))
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

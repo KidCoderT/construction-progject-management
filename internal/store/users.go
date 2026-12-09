@@ -122,7 +122,7 @@ func (s *Store) CreateUser(ctx context.Context, in NewUser) (*User, error) {
 		if _, err = acceptOpenInvitations(ctx, tx, u); err != nil {
 			return err
 		}
-		return audit(ctx, tx, "", "user.create", "Created %s as %s", describe(ctx, tx, u.ID), u.PlatformRole)
+		return audit(ctx, tx, "", "", "user.create", "Created %s as %s", describe(ctx, tx, u.ID), u.PlatformRole)
 	})
 	return u, err
 }
@@ -202,7 +202,7 @@ func (s *Store) SetPassword(ctx context.Context, identifier, password string) (*
 		if err := setPassword(ctx, tx, u.ID, hash); err != nil {
 			return err
 		}
-		return audit(ctx, tx, "", "user.password", "Reset the password of %s", describe(ctx, tx, u.ID))
+		return audit(ctx, tx, "", "", "user.password", "Reset the password of %s", describe(ctx, tx, u.ID))
 	})
 	return u, err
 }
