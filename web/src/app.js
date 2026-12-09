@@ -43,6 +43,8 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   let taskMilestoneFilter = 'all';
   let taskSearch = '';
   let taskSort = 'due-asc';
+  // The open project's "Recently deleted" list, { projectId, items }; null while that section is closed.
+  let recentlyDeleted = null;
   let toastTimer;
   let connectionGeneration = 0;
 
@@ -57,6 +59,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       if (can(selectedProjectId, 'tasks')) {
         await ensureMembers(selectedProjectId);
       }
+      if (recentlyDeleted) recentlyDeleted = await loadDeleted(recentlyDeleted.projectId);
       if (generation !== connectionGeneration) throw new Error('Connection lost. Reconnect to view your workspace.');
       render();
       if (message) toast(message);
@@ -95,6 +98,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     data = { projects: [], tasks: [], subtasks: [], milestones: [], notes: [], files: [], memberships: [] };
     membersByProject.clear();
     selectedProjectId = null;
+    recentlyDeleted = null;
     adminOpen = false;
     leaveAdmin();
     document.querySelectorAll('dialog').forEach((dialog) => {
@@ -124,6 +128,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     $('#retryLoad').addEventListener('click', start);
   }
   window.addEventListener('fieldline:connection-lost', showOffline);
+
+  const loadDeleted = async (projectId) => (projectId === selectedProjectId && can(projectId, 'delete')
+    ? { projectId, items: await api.deleted(projectId) }
+    : null);
 
   const projectTasks = (id) => data.tasks.filter((task) => task.projectId === id);
   const projectMilestones = (id) => data.milestones.filter((milestone) => milestone.projectId === id);
@@ -264,6 +272,18 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     return `<tr><td><strong>${escapeHtml(task.name)}</strong>${task.blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${status}</td><td>${controls}</td></tr>`;
   }
 
+  // Managers and owners see notes and files deleted in the last 3 days. The list loads when the section opens.
+  function deletedSection(projectId) {
+    if (!can(projectId, 'delete')) return '';
+    const items = recentlyDeleted?.projectId === projectId ? recentlyDeleted.items : null;
+    const rows = items?.map((item) => {
+      const parent = itemForDialog(item.parentType, item.parentId);
+      const day = new Date(item.deletedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+      return `<div class="deleted-item"><div><strong>${item.kind === 'note' ? 'Note' : 'File'} deleted by ${escapeHtml(item.deletedBy || 'a former member')} · ${escapeHtml(day)}</strong><span class="secondary">${escapeHtml(item.name)}${parent ? ` · ${escapeHtml(parent.name)}` : ''}</span></div><button class="button subtle" type="button" data-restore="${item.kind}:${escapeHtml(item.id)}">Restore</button></div>`;
+    }).join('');
+    return `<details class="panel recently-deleted" id="recentlyDeleted" ${items ? 'open' : ''}><summary>Recently deleted</summary>${items ? rows || '<p class="muted">Nothing deleted in the last 3 days.</p>' : '<p class="muted">Loading…</p>'}</details>`;
+  }
+
   function renderProject(project) {
     const tasks = projectTasks(project.id);
     const milestones = projectMilestones(project.id).sort((a, b) => a.due.localeCompare(b.due));
@@ -312,7 +332,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     const sortHtml = `<select id="taskSort" aria-label="Sort tasks">${[['due-asc', 'Due soonest'], ['due-desc', 'Due latest'], ['completed-desc', 'Recently finished'], ['priority', 'Priority']].map(([value, label]) => `<option value="${value}" ${taskSort === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
     $('#view').innerHTML = `<div class="content"><div class="page-title-row"><div><p class="eyebrow">Project workspace</p><h1>${escapeHtml(project.name)}</h1><p class="subhead">${!can(project.id, 'tasks') ? 'Assigned tasks only' : `${escapeHtml(project.location || 'Location not set')} &nbsp;•&nbsp; ${badge(project.stage)}`} <span class="role-label">${escapeHtml(project.role)}</span></p></div><div class="title-actions">${can(project.id, 'members') ? `<button class="button subtle" type="button" data-manage-members="${escapeHtml(project.id)}">People & access</button>` : ''}${can(project.id, 'project') ? `<button class="button subtle" type="button" data-edit-project="${escapeHtml(project.id)}">Edit project</button>` : ''}${can(project.id, 'owners') ? `<button class="button danger" type="button" data-delete-project="${escapeHtml(project.id)}">Delete</button>` : ''}</div></div>
       <section class="project-hero ${!can(project.id, 'tasks') ? 'viewer-project-hero' : ''}">${!can(project.id, 'tasks') ? '' : `<div class="hero-meta"><div><p>Project lead</p><strong>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</strong></div><div><p>Start date</p><strong>${formatDate(project.start)}</strong></div><div><p>Target finish</p><strong>${formatDate(project.end)}</strong></div></div>`}<div class="hero-progress"><p>${!can(project.id, 'tasks') ? 'My task progress' : 'Task progress'}</p><strong>${progress(project.id)}%</strong>${progressBar(progress(project.id)).split('<div class="progress-label">')[0]}</div></section>
-      <div class="two-columns"><section id="tasksSection"><div class="section-heading"><h2>Tasks <span class="muted">(${filtersActive ? filtered.length + " of " + tasks.length : tasks.length})</span></h2>${can(project.id, 'tasks') ? '<button class="button primary" type="button" data-add="task">＋ Add task</button>' : ''}</div><div class="panel"><div class="panel-footer filter-row"><input class="search-input" id="taskSearch" type="search" placeholder="Search tasks" aria-label="Search tasks" value="${escapeHtml(taskSearch)}">${milestoneFilterHtml}<select id="taskFilter" aria-label="Filter tasks">${['All tasks', 'Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === taskFilter ? 'selected' : ''}>${option}</option>`).join('')}</select>${ownerFilterHtml}${sortHtml}</div>${milestoneContextHtml}<div class="table-wrap">${filtered.length ? `<table><thead><tr><th>Task</th><th>Owner / assignees</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${ordered.map((task) => taskRow(task, milestones)).join('')}</tbody></table>` : `<div class="empty"><strong>${emptyTaskTitle}</strong>${emptyTaskDetail}</div>`}</div></div></section>
+      <div class="two-columns"><section id="tasksSection"><div class="section-heading"><h2>Tasks <span class="muted">(${filtersActive ? filtered.length + " of " + tasks.length : tasks.length})</span></h2>${can(project.id, 'tasks') ? '<button class="button primary" type="button" data-add="task">＋ Add task</button>' : ''}</div><div class="panel"><div class="panel-footer filter-row"><input class="search-input" id="taskSearch" type="search" placeholder="Search tasks" aria-label="Search tasks" value="${escapeHtml(taskSearch)}">${milestoneFilterHtml}<select id="taskFilter" aria-label="Filter tasks">${['All tasks', 'Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === taskFilter ? 'selected' : ''}>${option}</option>`).join('')}</select>${ownerFilterHtml}${sortHtml}</div>${milestoneContextHtml}<div class="table-wrap">${filtered.length ? `<table><thead><tr><th>Task</th><th>Owner / assignees</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${ordered.map((task) => taskRow(task, milestones)).join('')}</tbody></table>` : `<div class="empty"><strong>${emptyTaskTitle}</strong>${emptyTaskDetail}</div>`}</div></div>${deletedSection(project.id)}</section>
       <section><div class="section-heading"><h2>Milestones <span class="muted">(${milestones.length})</span></h2>${can(project.id, 'milestones') ? '<button class="button" type="button" data-add="milestone">＋ Add</button>' : ''}</div><div class="panel">${milestones.length ? `<div class="mini-list">${milestones.map((milestone) => milestoneRow(milestone)).join('')}</div>` : `<div class="empty"><strong>No milestones yet</strong>${can(project.id, 'milestones') ? 'Add a target date to map the schedule.' : ''}</div>`}</div></section></div></div>`;
   }
 
@@ -627,7 +647,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       return openFilesDialog(parentType, parentId);
     }
     if (target.dataset.deleteNote) {
-      if (!confirm('Delete this note?')) return;
+      if (!confirm('Delete this note? A manager or owner can restore it for 3 days.')) return;
       try {
         await api.deleteNote(target.dataset.deleteNote);
         await refreshWorkspace();
@@ -637,7 +657,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       return;
     }
     if (target.dataset.deleteFile) {
-      if (!confirm('Delete this file?')) return;
+      if (!confirm('Delete this file? A manager or owner can restore it for 3 days.')) return;
       try {
         await api.deleteFile(target.dataset.deleteFile);
         await refreshWorkspace();
@@ -645,6 +665,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
         renderFiles(parentType, parentId);
       } catch (error) { toast(error.message); }
       return;
+    }
+    if (target.dataset.restore) {
+      const [kind, id] = target.dataset.restore.split(':');
+      return runMutation(() => api.restore(kind, id), `${kind === 'note' ? 'Note' : 'File'} restored`).catch(() => {});
     }
     if (target.dataset.deleteProject) {
       const project = data.projects.find((item) => item.id === target.dataset.deleteProject);
@@ -723,6 +747,14 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       await memberAction(projectId, () => api.updateMember(projectId, select.dataset.memberRole, select.value), 'Role updated');
     }
   });
+  // toggle doesn't bubble, so listen in the capture phase.
+  document.addEventListener('toggle', async (event) => {
+    if (event.target.id !== 'recentlyDeleted') return;
+    if (!event.target.open) { recentlyDeleted = null; return; }
+    if (recentlyDeleted?.projectId === selectedProjectId) return;
+    try { recentlyDeleted = await loadDeleted(selectedProjectId); render(); }
+    catch (error) { toast(error.message); }
+  }, true);
   document.addEventListener('input', (event) => {
     if (event.target === $('#inviteForm').elements.email) showInviteHint();
     if (event.target.id === 'taskSearch') {
