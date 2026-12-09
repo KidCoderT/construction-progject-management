@@ -51,6 +51,7 @@ export const api = {
   update: (type, id, values) => request(`/${type}s/${segment(id)}`, { method: 'PATCH', body: values }),
   remove: (type, id) => request(`/${type}s/${segment(id)}`, { method: 'DELETE' }),
   members: (projectId) => request(`/projects/${segment(projectId)}/members`),
+  setPrimaryOwner: (projectId, userId) => request(`/projects/${segment(projectId)}/primary-owner`, { method: 'POST', body: { userId } }),
   invite: (projectId, values) => request(`/projects/${segment(projectId)}/invitations`, { method: 'POST', body: values }),
   revokeInvitation: (projectId, invitationId) => request(`/projects/${segment(projectId)}/invitations/${segment(invitationId)}`, { method: 'DELETE' }),
   updateMember: (projectId, userId, role) => request(`/projects/${segment(projectId)}/members/${segment(userId)}`, { method: 'PATCH', body: { role } }),

@@ -54,7 +54,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       if (!['projects', 'tasks', 'subtasks', 'milestones', 'notes', 'files', 'memberships'].every((key) => Array.isArray(response[key]))) throw new Error('Invalid workspace response');
       data = response;
       membersByProject.clear();
-      if (selectedProjectId && ['owner', 'editor'].includes(roleFor(selectedProjectId))) {
+      if (can(selectedProjectId, 'tasks')) {
         await ensureMembers(selectedProjectId);
       }
       if (generation !== connectionGeneration) throw new Error('Connection lost. Reconnect to view your workspace.');
@@ -75,10 +75,12 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     catch (error) { toast(error.message || 'Could not save changes'); throw error; }
   }
 
-  const roleFor = (projectId) => data.projects.find((item) => item.id === projectId)?.role || null;
+  const projectFor = (projectId) => data.projects.find((item) => item.id === projectId);
+  // perm is one of the server's permissions: tasks, delete, milestones, project, members, owners.
+  const can = (projectId, perm) => Boolean(projectFor(projectId)?.permissions.includes(perm));
   const canCreateProjects = () => ['admin', 'superadmin'].includes(currentUser?.platformRole);
-  const canEditTasks = (projectId) => ['owner', 'editor'].includes(roleFor(projectId));
-  const isOwner = (projectId) => roleFor(projectId) === 'owner';
+  // Only owners change managers and owners, or cancel their invitations.
+  const needsOwner = (role) => role === 'manager' || role === 'owner';
 
   function toast(message) {
     const element = $('#toast');
@@ -145,7 +147,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   ];
   function taskOwnerLabel(task) {
     const assigned = task.assigneeUserIds.map((id) => {
-      if (id === currentUser?.id && roleFor(task.projectId) === 'viewer') return 'You';
+      if (id === currentUser?.id && !can(task.projectId, 'tasks')) return 'You';
       const member = findMember(task.projectId, id);
       return member ? memberLabel(member) : id.startsWith('pending:') ? 'Pending invitation' : '';
     }).filter(Boolean);
@@ -212,17 +214,17 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   }
 
   function renderOverview() {
-    const hasViewerProjects = data.projects.some((project) => roleFor(project.id) === 'viewer');
-    const allViewerProjects = data.projects.length > 0 && data.projects.every((project) => roleFor(project.id) === 'viewer');
+    const hasViewerProjects = data.projects.some((project) => !can(project.id, 'tasks'));
+    const allViewerProjects = data.projects.length > 0 && data.projects.every((project) => !can(project.id, 'tasks'));
     const active = data.projects.filter((project) => project.stage === 'In progress').length;
     const open = data.tasks.filter((task) => task.status !== 'Done');
     const dueSoon = open.filter((task) => daysUntil(task.due) >= 0 && daysUntil(task.due) <= 7).length;
     const overdue = open.filter((task) => daysUntil(task.due) < 0).length;
     const nextMilestones = data.milestones.filter((milestone) => milestone.status !== 'Complete').sort((a, b) => a.due.localeCompare(b.due)).slice(0, 5);
     const projectRows = data.projects.map((project) => {
-      const nameCell = `<td><button type="button" class="text-button" data-open-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button>${roleFor(project.id) === 'viewer' ? '' : `<span class="secondary">${escapeHtml(project.location || 'Location not set')}</span>`}</td>`;
+      const nameCell = `<td><button type="button" class="text-button" data-open-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button>${!can(project.id, 'tasks') ? '' : `<span class="secondary">${escapeHtml(project.location || 'Location not set')}</span>`}</td>`;
       if (allViewerProjects) return `<tr>${nameCell}<td>${progressBar(progress(project.id))}</td></tr>`;
-      if (roleFor(project.id) === 'viewer') return `<tr>${nameCell}<td colspan="3" class="muted">Assigned tasks only</td><td>${progressBar(progress(project.id))}</td></tr>`;
+      if (!can(project.id, 'tasks')) return `<tr>${nameCell}<td colspan="3" class="muted">Assigned tasks only</td><td>${progressBar(progress(project.id))}</td></tr>`;
       return `<tr>${nameCell}<td>${badge(project.stage)}</td><td>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</td><td>${formatDate(project.end)}</td><td>${progressBar(progress(project.id))}</td></tr>`;
     }).join('');
     $('#view').innerHTML = `<div class="content">
@@ -239,25 +241,27 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     const project = data.projects.find((item) => item.id === milestone.projectId);
     const taskCount = data.tasks.filter((task) => task.milestoneId === milestone.id).length;
     const selected = selectedProjectId === milestone.projectId && taskMilestoneFilter === milestone.id;
-    return `<div class="milestone ${selected ? 'selected' : ''}"><div class="date-tile"><b>${date.toLocaleDateString(undefined, { month: 'short' })}</b><strong>${date.getDate()}</strong></div><div class="milestone-info"><button class="milestone-select" type="button" data-select-milestone="${escapeHtml(milestone.id)}" aria-pressed="${selected}" title="Show tasks for ${escapeHtml(milestone.name)}">${escapeHtml(milestone.name)}</button><span>${showProject ? escapeHtml(project?.name || 'Unknown project') : formatDate(milestone.due)} · ${taskCount} ${taskCount === 1 ? 'task' : 'tasks'}</span></div>${badge(milestone.status)}${!showProject ? `<div class="row-actions">${filesLink('milestone', milestone.id)}${isOwner(milestone.projectId) ? `<button class="icon-button" type="button" data-edit-milestone="${escapeHtml(milestone.id)}" aria-label="Edit ${escapeHtml(milestone.name)}">⋯</button>` : ''}</div>` : ''}</div>`;
+    return `<div class="milestone ${selected ? 'selected' : ''}"><div class="date-tile"><b>${date.toLocaleDateString(undefined, { month: 'short' })}</b><strong>${date.getDate()}</strong></div><div class="milestone-info"><button class="milestone-select" type="button" data-select-milestone="${escapeHtml(milestone.id)}" aria-pressed="${selected}" title="Show tasks for ${escapeHtml(milestone.name)}">${escapeHtml(milestone.name)}</button><span>${showProject ? escapeHtml(project?.name || 'Unknown project') : formatDate(milestone.due)} · ${taskCount} ${taskCount === 1 ? 'task' : 'tasks'}</span></div>${badge(milestone.status)}${!showProject ? `<div class="row-actions">${filesLink('milestone', milestone.id)}${can(milestone.projectId, 'milestones') ? `<button class="icon-button" type="button" data-edit-milestone="${escapeHtml(milestone.id)}" aria-label="Edit ${escapeHtml(milestone.name)}">⋯</button>` : ''}</div>` : ''}</div>`;
   }
 
   function taskRow(task, milestones) {
-    const editable = canEditTasks(task.projectId);
-    const controls = `<div class="row-actions">${itemLinks('task', task.id)}${editable ? `<input class="task-check" type="checkbox" data-toggle-task="${escapeHtml(task.id)}" ${task.status === 'Done' ? 'checked' : ''} aria-label="Mark ${escapeHtml(task.name)} done"><button class="icon-button" type="button" data-edit-task="${escapeHtml(task.id)}" aria-label="Edit ${escapeHtml(task.name)}">⋯</button>` : ''}</div>`;
+    // Everyone who sees a task or subtask may change its status and add notes;
+    // only those with the tasks permission edit the rest.
+    const editable = can(task.projectId, 'tasks');
+    const controls = `<div class="row-actions">${itemLinks('task', task.id)}<input class="task-check" type="checkbox" data-toggle-task="${escapeHtml(task.id)}" ${task.status === 'Done' ? 'checked' : ''} aria-label="Mark ${escapeHtml(task.name)} done">${editable ? `<button class="icon-button" type="button" data-edit-task="${escapeHtml(task.id)}" aria-label="Edit ${escapeHtml(task.name)}">⋯</button>` : ''}</div>`;
+    const status = editable ? badge(task.status) : `<select class="status-select" data-task-status="${escapeHtml(task.id)}" aria-label="Status of ${escapeHtml(task.name)}">${['Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === task.status ? 'selected' : ''}>${option}</option>`).join('')}</select>`;
     const preds = task.predecessorTaskIds
       .map((predId) => data.tasks.find((candidate) => candidate.id === predId))
       .filter(Boolean);
-    const blocked = preds.some((pred) => pred.status !== 'Done');
     const depLine = preds.length
       ? `<span class="task-deps"><span class="dep-label">Blocked by</span>${preds.map((pred) => `<span class="dep-chip ${pred.status === 'Done' ? 'done' : 'pending'}" title="${escapeHtml(`${pred.name} · ${pred.status}`)}">${pred.status === 'Done' ? '✓ ' : ''}${escapeHtml(pred.name)}</span>`).join('')}</span>`
       : '';
     const children = data.subtasks.filter((subtask) => subtask.taskId === task.id);
     const doneCount = children.filter((subtask) => subtask.status === 'Done').length;
-    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state">${editable ? `<input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} aria-label="Mark ${escapeHtml(subtask.name)} done">` : subtask.status === 'Done' ? '✓' : '○'}</span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${editable ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
+    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state"><input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} aria-label="Mark ${escapeHtml(subtask.name)} done"></span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${editable ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
     const childList = children.length ? `<div class="subtask-list"><span class="subtask-summary">Subtasks · ${doneCount}/${children.length} done</span><div role="list">${childRows}</div></div>` : '';
     const addSubtask = editable ? `<button class="text-button add-subtask" type="button" data-add-subtask="${escapeHtml(task.id)}">＋ Add subtask</button>` : '';
-    return `<tr><td><strong>${escapeHtml(task.name)}</strong>${blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${badge(task.status)}</td><td>${controls}</td></tr>`;
+    return `<tr><td><strong>${escapeHtml(task.name)}</strong>${task.blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${status}</td><td>${controls}</td></tr>`;
   }
 
   function renderProject(project) {
@@ -273,7 +277,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
         .map((subtask) => subtask.ownerAssigneeId).filter(Boolean),
     ])].map((id) => ({
       id,
-      name: id === currentUser?.id && roleFor(project.id) === 'viewer'
+      name: id === currentUser?.id && !can(project.id, 'tasks')
         ? 'You'
         : (findMember(project.id, id) ? memberName(findMember(project.id, id)) : id.startsWith('pending:') ? 'Pending invitation' : 'Member'),
     })).sort((a, b) => a.name.localeCompare(b.name));
@@ -302,14 +306,14 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     });
     const ordered = sortTasks(filtered);
     const filtersActive = taskMilestoneFilter !== 'all' || taskFilter !== 'All tasks' || taskOwnerFilter !== 'all' || taskSearch;
-    const emptyTaskTitle = !tasks.length ? roleFor(project.id) === 'viewer' ? 'No tasks assigned to you yet' : 'No tasks yet' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? 'No tasks under this milestone' : 'No tasks match this view';
-    const emptyTaskDetail = !tasks.length ? roleFor(project.id) === 'viewer' ? 'Your project editor can assign a task to you.' : milestones.length ? 'Add the first task for this project.' : 'Create a milestone before adding tasks.' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? canEditTasks(project.id) ? 'Add a task to this milestone or show all tasks.' : 'Show all tasks or ask an editor for an assignment.' : 'Change the search or filters.';
+    const emptyTaskTitle = !tasks.length ? !can(project.id, 'tasks') ? 'No tasks assigned to you yet' : 'No tasks yet' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? 'No tasks under this milestone' : 'No tasks match this view';
+    const emptyTaskDetail = !tasks.length ? !can(project.id, 'tasks') ? 'Your project editor can assign a task to you.' : milestones.length ? 'Add the first task for this project.' : 'Create a milestone before adding tasks.' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? can(project.id, 'tasks') ? 'Add a task to this milestone or show all tasks.' : 'Show all tasks or ask an editor for an assignment.' : 'Change the search or filters.';
     const milestoneContextHtml = selectedMilestone ? `<div class="milestone-context">Showing tasks for <strong>${escapeHtml(selectedMilestone.name)}</strong><button type="button" data-clear-milestone="true">Show all tasks</button></div>` : '';
     const sortHtml = `<select id="taskSort" aria-label="Sort tasks">${[['due-asc', 'Due soonest'], ['due-desc', 'Due latest'], ['completed-desc', 'Recently finished'], ['priority', 'Priority']].map(([value, label]) => `<option value="${value}" ${taskSort === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
-    $('#view').innerHTML = `<div class="content"><div class="page-title-row"><div><p class="eyebrow">Project workspace</p><h1>${escapeHtml(project.name)}</h1><p class="subhead">${roleFor(project.id) === 'viewer' ? 'Assigned tasks only' : `${escapeHtml(project.location || 'Location not set')} &nbsp;•&nbsp; ${badge(project.stage)}`} <span class="role-label">${escapeHtml(roleFor(project.id) || '')}</span></p></div><div class="title-actions">${isOwner(project.id) ? `<button class="button subtle" type="button" data-manage-members="${escapeHtml(project.id)}">People & access</button><button class="button subtle" type="button" data-edit-project="${escapeHtml(project.id)}">Edit project</button><button class="button danger" type="button" data-delete-project="${escapeHtml(project.id)}">Delete</button>` : ''}</div></div>
-      <section class="project-hero ${roleFor(project.id) === 'viewer' ? 'viewer-project-hero' : ''}">${roleFor(project.id) === 'viewer' ? '' : `<div class="hero-meta"><div><p>Project lead</p><strong>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</strong></div><div><p>Start date</p><strong>${formatDate(project.start)}</strong></div><div><p>Target finish</p><strong>${formatDate(project.end)}</strong></div></div>`}<div class="hero-progress"><p>${roleFor(project.id) === 'viewer' ? 'My task progress' : 'Task progress'}</p><strong>${progress(project.id)}%</strong>${progressBar(progress(project.id)).split('<div class="progress-label">')[0]}</div></section>
-      <div class="two-columns"><section id="tasksSection"><div class="section-heading"><h2>Tasks <span class="muted">(${filtersActive ? filtered.length + " of " + tasks.length : tasks.length})</span></h2>${canEditTasks(project.id) ? '<button class="button primary" type="button" data-add="task">＋ Add task</button>' : ''}</div><div class="panel"><div class="panel-footer filter-row"><input class="search-input" id="taskSearch" type="search" placeholder="Search tasks" aria-label="Search tasks" value="${escapeHtml(taskSearch)}">${milestoneFilterHtml}<select id="taskFilter" aria-label="Filter tasks">${['All tasks', 'Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === taskFilter ? 'selected' : ''}>${option}</option>`).join('')}</select>${ownerFilterHtml}${sortHtml}</div>${milestoneContextHtml}<div class="table-wrap">${filtered.length ? `<table><thead><tr><th>Task</th><th>Owner / assignees</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${ordered.map((task) => taskRow(task, milestones)).join('')}</tbody></table>` : `<div class="empty"><strong>${emptyTaskTitle}</strong>${emptyTaskDetail}</div>`}</div></div></section>
-      <section><div class="section-heading"><h2>Milestones <span class="muted">(${milestones.length})</span></h2>${isOwner(project.id) ? '<button class="button" type="button" data-add="milestone">＋ Add</button>' : ''}</div><div class="panel">${milestones.length ? `<div class="mini-list">${milestones.map((milestone) => milestoneRow(milestone)).join('')}</div>` : `<div class="empty"><strong>No milestones yet</strong>${isOwner(project.id) ? 'Add a target date to map the schedule.' : ''}</div>`}</div></section></div></div>`;
+    $('#view').innerHTML = `<div class="content"><div class="page-title-row"><div><p class="eyebrow">Project workspace</p><h1>${escapeHtml(project.name)}</h1><p class="subhead">${!can(project.id, 'tasks') ? 'Assigned tasks only' : `${escapeHtml(project.location || 'Location not set')} &nbsp;•&nbsp; ${badge(project.stage)}`} <span class="role-label">${escapeHtml(project.role)}</span></p></div><div class="title-actions">${can(project.id, 'members') ? `<button class="button subtle" type="button" data-manage-members="${escapeHtml(project.id)}">People & access</button>` : ''}${can(project.id, 'project') ? `<button class="button subtle" type="button" data-edit-project="${escapeHtml(project.id)}">Edit project</button>` : ''}${can(project.id, 'owners') ? `<button class="button danger" type="button" data-delete-project="${escapeHtml(project.id)}">Delete</button>` : ''}</div></div>
+      <section class="project-hero ${!can(project.id, 'tasks') ? 'viewer-project-hero' : ''}">${!can(project.id, 'tasks') ? '' : `<div class="hero-meta"><div><p>Project lead</p><strong>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</strong></div><div><p>Start date</p><strong>${formatDate(project.start)}</strong></div><div><p>Target finish</p><strong>${formatDate(project.end)}</strong></div></div>`}<div class="hero-progress"><p>${!can(project.id, 'tasks') ? 'My task progress' : 'Task progress'}</p><strong>${progress(project.id)}%</strong>${progressBar(progress(project.id)).split('<div class="progress-label">')[0]}</div></section>
+      <div class="two-columns"><section id="tasksSection"><div class="section-heading"><h2>Tasks <span class="muted">(${filtersActive ? filtered.length + " of " + tasks.length : tasks.length})</span></h2>${can(project.id, 'tasks') ? '<button class="button primary" type="button" data-add="task">＋ Add task</button>' : ''}</div><div class="panel"><div class="panel-footer filter-row"><input class="search-input" id="taskSearch" type="search" placeholder="Search tasks" aria-label="Search tasks" value="${escapeHtml(taskSearch)}">${milestoneFilterHtml}<select id="taskFilter" aria-label="Filter tasks">${['All tasks', 'Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === taskFilter ? 'selected' : ''}>${option}</option>`).join('')}</select>${ownerFilterHtml}${sortHtml}</div>${milestoneContextHtml}<div class="table-wrap">${filtered.length ? `<table><thead><tr><th>Task</th><th>Owner / assignees</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${ordered.map((task) => taskRow(task, milestones)).join('')}</tbody></table>` : `<div class="empty"><strong>${emptyTaskTitle}</strong>${emptyTaskDetail}</div>`}</div></div></section>
+      <section><div class="section-heading"><h2>Milestones <span class="muted">(${milestones.length})</span></h2>${can(project.id, 'milestones') ? '<button class="button" type="button" data-add="milestone">＋ Add</button>' : ''}</div><div class="panel">${milestones.length ? `<div class="mini-list">${milestones.map((milestone) => milestoneRow(milestone)).join('')}</div>` : `<div class="empty"><strong>No milestones yet</strong>${can(project.id, 'milestones') ? 'Add a target date to map the schedule.' : ''}</div>`}</div></section></div></div>`;
   }
 
   function render() {
@@ -348,9 +352,9 @@ import { leaveAdmin, renderAdmin } from './admin.js';
 
   async function openDialog(type, item = null) {
     const projectId = item?.projectId || selectedProjectId;
-    if (type === 'project' && (item ? !isOwner(item.id) : !canCreateProjects())) return;
-    if (type === 'milestone' && !isOwner(projectId)) return;
-    if (type === 'task' && !canEditTasks(projectId)) return;
+    if (type === 'project' && (item ? !can(item.id, 'project') : !canCreateProjects())) return;
+    if (type === 'milestone' && !can(projectId, 'milestones')) return;
+    if (type === 'task' && !can(projectId, 'tasks')) return;
     const dialog = $(`#${type}Dialog`);
     const form = $(`#${type}Form`);
     form.reset();
@@ -382,6 +386,11 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     else if (type === 'project') { form.elements.start.value = localDate(); form.elements.end.value = localDate(90); }
     else form.elements.due.value = localDate(7);
     if (type === 'task' && !item && taskMilestoneFilter !== 'all') form.elements.milestoneId.value = taskMilestoneFilter;
+    // Changing the lead makes a co-owner, so only owners may; the field is sent only when it changed.
+    if (type === 'project') {
+      form.elements.leadEmail.readOnly = Boolean(item) && !can(item.id, 'owners');
+      form.dataset.leadEmail = form.elements.leadEmail.value;
+    }
     if (item && type !== 'project') {
       const derived = type === 'task'
         ? data.subtasks.some((subtask) => subtask.taskId === item.id)
@@ -399,14 +408,14 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       const note = form.querySelector('.derived-deadline-note');
       if (note) note.hidden = true;
     }
-    if (type !== 'project') $(`#delete${type[0].toUpperCase() + type.slice(1)}Button`).hidden = !item || !isOwner(projectId);
+    if (type !== 'project') $(`#delete${type[0].toUpperCase() + type.slice(1)}Button`).hidden = !item || !can(projectId, type === 'milestone' ? 'milestones' : 'delete');
     $(`#${type}DialogTitle`).textContent = `${item ? 'Edit' : 'New'} ${type}`;
     dialog.showModal();
     form.querySelector('input[name="name"]').focus();
   }
 
   async function openSubtaskDialog(task, item = null) {
-    if (!task || !canEditTasks(task.projectId) || (item && item.taskId !== task.id)) return;
+    if (!task || !can(task.projectId, 'tasks') || (item && item.taskId !== task.id)) return;
     const form = $('#subtaskForm');
     form.reset();
     const error = form.querySelector('.form-error');
@@ -424,7 +433,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     form.elements.status.value = item?.status || 'Not started';
     $('#subtaskParent').textContent = `Under ${task.name}`;
     $('#subtaskDialogTitle').textContent = item ? 'Edit subtask' : 'New subtask';
-    $('#deleteSubtaskButton').hidden = !item || !isOwner(task.projectId);
+    $('#deleteSubtaskButton').hidden = !item || !can(task.projectId, 'delete');
     $('#subtaskDialog').showModal();
     form.elements.name.focus();
   }
@@ -437,10 +446,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
 
   function renderNotes(parentType, parentId) {
     const item = itemForDialog(parentType, parentId);
-    const canManage = item ? canEditTasks(item.projectId) : false;
+    const canDelete = (authorId) => Boolean(item) && (authorId === currentUser?.id || can(item.projectId, 'delete'));
     const list = notesFor(parentType, parentId).slice().sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
     $('#notesList').innerHTML = list.length
-      ? list.map((note) => `<article class="note-item"><p class="note-body">${escapeHtml(note.body)}</p><div class="note-meta"><span>${escapeHtml(note.authorUsername || 'Member')}</span><time datetime="${escapeHtml(note.createdAt)}">${escapeHtml(formatStamp(note.createdAt))}</time>${canManage ? `<button class="icon-button" type="button" data-delete-note="${escapeHtml(note.id)}" aria-label="Delete note">×</button>` : ''}</div></article>`).join('')
+      ? list.map((note) => `<article class="note-item"><p class="note-body">${escapeHtml(note.body)}</p><div class="note-meta"><span>${escapeHtml(note.authorUsername || 'Member')}</span><time datetime="${escapeHtml(note.createdAt)}">${escapeHtml(formatStamp(note.createdAt))}</time>${canDelete(note.authorUserId) ? `<button class="icon-button" type="button" data-delete-note="${escapeHtml(note.id)}" aria-label="Delete note">×</button>` : ''}</div></article>`).join('')
       : '<p class="muted">No notes yet.</p>';
   }
 
@@ -452,7 +461,6 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     dialog.dataset.parentId = parentId;
     renderNotes(parentType, parentId);
     $('#notesDialogTitle').textContent = `Notes · ${item.name}`;
-    $('#noteForm').hidden = !canEditTasks(item.projectId);
     dialog.showModal();
   }
 
@@ -470,10 +478,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
 
   function renderFiles(parentType, parentId) {
     const item = itemForDialog(parentType, parentId);
-    const canManage = item ? canEditTasks(item.projectId) : false;
+    const canDelete = (uploaderId) => Boolean(item) && (uploaderId === currentUser?.id || can(item.projectId, 'delete'));
     const list = filesFor(parentType, parentId).slice().sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
     $('#filesList').innerHTML = list.length
-      ? list.map((file) => fileCard(file, canManage)).join('')
+      ? list.map((file) => fileCard(file, canDelete(file.uploadedUserId))).join('')
       : '<p class="muted">No files yet.</p>';
   }
 
@@ -486,7 +494,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     dialog.dataset.parentId = parentId;
     renderFiles(parentType, parentId);
     $('#filesDialogTitle').textContent = `Files · ${item.name}`;
-    $('#fileForm').hidden = !canEditTasks(item.projectId);
+    $('#fileForm').hidden = parentType === 'milestone' && !can(item.projectId, 'tasks');
     dialog.showModal();
   }
 
@@ -508,14 +516,38 @@ import { leaveAdmin, renderAdmin } from './admin.js';
 
   function renderMembers(projectId, response) {
     membersByProject.set(projectId, assignableMembers(response));
+    const primaryId = projectFor(projectId)?.primaryOwnerId;
+    const roles = ['viewer', 'editor', ...(can(projectId, 'owners') ? ['manager', 'owner'] : [])];
+    const title = (role) => role[0].toUpperCase() + role.slice(1);
+    const tag = (label) => `<span class="badge blue">${label}</span>`;
     const rows = response.members.map(({ userId, role, ...member }) => {
       const name = escapeHtml(memberName(member));
-      const controls = role === 'owner' ? '<span class="badge blue">Owner</span>' : `<select data-member-role="${escapeHtml(userId)}" aria-label="Role for ${name}"><option value="editor" ${role === 'editor' ? 'selected' : ''}>Editor</option><option value="viewer" ${role === 'viewer' ? 'selected' : ''}>Viewer</option></select><button class="icon-button" type="button" data-remove-member="${escapeHtml(userId)}" aria-label="Remove ${name}">×</button>`;
+      const id = escapeHtml(userId);
+      // The same rules as memberChange on the server.
+      const changeable = role === 'owner' ? primaryId === currentUser?.id : !needsOwner(role) || can(projectId, 'owners');
+      let controls;
+      if (userId === primaryId) controls = tag('Primary owner');
+      else if (role === 'owner' && userId === currentUser?.id) controls = `${tag('Owner')}<button class="button subtle" type="button" data-step-down="${id}">Step down</button>`;
+      else if (!changeable) controls = tag(title(role));
+      else controls = `${role === 'owner' ? `<button class="button subtle" type="button" data-make-primary="${id}" data-member-name="${name}">Make primary owner</button>` : ''}<select data-member-role="${id}" data-member-name="${name}" aria-label="Role for ${name}">${roles.map((value) => `<option value="${value}" ${role === value ? 'selected' : ''}>${title(value)}</option>`).join('')}</select><button class="icon-button" type="button" data-remove-member="${id}" aria-label="Remove ${name}">×</button>`;
       return `<div class="member-row"><div><strong>${name}</strong><span>@${escapeHtml(member.username)}${member.email ? ` · ${escapeHtml(member.email)}` : ''}</span></div><div class="member-controls">${controls}</div></div>`;
     });
-    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.email)}</strong><span>Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span><button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button></div></div>`);
+    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.email)}</strong><span>Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span>${!needsOwner(invite.role) || can(projectId, 'owners') ? `<button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button>` : ''}</div></div>`);
     $('#membersList').innerHTML = `<h3>Project members</h3>${rows.length ? rows.join('') : '<p class="muted">No members yet.</p>'}${invitations.length ? `<h3>Invitations</h3>${invitations.join('')}` : ''}`;
     $('#membersDialog').dataset.projectId = projectId;
+  }
+
+  // Member changes can move work and change my own permissions, so the
+  // workspace reloads before the people list renders again.
+  async function memberAction(projectId, operation, message) {
+    try {
+      await operation();
+      await refreshWorkspace(message);
+      renderMembers(projectId, await api.members(projectId));
+    } catch (error) {
+      toast(error.message);
+      try { renderMembers(projectId, await api.members(projectId)); } catch { $('#membersDialog').close(); }
+    }
   }
 
   // Suggestions for the invite and lead email fields. Only one of those
@@ -531,11 +563,13 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   };
 
   async function openMembersDialog(projectId) {
-    if (!isOwner(projectId)) return;
+    if (!can(projectId, 'members')) return;
     try {
       const [response] = await Promise.all([api.members(projectId), loadContacts(projectId)]);
       renderMembers(projectId, response);
       $('#inviteForm').reset();
+      const manager = $('#inviteForm').elements.role.querySelector('option[value="manager"]');
+      manager.hidden = manager.disabled = !can(projectId, 'owners');
       showInviteHint();
       $('#membersDialogTitle').textContent = `People · ${data.projects.find((project) => project.id === projectId)?.name || 'Project'}`;
       $('#membersDialog').showModal();
@@ -550,7 +584,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       adminOpen = false;
       selectedProjectId = target.dataset.openProject;
       taskMilestoneFilter = 'all'; resetTaskRefinements(); render();
-      if (canEditTasks(selectedProjectId)) ensureMembers(selectedProjectId).then(render).catch(() => {});
+      if (can(selectedProjectId, 'tasks')) ensureMembers(selectedProjectId).then(render).catch(() => {});
       return;
     }
     if (target.dataset.selectMilestone) {
@@ -561,17 +595,17 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       taskMilestoneFilter = alreadySelected ? 'all' : milestone.id;
       resetTaskRefinements();
       render();
-      if (canEditTasks(selectedProjectId)) ensureMembers(selectedProjectId).then(render).catch(() => {});
+      if (can(selectedProjectId, 'tasks')) ensureMembers(selectedProjectId).then(render).catch(() => {});
       if (window.innerWidth <= 760) $('#tasksSection')?.scrollIntoView({ block: 'start' });
       return;
     }
     if (target.dataset.clearMilestone) { taskMilestoneFilter = 'all'; resetTaskRefinements(); render(); return; }
     if (target.dataset.add) {
-      if (target.dataset.add === 'task' && !canEditTasks(selectedProjectId)) return;
-      if (target.dataset.add === 'milestone' && !isOwner(selectedProjectId)) return;
+      if (target.dataset.add === 'task' && !can(selectedProjectId, 'tasks')) return;
+      if (target.dataset.add === 'milestone' && !can(selectedProjectId, 'milestones')) return;
       if (target.dataset.add === 'task' && !projectMilestones(selectedProjectId).length) {
-        toast(isOwner(selectedProjectId) ? 'Create a milestone before adding tasks' : 'Ask the project owner to create a milestone first');
-        return isOwner(selectedProjectId) ? openDialog('milestone') : undefined;
+        toast(can(selectedProjectId, 'milestones') ? 'Create a milestone before adding tasks' : 'Ask a project manager to create a milestone first');
+        return can(selectedProjectId, 'milestones') ? openDialog('milestone') : undefined;
       }
       return openDialog(target.dataset.add);
     }
@@ -614,22 +648,30 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     }
     if (target.dataset.deleteProject) {
       const project = data.projects.find((item) => item.id === target.dataset.deleteProject);
-      if (project && isOwner(project.id) && confirm(`Delete “${project.name}” and all its tasks and milestones? This cannot be undone.`)) {
+      if (project && can(project.id, 'owners') && confirm(`Delete “${project.name}” and all its tasks and milestones? This cannot be undone.`)) {
         try { await api.remove('project', project.id); selectedProjectId = null; await refreshWorkspace('Project deleted'); }
         catch (error) { toast(error.message); }
       }
     }
     if (target.dataset.revokeInvitation) {
       const projectId = $('#membersDialog').dataset.projectId;
-      if (!isOwner(projectId) || !confirm('Cancel this invitation? The link stops working and work assigned to them is unassigned.')) return;
-      try { await api.revokeInvitation(projectId, target.dataset.revokeInvitation); renderMembers(projectId, await api.members(projectId)); await refreshWorkspace('Invitation cancelled'); }
-      catch (error) { toast(error.message); }
+      if (!can(projectId, 'members') || !confirm('Cancel this invitation? The link stops working and work assigned to them is unassigned.')) return;
+      return memberAction(projectId, () => api.revokeInvitation(projectId, target.dataset.revokeInvitation), 'Invitation cancelled');
+    }
+    if (target.dataset.stepDown) {
+      const projectId = $('#membersDialog').dataset.projectId;
+      if (!confirm('Step down to manager? Another owner can make you an owner again.')) return;
+      return memberAction(projectId, () => api.updateMember(projectId, target.dataset.stepDown, 'manager'), 'You are now a manager');
+    }
+    if (target.dataset.makePrimary) {
+      const projectId = $('#membersDialog').dataset.projectId;
+      if (!confirm(`Make ${target.dataset.memberName} the primary owner? You stay on as a co-owner.`)) return;
+      return memberAction(projectId, () => api.setPrimaryOwner(projectId, target.dataset.makePrimary), 'Primary owner changed');
     }
     if (target.dataset.removeMember) {
       const projectId = $('#membersDialog').dataset.projectId;
-      if (!isOwner(projectId) || !confirm('Remove this person from the project? Their task assignments will be removed.')) return;
-      try { await api.removeMember(projectId, target.dataset.removeMember); renderMembers(projectId, await api.members(projectId)); await refreshWorkspace('Member removed'); }
-      catch (error) { toast(error.message); }
+      if (!can(projectId, 'members') || !confirm('Remove this person from the project? Their task assignments will be removed.')) return;
+      return memberAction(projectId, () => api.removeMember(projectId, target.dataset.removeMember), 'Member removed');
     }
   });
 
@@ -649,28 +691,36 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     if (event.target.id === 'taskSort') { taskSort = event.target.value; render(); }
     if (event.target.dataset.toggleTask) {
       const task = data.tasks.find((item) => item.id === event.target.dataset.toggleTask);
-      if (task && canEditTasks(task.projectId)) {
+      if (task) {
         try { await runMutation(() => api.update('task', task.id, { status: toggledStatus(task, event.target.checked), version: task.version }), 'Task updated'); }
         catch { render(); }
       }
     }
     if (event.target.dataset.toggleSubtask) {
       const subtask = data.subtasks.find((item) => item.id === event.target.dataset.toggleSubtask);
-      if (subtask && canEditTasks(subtask.projectId)) {
+      if (subtask) {
         try { await runMutation(() => api.update('subtask', subtask.id, {
           status: toggledStatus(subtask, event.target.checked), version: subtask.version,
         }), 'Subtask updated'); }
         catch { render(); }
       }
     }
-    if (event.target.dataset.memberRole) {
-      const projectId = $('#membersDialog').dataset.projectId;
-      if (!isOwner(projectId)) return;
-      try { await api.updateMember(projectId, event.target.dataset.memberRole, event.target.value); renderMembers(projectId, await api.members(projectId)); toast('Role updated'); }
-      catch (error) {
-        toast(error.message);
-        try { renderMembers(projectId, await api.members(projectId)); } catch { $('#membersDialog').close(); }
+    if (event.target.dataset.taskStatus) {
+      const task = data.tasks.find((item) => item.id === event.target.dataset.taskStatus);
+      if (task) {
+        try { await runMutation(() => api.update('task', task.id, { status: event.target.value, version: task.version }), 'Task updated'); }
+        catch { render(); }
       }
+    }
+    if (event.target.dataset.memberRole) {
+      const select = event.target;
+      const projectId = $('#membersDialog').dataset.projectId;
+      if (!can(projectId, 'members')) return;
+      if (select.value === 'owner' && !confirm(`Make ${select.dataset.memberName} a co-owner? Only the primary owner can undo this.`)) {
+        select.value = [...select.options].find((option) => option.defaultSelected).value;
+        return;
+      }
+      await memberAction(projectId, () => api.updateMember(projectId, select.dataset.memberRole, select.value), 'Role updated');
     }
   });
   document.addEventListener('input', (event) => {
@@ -692,6 +742,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
         values.assigneeUserIds = new FormData(event.target).getAll('assigneeUserIds');
         values.predecessorTaskIds = new FormData(event.target).getAll('predecessorTaskIds');
       }
+      if (type === 'project' && values.leadEmail === event.target.dataset.leadEmail) delete values.leadEmail;
       if (type === 'project' && values.end < values.start) { showFormError(event.target, 'Target finish must be after start date'); return; }
       if (type === 'task' && !data.milestones.some((milestone) => milestone.id === values.milestoneId && milestone.projectId === values.projectId)) {
         showFormError(event.target, 'Select a milestone from this project');
@@ -710,7 +761,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       const form = $(`#${type}Form`);
       const collection = type === 'task' ? data.tasks : data.milestones;
       const item = collection.find((entry) => entry.id === form.elements.id.value);
-      if (!item || !isOwner(item.projectId)) return;
+      if (!item || !can(item.projectId, type === 'milestone' ? 'milestones' : 'delete')) return;
       if (type === 'milestone' && item) {
         const taskCount = data.tasks.filter((task) => task.milestoneId === item.id).length;
         if (taskCount) { showFormError(form, `Reassign ${taskCount} ${taskCount === 1 ? 'task' : 'tasks'} before deleting this milestone`); return; }
@@ -726,7 +777,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     const form = event.target;
     const { id, taskId, name, due, ownerAssigneeId, crewLabel, status } = Object.fromEntries(new FormData(form));
     const task = data.tasks.find((item) => item.id === taskId);
-    if (!task || !canEditTasks(task.projectId)) return;
+    if (!task || !can(task.projectId, 'tasks')) return;
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
@@ -747,7 +798,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   $('#deleteSubtaskButton').addEventListener('click', async () => {
     const form = $('#subtaskForm');
     const subtask = data.subtasks.find((item) => item.id === form.elements.id.value);
-    if (!subtask || !isOwner(subtask.projectId)) return;
+    if (!subtask || !can(subtask.projectId, 'delete')) return;
     if (!confirm(`Delete “${subtask.name}”? This cannot be undone.`)) return;
     try { await runMutation(() => api.remove('subtask', subtask.id), 'Subtask deleted'); $('#subtaskDialog').close(); }
     catch (error) { showFormError(form, error.message); }
@@ -792,7 +843,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   $('#inviteForm').addEventListener('submit', async (event) => {
     event.preventDefault();
     const projectId = $('#membersDialog').dataset.projectId;
-    if (!isOwner(projectId)) return;
+    if (!can(projectId, 'members')) return;
     const values = Object.fromEntries(new FormData(event.target));
     const button = event.target.querySelector('button[type="submit"]');
     button.disabled = true;
