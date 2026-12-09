@@ -509,7 +509,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       const controls = role === 'owner' ? '<span class="badge blue">Owner</span>' : `<select data-member-role="${escapeHtml(userId)}" aria-label="Role for ${name}"><option value="editor" ${role === 'editor' ? 'selected' : ''}>Editor</option><option value="viewer" ${role === 'viewer' ? 'selected' : ''}>Viewer</option></select><button class="icon-button" type="button" data-remove-member="${escapeHtml(userId)}" aria-label="Remove ${name}">×</button>`;
       return `<div class="member-row"><div><strong>${name}</strong><span>@${escapeHtml(member.username)}${member.email ? ` · ${escapeHtml(member.email)}` : ''}</span></div><div class="member-controls">${controls}</div></div>`;
     });
-    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.name || invite.email)}</strong><span>${escapeHtml(invite.email)} · Invitation pending</span></div><span class="badge amber">${escapeHtml(invite.role)}</span></div>`);
+    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.name || invite.email)}</strong><span>${escapeHtml(invite.email)} · Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span><button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button></div></div>`);
     $('#membersList').innerHTML = `<h3>Project members</h3>${rows.length ? rows.join('') : '<p class="muted">No members yet.</p>'}${invitations.length ? `<h3>Invitations</h3>${invitations.join('')}` : ''}`;
     $('#membersDialog').dataset.projectId = projectId;
   }
@@ -600,6 +600,12 @@ import { leaveAdmin, renderAdmin } from './admin.js';
         try { await api.remove('project', project.id); selectedProjectId = null; await refreshWorkspace('Project deleted'); }
         catch (error) { toast(error.message); }
       }
+    }
+    if (target.dataset.revokeInvitation) {
+      const projectId = $('#membersDialog').dataset.projectId;
+      if (!isOwner(projectId) || !confirm('Cancel this invitation? The link stops working and work assigned to them is unassigned.')) return;
+      try { await api.revokeInvitation(projectId, target.dataset.revokeInvitation); renderMembers(projectId, await api.members(projectId)); await refreshWorkspace('Invitation cancelled'); }
+      catch (error) { toast(error.message); }
     }
     if (target.dataset.removeMember) {
       const projectId = $('#membersDialog').dataset.projectId;

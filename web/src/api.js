@@ -52,6 +52,7 @@ export const api = {
   remove: (type, id) => request(`/${type}s/${segment(id)}`, { method: 'DELETE' }),
   members: (projectId) => request(`/projects/${segment(projectId)}/members`),
   invite: (projectId, values) => request(`/projects/${segment(projectId)}/invitations`, { method: 'POST', body: values }),
+  revokeInvitation: (projectId, invitationId) => request(`/projects/${segment(projectId)}/invitations/${segment(invitationId)}`, { method: 'DELETE' }),
   updateMember: (projectId, userId, role) => request(`/projects/${segment(projectId)}/members/${segment(userId)}`, { method: 'PATCH', body: { role } }),
   removeMember: (projectId, userId) => request(`/projects/${segment(projectId)}/members/${segment(userId)}`, { method: 'DELETE' }),
   invitation: (token) => request(`/invitations/${segment(token)}`),
