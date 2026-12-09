@@ -101,6 +101,35 @@ func (s *Store) taskDoneNotice(ctx context.Context, q querier, actorID, projectI
 		task, project, milestone, displayName(ctx, q, actorID), s.origin)}, err
 }
 
+// sharedNotice tells a task's followers that the actor added what (a file
+// name or "a note") to the task or one of its subtasks, quoting note. Notes
+// and files on milestones notify no one.
+func (s *Store) sharedNotice(ctx context.Context, q querier, actorID, projectID, parentType, parentID, what, note string) (Notice, error) {
+	taskID, subtask := parentID, ""
+	switch parentType {
+	case "task":
+	case "subtask":
+		if err := q.QueryRowContext(ctx, `SELECT task_id, name FROM subtasks WHERE id = ?`, parentID).Scan(&taskID, &subtask); err != nil {
+			return Notice{}, err
+		}
+	default:
+		return Notice{}, nil
+	}
+	ids, err := taskFollowers(ctx, q, actorID, projectID, taskID)
+	task, project, milestone := taskContext(ctx, q, taskID)
+	if subtask != "" {
+		task = subtask + " (" + task + ")"
+	}
+	text := fmt.Sprintf("💬 %s added %s to %s\n", displayName(ctx, q, actorID), what, task)
+	if r := []rune(note); len(r) > 300 {
+		note = string(r[:300]) + "…"
+	}
+	if note != "" {
+		text += "“" + note + "”\n"
+	}
+	return Notice{UserIDs: ids, Text: text + fmt.Sprintf("%s · %s\n%s/projects/", project, milestone, s.origin)}, err
+}
+
 // unblockedNotices go to the assignees, except the actor, of each open
 // task whose last unfinished predecessor is doneID. Run it after the update.
 func (s *Store) unblockedNotices(ctx context.Context, q querier, actorID, doneID string) ([]Notice, error) {

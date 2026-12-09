@@ -58,7 +58,7 @@ func (s *server) uploadFile(parentType string) userHandler {
 			return &store.Error{Status: 400, Msg: "No file uploaded"}
 		}
 		a.ProjectID, a.ParentType, a.ParentID = projectID, parentType, parentID
-		if err := s.Store.AddAttachment(r.Context(), u.ID, a); err != nil {
+		if err := s.Store.AddAttachment(r.Context(), u.ID, a, ""); err != nil {
 			s.discard(a)
 			return err
 		}

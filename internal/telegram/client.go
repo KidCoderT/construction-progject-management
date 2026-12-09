@@ -34,7 +34,7 @@ func (c *Client) Reply(ctx context.Context, m Message) string {
 	command, arg, _ := strings.Cut(text, " ")
 	switch {
 	case text == "/start" || text == "/help":
-		return "Hi! I send Fieldline updates: finished tasks, completed milestones, new assignments, tasks you can start, " +
+		return "Hi! I send Fieldline updates: finished tasks, completed milestones, new assignments, tasks you can start, new notes and files, " +
 			"and each morning what's due tomorrow.\n\n" +
 			"To connect, open Fieldline, choose Connect Telegram, and tap the link (or send me the code it shows).\n\n" +
 			"Once connected:\n/today: your open tasks\n/done <task>: mark a task done\n/stop: disconnect\n" +
@@ -116,8 +116,8 @@ func (c *Client) done(ctx context.Context, chatID int64, name string) string {
 	return "✅ " + t.Name + " is done"
 }
 
-// photo adds the largest size of a photo to the task its caption names, and
-// the caption as a note.
+// photo adds the largest size of a photo to the task its caption names, with
+// the caption as a note, in one store call so followers get one notice.
 func (c *Client) photo(ctx context.Context, m Message) string {
 	caption := strings.TrimSpace(m.Caption)
 	if caption == "" {
@@ -141,11 +141,8 @@ func (c *Client) photo(ctx context.Context, m Message) string {
 		return failed(err)
 	}
 	a.ProjectID, a.ParentType, a.ParentID = projectID, "task", t.ID
-	if err := c.Store.AddAttachment(ctx, u.ID, a); err != nil {
+	if err := c.Store.AddAttachment(ctx, u.ID, a, caption); err != nil {
 		os.Remove(c.Store.FilePath(a.ID))
-		return failed(err)
-	}
-	if _, err := c.Store.AddNote(ctx, u, "task", t.ID, caption); err != nil {
 		return failed(err)
 	}
 	return "📷 Added to " + t.Name

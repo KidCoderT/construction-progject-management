@@ -26,15 +26,28 @@ func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body
 	}
 	n := &Note{ID: db.NewID(), ParentType: parentType, ParentID: parentID, Body: body,
 		AuthorUserID: &u.ID, AuthorUsername: &u.Username, CreatedAt: db.Now()}
-	return n, s.db.Tx(ctx, func(tx *sql.Tx) error {
+	var notice Notice
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if n.ProjectID, _, err = requireWork(ctx, tx, u.ID, parentType, parentID); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			n.ID, n.ProjectID, n.ParentType, n.ParentID, n.Body, u.ID, n.CreatedAt)
+		if err := insertNote(ctx, tx, n); err != nil {
+			return err
+		}
+		notice, err = s.sharedNotice(ctx, tx, u.ID, n.ProjectID, parentType, parentID, "a note", body)
 		return err
 	})
+	if err == nil {
+		s.emit([]Notice{notice})
+	}
+	return n, err
+}
+
+func insertNote(ctx context.Context, tx *sql.Tx, n *Note) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		n.ID, n.ProjectID, n.ParentType, n.ParentID, n.Body, n.AuthorUserID, n.CreatedAt)
+	return err
 }
 
 // DeleteNote lets authors delete their own notes, and managers and owners anyone's.
@@ -184,11 +197,19 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%d KB", max(1, n>>10))
 }
 
-// AddAttachment records a file already written to FilePath(a.ID). The caller
-// removes the file if this fails.
-func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment) error {
+// AddAttachment records a file already written to FilePath(a.ID), plus note
+// as a note on the same parent unless it is empty. The caller removes the
+// file if this fails.
+func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment, note string) error {
+	if note != "" {
+		var err error
+		if note, err = text("Note", note, 1, 5000); err != nil {
+			return err
+		}
+	}
 	a.UploadedUserID, a.CreatedAt = &userID, db.Now()
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	var notice Notice
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
 		// Re-check inside the write: the parent or the grant may have gone
 		// while the upload streamed.
 		if _, _, err := requireWork(ctx, tx, userID, a.ParentType, a.ParentID); err != nil {
@@ -196,8 +217,22 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment)
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, uploaded_user_id, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.ID, a.ProjectID, a.ParentType, a.ParentID, a.OriginalName, a.MimeType, a.SizeBytes, userID, a.CreatedAt)
+		if err != nil {
+			return err
+		}
+		if note != "" {
+			n := &Note{ID: db.NewID(), ProjectID: a.ProjectID, ParentType: a.ParentType, ParentID: a.ParentID, Body: note, AuthorUserID: &userID, CreatedAt: a.CreatedAt}
+			if err := insertNote(ctx, tx, n); err != nil {
+				return err
+			}
+		}
+		notice, err = s.sharedNotice(ctx, tx, userID, a.ProjectID, a.ParentType, a.ParentID, a.OriginalName, note)
 		return err
 	})
+	if err == nil {
+		s.emit([]Notice{notice})
+	}
+	return err
 }
 
 // Attachment returns a file the user may read. Viewers only reach files on

@@ -160,16 +160,16 @@ The browser only talks to the same-origin server under `/projects/api/`.
     transaction and emit them after commit through `Store.OnNotice`, which
     `cmd/fieldline` wires to `api.Notices`; `telegram.Deliver` looks up the
     users' linked chats with `Store.TelegramChats`. The actor is never notified.
-    A finished task goes to the project's owners and managers plus its
-    assignees. Finishing a task's last open predecessor tells its assignees
+    A finished task, and a note or file added to a task or its subtasks, goes
+    to the project's owners and managers plus the task's assignees. Finishing a task's last open predecessor tells its assignees
     it can start. `SendReminders` runs at start and every 15 minutes; from
     08:00 in `time.Local` (`TZ`) it sends "due tomorrow" lists once a day,
     recording the day in `settings` first. `telegram.Client.Reply` answers
     `/today` and `/done <task>`; `/done` goes through `Store.UpdateTask`, so
     roles, the version check and notices apply as in the app. A captioned
-    photo is fetched with `Client.Download`, saved with `Store.SaveFile` and
-    `AddAttachment` on the task the caption names, plus the caption as a
-    note. Delivery is best effort; a blocked bot unlinks the chat.
+    photo is fetched with `Client.Download` and saved with `Store.SaveFile`;
+    one `AddAttachment` call records it on the task the caption names, with
+    the caption as a note, and sends one notice. Delivery is best effort; a blocked bot unlinks the chat.
   - Ops bot (`TELEGRAM_OPS_TOKEN`): `telegram.Alerts` wraps the slog handler,
     so any `slog.Error` alerts the developer. Never log at Error level from the
     alert path itself.

@@ -189,8 +189,25 @@ func TestTelegram(t *testing.T) {
 	file := find(ws, "files", "parentId", backfill)
 	check(t, str(file, "mimeType") == "image/png" && str(file, "originalName") == "telegram-photo.jpg", "photo file: %v", file)
 	check(t, str(find(ws, "notes", "parentId", backfill), "body") == "Backfill, north side compacted", "photo note")
+	// One notice for the photo and its caption, to the owner: ed is the
+	// assignee but sent it.
+	n = next(ids["raj"])
+	check(t, n.Text == "💬 Ed added telegram-photo.jpg to Backfill\n“Backfill, north side compacted”\nTower B · Foundation\n"+h.origin+"/projects/", "photo notice: %q", n.Text)
+	quiet()
+
+	// Notes and files on a task or its subtasks go to owners, managers and
+	// assignees, except whoever added them. The viewer isn't assigned.
+	h.expect(201, "POST", "/tasks/"+backfill+"/notes", J{"body": "Compaction test passed"}, raj)
+	check(t, strings.HasPrefix(next(ids["eddie"]).Text, "💬 Raj added a note to Backfill\n“Compaction test passed”\n"), "note notice")
+	check(t, h.upload("/tasks/"+backfill+"/files", "report.png", png, raj).status == 201, "upload")
+	check(t, strings.HasPrefix(next(ids["eddie"]).Text, "💬 Raj added report.png to Backfill\nTower B"), "file notice")
+	subtask := str(h.expect(201, "POST", "/subtasks", J{"taskId": backfill, "name": "Moisture check", "due": "2026-05-01", "ownerAssigneeId": ids["eddie"]}, raj).body, "id")
+	h.expect(201, "POST", "/subtasks/"+subtask+"/notes", J{"body": "Dry"}, ed)
+	check(t, strings.HasPrefix(next(ids["raj"]).Text, "💬 Ed added a note to Moisture check (Backfill)\n“Dry”\n"), "subtask note notice")
+	quiet()
 	photo.Chat.ID, photo.Caption = 202, "Pour slab, forms checked"
 	check(t, Reply(photo) == "📷 Added to Pour slab", "viewer photo on their task")
+	check(t, strings.Contains(next(ids["eddie"], ids["raj"]).Text, "Vee added telegram-photo.jpg to Pour slab"), "viewer photo notice")
 	check(t, Reply(msg("/done Pour slab", 202, "private")) == "✅ Pour slab is done", "viewer /done on their task")
 	check(t, strings.Contains(next(ids["eddie"], ids["raj"]).Text, "Pour slab is done"), "done notice")
 	photo.Caption = ""
