@@ -88,12 +88,13 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Account actions (create, disable, set a password, change the platform
     role, so also making someone an admin) live under `/system/users` and are
     for superadmins only; everyone else gets 404 on every `/system/*` route.
-    The System portal also has `GET /system/status`, `GET /system/audit`
-    (everything) and owner recovery.
+    Nobody changes their own account there. Admins manage people per
+    project, through the People routes. The System portal also has
+    `GET /system/status`, `GET /system/audit` (everything),
+    `GET /system/projects` (every project, archived ones first) and owner
+    recovery.
   - Owners archive projects; only a superadmin deletes one, and only once it
     is archived (`DELETE /system/projects/{id}`, 409 otherwise).
-    Nobody changes their own account there. Admins manage people per
-    project, through the People routes.
 - **Audit log.** Account changes, project create/delete/archive, member role
   changes and removals, invitations, note and file deletes and restores, and
   task, subtask and milestone deletes call `audit()` inside the same

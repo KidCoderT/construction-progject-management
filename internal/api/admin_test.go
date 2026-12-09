@@ -273,6 +273,9 @@ func TestDeleteProject(t *testing.T) {
 		h.expect(409, "DELETE", "/system/projects/"+p, nil, root)
 		h.expect(204, "POST", "/projects/"+p+"/archive", nil, ann)
 		h.expect(404, "DELETE", "/system/projects/nowhere", nil, root)
+		h.expect(404, "GET", "/system/projects", nil, ann)
+		listed := find(h.expect(200, "GET", "/system/projects", nil, root).body, "projects", "id", p)
+		check(t, str(listed, "primaryOwner") == "Ann" && str(listed, "archivedAt") != "" && num(listed, "files") == 1, "listed: %v", listed)
 		h.expect(204, "DELETE", "/system/projects/"+p, nil, root) // root isn't a member
 		_, err := os.Stat(path)
 		check(t, os.IsNotExist(err), "file removed from disk")

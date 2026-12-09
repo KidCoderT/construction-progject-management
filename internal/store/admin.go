@@ -294,3 +294,28 @@ func (s *Store) Status(ctx context.Context, actor *User) (*Status, error) {
 	})
 	return st, err
 }
+
+// SystemProject is one row of the System portal's project list.
+type SystemProject struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Stage        string  `json:"stage"`
+	ArchivedAt   *string `json:"archivedAt"`
+	PrimaryOwner string  `json:"primaryOwner"`
+	Members      int     `json:"members"`
+	Files        int     `json:"files"`
+}
+
+// SystemProjects lists every project, archived ones included, for superadmins.
+func (s *Store) SystemProjects(ctx context.Context, actor *User) ([]SystemProject, error) {
+	if err := requireSuperadmin(actor); err != nil {
+		return nil, err
+	}
+	return list(ctx, s.db.R, func(r scanner) (p SystemProject, err error) {
+		return p, r.Scan(&p.ID, &p.Name, &p.Stage, &p.ArchivedAt, &p.PrimaryOwner, &p.Members, &p.Files)
+	}, `SELECT p.id, p.name, p.stage, p.archived_at,
+		coalesce((SELECT coalesce(nullif(u.name, ''), u.username) FROM users u WHERE u.id = p.primary_owner_id), ''),
+		(SELECT count(*) FROM project_memberships m WHERE m.project_id = p.id),
+		(SELECT count(*) FROM attachments a WHERE a.project_id = p.id AND a.deleted_at IS NULL)
+		FROM projects p ORDER BY p.archived_at IS NULL, p.name`)
+}

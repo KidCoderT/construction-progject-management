@@ -93,6 +93,14 @@ func (s *server) adminAudit(w http.ResponseWriter, r *http.Request, u *store.Use
 	return writeJSON(w, 200, map[string]any{"entries": entries})
 }
 
+func (s *server) systemProjects(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	projects, err := s.Store.SystemProjects(r.Context(), u)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"projects": projects})
+}
+
 func (s *server) systemStatus(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	st, err := s.Store.Status(r.Context(), u)
 	if err != nil {

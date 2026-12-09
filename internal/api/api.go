@@ -120,6 +120,7 @@ func New(o Options) http.Handler {
 	route("GET /admin/audit", s.authed(s.adminAudit))
 	route("GET /system/status", s.authed(system(s.systemStatus)))
 	route("GET /system/audit", s.authed(system(s.adminAudit)))
+	route("GET /system/projects", s.authed(system(s.systemProjects)))
 	route("POST /system/projects/{id}/owner", s.authed(system(s.systemSetOwner)))
 	route("DELETE /system/projects/{id}", s.authed(system(s.systemDeleteProject)))
 	route("GET /system/users", s.authed(system(s.adminUsers)))
