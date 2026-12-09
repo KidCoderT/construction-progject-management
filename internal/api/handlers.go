@@ -436,6 +436,22 @@ func (s *server) deleteNote(w http.ResponseWriter, r *http.Request, u *store.Use
 	return remove(w, r, u, s.Store.DeleteNote)
 }
 
+func (s *server) restoreNote(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.RestoreNote)
+}
+
+func (s *server) listDeleted(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	items, err := s.Store.ListDeleted(r.Context(), u.ID, id)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, items)
+}
+
 // --- shared shapes --------------------------------------------------------------
 
 func create[In, Out any](w http.ResponseWriter, r *http.Request, u *store.User, fn func(context.Context, string, In) (Out, error)) error {

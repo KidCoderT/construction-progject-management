@@ -19,26 +19,29 @@ type person struct {
 	cookie string
 }
 
+// newPerson creates an account with a session.
+func (h *harness) newPerson(role store.PlatformRole) person {
+	h.t.Helper()
+	ctx := context.Background()
+	name := "p" + strings.ReplaceAll(db.NewID(), "-", "")[:12]
+	u, err := h.store.CreateUser(ctx, store.NewUser{Email: name + "@example.test", Username: name, Name: name, Password: password, Role: role})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	token, err := h.store.CreateSession(ctx, u.ID, "", "")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return person{u, "fl_session=" + token}
+}
+
 // TestRoles walks the role table and the owner rules in
 // docs/next-features-plan.md, once for each kind of member.
 func TestRoles(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	n := 0
-	newPerson := func(role store.PlatformRole) person {
-		t.Helper()
-		n++
-		name := fmt.Sprintf("person%d", n)
-		u, err := h.store.CreateUser(ctx, store.NewUser{Email: name + "@example.test", Username: name, Name: name, Password: password, Role: role})
-		if err != nil {
-			t.Fatal(err)
-		}
-		token, err := h.store.CreateSession(ctx, u.ID, "", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return person{u, "fl_session=" + token}
-	}
+	newPerson := h.newPerson
 	primary := newPerson(store.Admin)
 	p := str(h.expect(201, "POST", "/projects", J{"name": "Roles", "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body, "id")
 	// join adds a new account to the project with role, as the primary owner would.
@@ -88,6 +91,10 @@ func TestRoles(t *testing.T) {
 		id := db.NewID()
 		h.sql(`INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, uploaded_user_id, created_at)
 			VALUES (?, ?, 'task', ?, 'plan.png', 'image/png', 0, ?, ?)`, id, p, task(), uploader, db.Now())
+		return id
+	}
+	trashed := func(table, id string) string {
+		h.sql(`UPDATE `+table+` SET deleted_at = ?, deleted_by_user_id = ? WHERE id = ?`, db.Now(), other.ID, id)
 		return id
 	}
 	email := func() string { n++; return fmt.Sprintf("new%d@example.test", n) }
@@ -153,6 +160,13 @@ func TestRoles(t *testing.T) {
 		{"delete their own file", func(w person) resp { return h.request("DELETE", "/files/"+file(w.ID), nil, w.cookie) }, [5]int{204, 204, 204, 204, 204}},
 		{"delete someone else's note", func(w person) resp { return h.request("DELETE", "/notes/"+note(other.ID), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
 		{"delete someone else's file", func(w person) resp { return h.request("DELETE", "/files/"+file(other.ID), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
+		{"restore someone else's note", func(w person) resp {
+			return h.request("POST", "/notes/"+trashed("notes", note(other.ID))+"/restore", nil, w.cookie)
+		}, [5]int{204, 204, 204, 403, 403}},
+		{"restore someone else's file", func(w person) resp {
+			return h.request("POST", "/files/"+trashed("attachments", file(other.ID))+"/restore", nil, w.cookie)
+		}, [5]int{204, 204, 204, 403, 403}},
+		{"list recently deleted notes and files", func(w person) resp { return h.request("GET", "/projects/"+p+"/deleted", nil, w.cookie) }, [5]int{200, 200, 200, 403, 403}},
 		{"delete a task", func(w person) resp { return h.request("DELETE", "/tasks/"+task(), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
 		{"delete a subtask", func(w person) resp { return h.request("DELETE", "/subtasks/"+subtask(), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
 		{"add a milestone", func(w person) resp {

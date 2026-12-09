@@ -153,6 +153,14 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Allowed types are jpeg, png, gif, webp, svg and pdf.
   - SVG is always served as an attachment, with a sandbox CSP.
   - The size cap is `FILES_MAX_BYTES`.
+- **Deleted notes and files** are soft-deleted (`deleted_at`,
+  `deleted_by_user_id`) and audited. Authors delete their own; `PermDelete`
+  deletes anyone's, lists them (`GET /projects/{id}/deleted`, the last
+  `store.RestoreWindow`) and restores them (`POST /notes|files/{id}/restore`).
+  - Every user-facing read adds `deleted_at IS NULL`; a deleted file's URL is
+    404.
+  - Cleanup paths (task, milestone and project deletes) include deleted rows,
+    so no file is left on disk.
 - **Timestamps** are RFC 3339 UTC text. Keep SQL portable, because Postgres is
   planned (see `docs/go-rewrite-plan.md`).
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"fieldline/internal/db"
@@ -50,19 +51,106 @@ func insertNote(ctx context.Context, tx *sql.Tx, n *Note) error {
 	return err
 }
 
+// RestoreWindow is how long a deleted note or file can be restored before
+// PurgeDeleted removes it for good.
+const RestoreWindow = 72 * time.Hour
+
+// trash describes the items that are deleted softly: notes and files.
+var trash = map[string]struct{ table, author, label, missing string }{
+	"note": {"notes", "author_user_id", "body", "Note not found"},
+	"file": {"attachments", "uploaded_user_id", "original_name", "File not found"},
+}
+
 // DeleteNote lets authors delete their own notes, and managers and owners anyone's.
 func (s *Store) DeleteNote(ctx context.Context, userID, id string) error {
+	return s.setDeleted(ctx, userID, "note", id, true)
+}
+
+// RestoreNote brings back a deleted note, for managers and owners.
+func (s *Store) RestoreNote(ctx context.Context, userID, id string) error {
+	return s.setDeleted(ctx, userID, "note", id, false)
+}
+
+// setDeleted moves a note or file to the trash, or restores it. The row and
+// its file stay until PurgeDeleted. Only PermDelete restores.
+func (s *Store) setDeleted(ctx context.Context, userID, kind, id string, del bool) error {
+	k := trash[kind]
+	state, action, verb := "deleted_at IS NULL", ".delete", "Deleted"
+	var at, by any
+	if del {
+		at, by = db.Now(), userID
+	} else {
+		state, action, verb = "deleted_at IS NOT NULL", ".restore", "Restored"
+	}
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
-		var projectID, author string
-		if err := tx.QueryRowContext(ctx, `SELECT project_id, coalesce(author_user_id, '') FROM notes WHERE id = ?`, id).Scan(&projectID, &author); err != nil {
-			return notFoundIf(err, "Note not found")
+		var projectID, author, parentType, parentID, label string
+		err := tx.QueryRowContext(ctx, `SELECT project_id, coalesce(`+k.author+`, ''), parent_type, parent_id, `+k.label+` FROM `+k.table+` WHERE id = ? AND `+state, id).
+			Scan(&projectID, &author, &parentType, &parentID, &label)
+		if err != nil {
+			return notFoundIf(err, k.missing)
 		}
-		if err := requireAuthorOr(ctx, tx, projectID, userID, author); err != nil {
+		if del {
+			err = requireAuthorOr(ctx, tx, projectID, userID, author)
+		} else {
+			_, err = requirePerm(ctx, tx, projectID, userID, PermDelete)
+		}
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
+		if _, err := tx.ExecContext(ctx, `UPDATE `+k.table+` SET deleted_at = ?, deleted_by_user_id = ? WHERE id = ?`, at, by, id); err != nil {
+			return err
+		}
+		return audit(ctx, tx, userID, kind+action, "%s %s %q on %s in %s", verb, kind, excerpt(label), parentName(ctx, tx, parentType, parentID), projectName(ctx, tx, projectID))
+	})
+}
+
+// Deleted is a note or file that can still be restored.
+type Deleted struct {
+	Kind       string `json:"kind"` // "note" or "file"
+	ID         string `json:"id"`
+	ParentType string `json:"parentType"`
+	ParentID   string `json:"parentId"`
+	Name       string `json:"name"` // the note's text or the file's name
+	DeletedAt  string `json:"deletedAt"`
+	DeletedBy  string `json:"deletedBy"` // the name of who deleted it
+}
+
+// ListDeleted lists the project's notes and files deleted within
+// RestoreWindow, newest first, for managers and owners.
+func (s *Store) ListDeleted(ctx context.Context, userID, projectID string) ([]Deleted, error) {
+	var out []Deleted
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		if _, err := requirePerm(ctx, tx, projectID, userID, PermDelete); err != nil {
+			return err
+		}
+		since := db.Time(time.Now().Add(-RestoreWindow))
+		var err error
+		out, err = list(ctx, tx, func(r scanner) (d Deleted, err error) {
+			return d, r.Scan(&d.Kind, &d.ID, &d.ParentType, &d.ParentID, &d.Name, &d.DeletedAt, &d.DeletedBy)
+		}, `SELECT 'note', n.id, n.parent_type, n.parent_id, n.body, n.deleted_at, coalesce(nullif(u.name, ''), u.username, '')
+			FROM notes n LEFT JOIN users u ON u.id = n.deleted_by_user_id WHERE n.project_id = ? AND n.deleted_at > ?
+			UNION ALL
+			SELECT 'file', a.id, a.parent_type, a.parent_id, a.original_name, a.deleted_at, coalesce(nullif(u.name, ''), u.username, '')
+			FROM attachments a LEFT JOIN users u ON u.id = a.deleted_by_user_id WHERE a.project_id = ? AND a.deleted_at > ?
+			ORDER BY 6 DESC, 2`, projectID, since, projectID, since)
 		return err
 	})
+	return out, err
+}
+
+// excerpt shortens a note or file name for an audit summary.
+func excerpt(s string) string {
+	if r := []rune(s); len(r) > 80 {
+		return string(r[:80]) + "…"
+	}
+	return s
+}
+
+// parentName names a task, subtask or milestone for an audit summary.
+func parentName(ctx context.Context, q querier, parentType, parentID string) string {
+	var name string
+	q.QueryRowContext(ctx, `SELECT name FROM `+parents[parentType].table+` WHERE id = ?`, parentID).Scan(&name)
+	return fmt.Sprintf("%s %q", parentType, name)
 }
 
 var parents = map[string]struct{ table, task, missing string }{
@@ -242,7 +330,7 @@ func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment,
 	var a *Attachment
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
 		var err error
-		a, err = scanAttachment(tx.QueryRowContext(ctx, `SELECT `+attachmentCols+` FROM attachments a WHERE a.id = ?`, id))
+		a, err = scanAttachment(tx.QueryRowContext(ctx, `SELECT `+attachmentCols+` FROM attachments a WHERE a.id = ? AND a.deleted_at IS NULL`, id))
 		if err != nil {
 			return notFoundIf(err, "File not found")
 		}
@@ -269,21 +357,12 @@ func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment,
 
 // DeleteAttachment lets uploaders delete their own files, and managers and owners anyone's.
 func (s *Store) DeleteAttachment(ctx context.Context, userID, id string) error {
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
-		var projectID, uploader string
-		if err := tx.QueryRowContext(ctx, `SELECT project_id, coalesce(uploaded_user_id, '') FROM attachments WHERE id = ?`, id).Scan(&projectID, &uploader); err != nil {
-			return notFoundIf(err, "File not found")
-		}
-		if err := requireAuthorOr(ctx, tx, projectID, userID, uploader); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE id = ?`, id)
-		return err
-	})
-	if err == nil {
-		s.removeFiles([]string{id})
-	}
-	return err
+	return s.setDeleted(ctx, userID, "file", id, true)
+}
+
+// RestoreAttachment brings back a deleted file, for managers and owners.
+func (s *Store) RestoreAttachment(ctx context.Context, userID, id string) error {
+	return s.setDeleted(ctx, userID, "file", id, false)
 }
 
 func requireAuthorOr(ctx context.Context, q querier, projectID, userID, authorID string) error {

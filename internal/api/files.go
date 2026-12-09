@@ -120,6 +120,10 @@ func (s *server) deleteFile(w http.ResponseWriter, r *http.Request, u *store.Use
 	return remove(w, r, u, s.Store.DeleteAttachment)
 }
 
+func (s *server) restoreFile(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.RestoreAttachment)
+}
+
 // --- the single-page app ----------------------------------------------------------
 
 const appCSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'self'; " +

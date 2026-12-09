@@ -292,7 +292,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			ws.Subtasks = append(ws.Subtasks, st)
 		}
 
-		notes, err := list(ctx, tx, scanNote, `SELECT `+noteCols+` FROM notes n LEFT JOIN users u ON u.id = n.author_user_id`+memberOf("n")+` ORDER BY n.created_at, n.id`, userID)
+		notes, err := list(ctx, tx, scanNote, `SELECT `+noteCols+` FROM notes n LEFT JOIN users u ON u.id = n.author_user_id`+memberOf("n")+` WHERE n.deleted_at IS NULL ORDER BY n.created_at, n.id`, userID)
 		if err != nil {
 			return err
 		}
@@ -303,7 +303,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			}
 		}
 
-		files, err := list(ctx, tx, scanAttachment, `SELECT `+attachmentCols+` FROM attachments a`+memberOf("a")+` ORDER BY a.created_at, a.id`, userID)
+		files, err := list(ctx, tx, scanAttachment, `SELECT `+attachmentCols+` FROM attachments a`+memberOf("a")+` WHERE a.deleted_at IS NULL ORDER BY a.created_at, a.id`, userID)
 		if err != nil {
 			return err
 		}

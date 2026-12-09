@@ -92,6 +92,7 @@ func New(o Options) http.Handler {
 	route("DELETE /projects/{id}/members/{userId}", s.authed(s.removeMember))
 	route("POST /projects/{id}/primary-owner", s.authed(s.setPrimaryOwner))
 	route("POST /projects/{id}/invitations", s.authed(s.invite))
+	route("GET /projects/{id}/deleted", s.authed(s.listDeleted))
 	route("DELETE /projects/{id}/invitations/{invitationId}", s.authed(s.revokeInvitation))
 	route("POST /milestones", s.authed(s.createMilestone))
 	route("PATCH /milestones/{id}", s.authed(s.updateMilestone))
@@ -107,6 +108,7 @@ func New(o Options) http.Handler {
 	route("DELETE /subtasks/{id}", s.authed(s.deleteSubtask))
 	route("POST /subtasks/{id}/notes", s.authed(s.addNote("subtask")))
 	route("DELETE /notes/{id}", s.authed(s.deleteNote))
+	route("POST /notes/{id}/restore", s.authed(s.restoreNote))
 	route("GET /telegram", s.authed(s.telegramStatus))
 	route("POST /telegram/link", s.authed(s.telegramLink))
 	route("DELETE /telegram", s.authed(s.telegramUnlink))
@@ -117,6 +119,7 @@ func New(o Options) http.Handler {
 	route("GET /admin/audit", s.authed(s.adminAudit))
 	route("GET /files/{id}", s.authed(s.downloadFile))
 	route("DELETE /files/{id}", s.authed(s.deleteFile))
+	route("POST /files/{id}/restore", s.authed(s.restoreFile))
 	mux.HandleFunc(apiPrefix+"/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &store.Error{Status: 404, Msg: "API route not found"})
 	})
