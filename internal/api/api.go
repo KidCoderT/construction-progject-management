@@ -83,6 +83,7 @@ func New(o Options) http.Handler {
 	route("POST /invitations/accept", s.acceptInvitation)
 
 	route("GET /workspace", s.authed(s.workspace))
+	route("GET /contacts", s.authed(s.contacts))
 	route("POST /projects", s.authed(s.createProject))
 	route("PATCH /projects/{id}", s.authed(s.updateProject))
 	route("DELETE /projects/{id}", s.authed(s.deleteProject))

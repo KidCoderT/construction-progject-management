@@ -270,6 +270,14 @@ func (s *server) setPrimaryOwner(w http.ResponseWriter, r *http.Request, u *stor
 	return noContent(w)
 }
 
+func (s *server) contacts(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	contacts, err := s.Store.Contacts(r.Context(), u.ID, r.URL.Query().Get("project"))
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"contacts": contacts})
+}
+
 func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	projectID, err := pathID(r, "id")
 	if err != nil {

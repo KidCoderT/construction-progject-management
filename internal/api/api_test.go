@@ -607,3 +607,54 @@ func TestAPI(t *testing.T) {
 		check(t, os.IsNotExist(err), "file removed from disk")
 	})
 }
+
+func TestContacts(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	for _, u := range []store.NewUser{
+		{Email: "boss@example.test", Username: "boss", Name: "Boss", Password: password, Role: store.Admin},
+		{Email: "other@example.test", Username: "other", Name: "Other", Password: password, Role: store.Admin},
+		{Email: "alice@example.test", Username: "alice", Name: "Alice", Password: password},
+		{Email: "bob@example.test", Username: "bob", Name: "Bob", Password: password},
+		{Email: "carol@example.test", Username: "carol", Name: "Carol", Password: password},
+		{Email: "dave@example.test", Username: "dave", Name: "Dave", Password: password},
+	} {
+		if _, err := h.store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boss, other, alice := h.signIn("boss"), h.signIn("other"), h.signIn("alice")
+	project := func(owner, name string, members map[string]string) string {
+		id := str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-06-01"}, owner).body, "id")
+		for email, role := range members {
+			h.expect(201, "POST", "/projects/"+id+"/invitations", J{"email": email, "role": role}, owner)
+		}
+		return id
+	}
+	project(boss, "Tower A", map[string]string{"alice@example.test": "editor", "bob@example.test": "viewer"})
+	towerB := project(boss, "Tower B", map[string]string{"carol@example.test": "editor"})
+	// Boss is only an editor here, so Other and Dave must not leak.
+	towerC := project(other, "Tower C", map[string]string{"boss@example.test": "editor", "dave@example.test": "viewer"})
+
+	emails := func(path, cookie string) []string {
+		var out []string
+		for _, c := range list(h.expect(200, "GET", path, nil, cookie).body, "contacts") {
+			out = append(out, str(c, "email"))
+		}
+		return out
+	}
+	got := emails("/contacts", boss)
+	check(t, slices.Equal(got, []string{"alice@example.test", "bob@example.test", "carol@example.test"}), "boss contacts: %v", got)
+	check(t, str(list(h.expect(200, "GET", "/contacts", nil, boss).body, "contacts")[0], "name") == "Alice", "contact name missing")
+	got = emails("/contacts?project="+towerB, boss)
+	check(t, slices.Equal(got, []string{"alice@example.test", "bob@example.test"}), "boss contacts for Tower B: %v", got)
+	// Boss can't invite to Tower C, so no list that would reveal its members.
+	r := h.expect(200, "GET", "/contacts?project="+towerC, nil, boss).body
+	check(t, len(list(r, "contacts")) == 0 && field(r, "contacts") != nil, "boss contacts for Tower C: %v", r)
+
+	// Alice owns nothing, and can't probe a project she isn't in.
+	r = h.expect(200, "GET", "/contacts", nil, alice).body
+	check(t, len(list(r, "contacts")) == 0 && field(r, "contacts") != nil, "alice contacts: %v", r)
+	h.expect(404, "GET", "/contacts?project="+towerB, nil, alice)
+	h.expect(401, "GET", "/contacts", nil, "")
+}

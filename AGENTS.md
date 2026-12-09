@@ -123,6 +123,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     mail (null MX, or no MX and no address records): that's a 400. The DNS
     check (`api.Options.CheckMailDomain`, 2 s) runs before the transaction, and
     a failed lookup lets the invite through.
+  - `GET /contacts?project=` suggests the people from every project where you
+    are an owner or manager, minus yourself and that project's members. With
+    `project`, it's empty unless you are an owner or manager there.
   - Accepting the link creates the account (name, username, password), signs
     the person in, and accepts **all** open invitations for that email in one
     transaction.

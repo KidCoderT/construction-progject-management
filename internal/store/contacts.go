@@ -1,0 +1,37 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+)
+
+type Contact struct {
+	Email string `json:"email"`
+	Name  string `json:"name"`
+}
+
+// Contacts lists the people in projects where userID can invite, for
+// suggestions in the invite form. With a projectID, people already in that
+// project are left out, and only its owners and managers get a list, so the
+// difference never reveals its members.
+func (s *Store) Contacts(ctx context.Context, userID, projectID string) ([]Contact, error) {
+	out := []Contact{}
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		if projectID != "" {
+			role, err := projectRole(ctx, tx, projectID, userID)
+			if err != nil || !can(role, PermMembers) {
+				return err
+			}
+		}
+		var err error
+		out, err = list(ctx, tx, func(r scanner) (c Contact, err error) { return c, r.Scan(&c.Email, &c.Name) },
+			`SELECT DISTINCT u.email, u.name FROM project_memberships mine
+			JOIN project_memberships m ON m.project_id = mine.project_id
+			JOIN users u ON u.id = m.user_id
+			WHERE mine.user_id = ? AND mine.role IN (`+rolesWith(PermMembers)+`) AND m.user_id <> ?
+				AND m.user_id NOT IN (SELECT user_id FROM project_memberships WHERE project_id = ?)
+			ORDER BY u.name, u.email`, userID, userID, projectID)
+		return err
+	})
+	return out, err
+}
