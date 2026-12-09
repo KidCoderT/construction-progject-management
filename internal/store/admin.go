@@ -4,21 +4,27 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"fieldline/internal/auth"
 	"fieldline/internal/db"
 )
 
-// Admin panel rules. Admins and superadmins can open the panel. You manage
-// only accounts ranked below you, except that a superadmin manages everyone
-// else, including other superadmins. Nobody changes their own account here,
-// so the acting superadmin always remains and the last one can't be removed.
+// Admin panel rules. Admins and superadmins can open the panel. An admin
+// sees only the projects they own, the people in them and their audit
+// entries; a superadmin sees everything. You manage only accounts ranked
+// below you, except that a superadmin manages everyone else, including other
+// superadmins. Nobody changes their own account here, so the acting
+// superadmin always remains and the last one can't be removed.
 
 var rank = map[PlatformRole]int{Member: 0, Admin: 1, Superadmin: 2}
 
 func (u *User) canManage(target PlatformRole) bool {
 	return u.PlatformRole == Superadmin || rank[u.PlatformRole] > rank[target]
 }
+
+// ownedBy selects the ids of the projects a user owns; bind the user id.
+var ownedBy = `SELECT project_id FROM project_memberships WHERE user_id = ? AND role IN (` + rolesWith(PermOwners) + `)`
 
 func requireAdmin(u *User) error {
 	if !u.CanCreateProjects() {
@@ -69,6 +75,12 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 	if err := requireAdmin(actor); err != nil {
 		return nil, err
 	}
+	userScope, projectScope, args := "", "", []any{}
+	if actor.PlatformRole != Superadmin {
+		userScope = ` WHERE u.platform_role <> 'superadmin' AND u.id IN (SELECT user_id FROM project_memberships WHERE project_id IN (` + ownedBy + `))`
+		projectScope = ` WHERE p.id IN (` + ownedBy + `)`
+		args = append(args, actor.ID)
+	}
 	users, err := list(ctx, s.db.R, func(r scanner) (*AdminUser, error) {
 		a := &AdminUser{Projects: []AdminProject{}}
 		var disabled *string
@@ -77,7 +89,7 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 		a.CanManage = a.ID != actor.ID && actor.canManage(a.PlatformRole)
 		return a, err
 	}, `SELECT `+userCols+`, u.disabled_at, u.created_at, u.last_seen_at
-		FROM users u ORDER BY u.disabled_at IS NOT NULL, u.name`)
+		FROM users u`+userScope+` ORDER BY u.disabled_at IS NOT NULL, u.name`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +98,7 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 		byID[u.ID] = u
 	}
 	rows, err := list(ctx, s.db.R, func(r scanner) (m [4]string, err error) { return m, r.Scan(&m[0], &m[1], &m[2], &m[3]) },
-		`SELECT pm.user_id, p.id, p.name, pm.role FROM project_memberships pm JOIN projects p ON p.id = pm.project_id ORDER BY p.name`)
+		`SELECT pm.user_id, p.id, p.name, pm.role FROM project_memberships pm JOIN projects p ON p.id = pm.project_id`+projectScope+` ORDER BY p.name`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -214,13 +226,41 @@ type AuditEntry struct {
 	Summary   string  `json:"summary"`
 }
 
-// AuditLog returns the latest entries, newest first.
-func (s *Store) AuditLog(ctx context.Context, actor *User, limit int) ([]AuditEntry, error) {
+// AuditQuery filters and pages the audit log. Empty fields match anything.
+type AuditQuery struct {
+	ProjectID string
+	ActorID   string
+	Before    int64 // only entries with a smaller id; 0 starts at the newest
+	Limit     int64
+}
+
+// AuditLog returns entries newest first. An admin sees only the entries of
+// projects they own; account-level entries are for superadmins.
+func (s *Store) AuditLog(ctx context.Context, actor *User, q AuditQuery) ([]AuditEntry, error) {
 	if err := requireAdmin(actor); err != nil {
 		return nil, err
+	}
+	if q.Limit < 1 || q.Limit > 500 {
+		return nil, invalid("limit must be between 1 and 500")
+	}
+	if q.Before < 0 {
+		return nil, invalid("before must be an entry id")
+	}
+	where, args := []string{"1 = 1"}, []any{}
+	if actor.PlatformRole != Superadmin {
+		where, args = append(where, "a.project_id IN ("+ownedBy+")"), append(args, actor.ID)
+	}
+	if q.ProjectID != "" {
+		where, args = append(where, "a.project_id = ?"), append(args, q.ProjectID)
+	}
+	if q.ActorID != "" {
+		where, args = append(where, "a.actor_user_id = ?"), append(args, q.ActorID)
+	}
+	if q.Before > 0 {
+		where, args = append(where, "a.id < ?"), append(args, q.Before)
 	}
 	return list(ctx, s.db.R, func(r scanner) (e AuditEntry, err error) {
 		return e, r.Scan(&e.ID, &e.At, &e.Actor, &e.ProjectID, &e.Action, &e.Summary)
 	}, `SELECT a.id, a.at, u.name, a.project_id, a.action, a.summary FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
-		ORDER BY a.id DESC LIMIT ?`, limit)
+		WHERE `+strings.Join(where, " AND ")+` ORDER BY a.id DESC LIMIT ?`, append(args, q.Limit)...)
 }

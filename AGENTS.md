@@ -80,8 +80,11 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Only admins and superadmins create projects; the UI hides the button for
     everyone else.
   - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
-    `web/src/admin.js`) returns 404 to members. You manage only accounts ranked
-    below you; a superadmin manages everyone but themselves.
+    `web/src/admin.js`) returns 404 to members. An admin sees only the
+    projects they own (`ownedBy`), the people in them, and those projects'
+    audit entries (`GET /admin/audit?project=&user=&before=&limit=`); a
+    superadmin sees everything. You manage only accounts ranked below you; a
+    superadmin manages everyone but themselves.
 - **Audit log.** Account changes, project create/delete/archive, member role
   changes and removals, invitations, note and file deletes and restores, and
   task, subtask and milestone deletes call `audit()` inside the same

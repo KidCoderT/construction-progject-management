@@ -2,6 +2,8 @@ package api_test
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -39,9 +41,6 @@ func TestAdmin(t *testing.T) {
 	})
 
 	t.Run("admins manage only members", func(t *testing.T) {
-		r := h.expect(200, "GET", "/admin/users", nil, boss).body
-		check(t, find(r, "users", "username", "crew").(J)["canManage"] == true, "admin should manage a member")
-		check(t, find(r, "users", "username", "root").(J)["canManage"] == false, "admin must not manage a superadmin")
 		h.expect(403, "PATCH", "/admin/users/"+rootID, J{"disabled": true}, boss)
 		h.expect(403, "PATCH", "/admin/users/"+crewID, J{"platformRole": "admin"}, boss)
 		h.expect(403, "POST", "/admin/users", J{"email": "a2@example.test", "username": "admin2", "name": "A2", "password": password, "platformRole": "admin"}, boss)
@@ -70,7 +69,7 @@ func TestAdmin(t *testing.T) {
 	})
 
 	t.Run("audit log records it, newest first", func(t *testing.T) {
-		entries := list(h.expect(200, "GET", "/admin/audit", nil, boss).body, "entries")
+		entries := list(h.expect(200, "GET", "/admin/audit", nil, root).body, "entries")
 		var actions []string
 		for _, e := range entries {
 			actions = append(actions, str(e, "action"))
@@ -83,5 +82,97 @@ func TestAdmin(t *testing.T) {
 		check(t, strings.Contains(str(entries[4], "summary"), "Crew <crew@example.test> from member to admin"), "summary: %v", entries[4])
 		check(t, str(entries[3], "projectId") != "", "project actions record the project: %v", entries[3])
 		check(t, entries[4].(J)["projectId"] == nil, "account actions have no project: %v", entries[4])
+	})
+}
+
+// TestAdminScope: an admin sees only the projects they own, the people in
+// them and their audit entries. A superadmin sees everything.
+func TestAdminScope(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	for _, u := range []store.NewUser{
+		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
+		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password, Role: store.Admin},
+		{Email: "bob@example.test", Username: "bob", Name: "Bob", Password: password, Role: store.Admin},
+		{Email: "crew@example.test", Username: "crew", Name: "Crew", Password: password},
+	} {
+		if _, err := h.store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, ann, bob := h.signIn("root"), h.signIn("ann"), h.signIn("bob")
+	project := func(name, cookie string) string {
+		return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, cookie).body, "id")
+	}
+	add := func(p, email, role, cookie string) {
+		h.expect(201, "POST", "/projects/"+p+"/invitations", J{"email": email, "role": role}, cookie)
+	}
+	annP, bobP := project("Ann's", ann), project("Bob's", bob)
+	add(annP, "crew@example.test", "editor", ann)
+	add(annP, "root@example.test", "viewer", ann)
+	add(bobP, "crew@example.test", "viewer", bob)
+
+	usernames := func(cookie string) []string {
+		var out []string
+		for _, u := range list(h.expect(200, "GET", "/admin/users", nil, cookie).body, "users") {
+			out = append(out, str(u, "username"))
+		}
+		slices.Sort(out)
+		return out
+	}
+	audit := func(cookie, query string) []any {
+		return list(h.expect(200, "GET", "/admin/audit"+query, nil, cookie).body, "entries")
+	}
+	projectsIn := func(entries []any) []string {
+		var out []string
+		for _, e := range entries {
+			if !slices.Contains(out, fmt.Sprint(field(e, "projectId"))) {
+				out = append(out, fmt.Sprint(field(e, "projectId")))
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	t.Run("an admin sees the people in their projects, but no superadmin", func(t *testing.T) {
+		check(t, slices.Equal(usernames(ann), []string{"ann", "crew"}), "ann sees %v", usernames(ann))
+		check(t, slices.Equal(usernames(bob), []string{"bob", "crew"}), "bob sees %v", usernames(bob))
+		check(t, len(usernames(root)) == 4, "root sees everyone: %v", usernames(root))
+		crew := find(h.expect(200, "GET", "/admin/users", nil, ann).body, "users", "username", "crew")
+		check(t, len(list(crew, "projects")) == 1 && str(list(crew, "projects")[0], "id") == annP && str(list(crew, "projects")[0], "role") == "editor",
+			"ann sees only crew's role in her project: %v", crew)
+		crew = find(h.expect(200, "GET", "/admin/users", nil, root).body, "users", "username", "crew")
+		check(t, len(list(crew, "projects")) == 2, "root sees all of crew's projects: %v", crew)
+	})
+
+	t.Run("an admin sees only their projects' audit entries", func(t *testing.T) {
+		check(t, slices.Equal(projectsIn(audit(ann, "")), []string{annP}), "ann's entries: %v", projectsIn(audit(ann, "")))
+		check(t, slices.Equal(projectsIn(audit(bob, "")), []string{bobP}), "bob's entries: %v", projectsIn(audit(bob, "")))
+		check(t, len(audit(ann, "?project="+bobP)) == 0, "filtering by another admin's project shows nothing")
+		all := projectsIn(audit(root, ""))
+		check(t, slices.Contains(all, annP) && slices.Contains(all, bobP) && slices.Contains(all, "<nil>"), "root sees everything, account entries too: %v", all)
+	})
+
+	t.Run("a co-owner sees the project too", func(t *testing.T) {
+		add(annP, "bob@example.test", "manager", ann)
+		check(t, len(audit(bob, "?project="+annP)) == 0, "a manager isn't an owner")
+		bobID := str(find(h.expect(200, "GET", "/admin/users", nil, root).body, "users", "username", "bob"), "id")
+		h.expect(200, "PATCH", "/projects/"+annP+"/members/"+bobID, J{"role": "owner"}, ann)
+		check(t, len(audit(bob, "?project="+annP)) > 0, "a co-owner sees the project's entries")
+		check(t, slices.Contains(usernames(bob), "ann"), "and its people: %v", usernames(bob))
+	})
+
+	t.Run("paging and filters", func(t *testing.T) {
+		all := audit(root, "")
+		page := audit(root, "?limit=2")
+		check(t, len(page) == 2 && num(page[0], "id") == num(all[0], "id"), "first page: %v", page)
+		next := audit(root, fmt.Sprintf("?limit=2&before=%d", int(num(page[1], "id"))))
+		check(t, len(next) == 2 && num(next[0], "id") == num(all[2], "id"), "second page: %v", next)
+		for _, e := range audit(root, "?user="+str(find(h.expect(200, "GET", "/admin/users", nil, root).body, "users", "username", "bob"), "id")) {
+			check(t, str(e, "actor") == "Bob", "filtered by actor: %v", e)
+		}
+		h.expect(400, "GET", "/admin/audit?limit=0", nil, root)
+		h.expect(400, "GET", "/admin/audit?limit=501", nil, root)
+		h.expect(400, "GET", "/admin/audit?before=x", nil, root)
 	})
 }

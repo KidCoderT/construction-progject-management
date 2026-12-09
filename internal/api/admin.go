@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 
 	"fieldline/internal/store"
 )
@@ -67,7 +68,18 @@ func (s *server) adminSetPassword(w http.ResponseWriter, r *http.Request, u *sto
 }
 
 func (s *server) adminAudit(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	entries, err := s.Store.AuditLog(r.Context(), u, 300)
+	q := r.URL.Query()
+	in := store.AuditQuery{ProjectID: q.Get("project"), ActorID: q.Get("user"), Limit: 100}
+	for name, dst := range map[string]*int64{"before": &in.Before, "limit": &in.Limit} {
+		if v := q.Get(name); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return &store.Error{Status: 400, Msg: name + " must be a number"}
+			}
+			*dst = n
+		}
+	}
+	entries, err := s.Store.AuditLog(r.Context(), u, in)
 	if err != nil {
 		return err
 	}
