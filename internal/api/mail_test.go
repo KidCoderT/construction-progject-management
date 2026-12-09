@@ -2,11 +2,14 @@ package api_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"fieldline/internal/api"
 	"fieldline/internal/mail"
 	"fieldline/internal/store"
 )
@@ -85,4 +88,64 @@ func TestPasswordReset(t *testing.T) {
 	h.expect(401, "POST", "/auth/sign-in", J{"identifier": "maya", "password": password}, "")
 	h.expect(200, "POST", "/auth/sign-in", J{"identifier": "maya", "password": "AnotherLongPassword9"}, "")
 	h.expect(400, "POST", "/auth/password-reset/confirm", J{"token": token, "password": "YetAnotherPassword99"}, "") // works once
+}
+
+func TestAssignmentEmail(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	ids := map[string]string{}
+	for _, u := range []store.NewUser{
+		{Email: "raj@example.test", Username: "raj", Name: "Raj", Password: password, Role: store.Admin},
+		{Email: "ed@example.test", Username: "eddie", Name: "Ed", Password: password},
+		{Email: "vee@example.test", Username: "vee", Name: "Vee", Password: password},
+	} {
+		created, err := h.store.CreateUser(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[u.Username] = created.ID
+	}
+	raj := h.signIn("raj")
+	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
+	for _, email := range []string{"ed@example.test", "vee@example.test", "new@example.test"} {
+		h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": "editor"}, raj)
+	}
+	<-h.mail // new@'s invitation
+	sum := sha256.Sum256([]byte("new@example.test"))
+	pending := "pending:" + base64.RawURLEncoding.EncodeToString(sum[:])
+	milestoneID := str(h.expect(201, "POST", "/milestones", J{"projectId": projectID, "name": "Foundation", "due": "2026-06-01", "status": "Upcoming"}, raj).body, "id")
+	nextMail := func() (m mail.Message, ok bool) {
+		select {
+		case m = <-h.mail:
+			return m, true
+		case <-time.After(300 * time.Millisecond):
+			return m, false
+		}
+	}
+
+	// The new assignee gets Telegram and email; the actor and the pending
+	// person get neither.
+	h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": milestoneID, "name": "Pour footings", "due": "2026-05-01",
+		"assigneeUserIds": []string{ids["raj"], ids["eddie"], pending}}, raj)
+	var n store.Notice
+	select {
+	case n = <-h.notices:
+	default:
+		t.Fatal("no notice")
+	}
+	check(t, len(n.UserIDs) == 1 && n.UserIDs[0] == ids["eddie"], "notice to %v", n.UserIDs)
+	m, ok := nextMail()
+	check(t, ok && m.To == "ed@example.test" && m.Subject == "Raj assigned you to Pour footings", "mail: %+v", m)
+	for _, want := range []string{"Raj", "Pour footings", "Tower B", "Foundation", h.origin + "/projects/"} {
+		check(t, strings.Contains(m.Text, want), "body lacks %q: %q", want, m.Text)
+	}
+	m, ok = nextMail()
+	check(t, !ok, "unexpected mail to %q", m.To)
+
+	// Without a Telegram bot, notices still go out by email.
+	h.store.OnNotice(api.Notices(h.store, fakeMailer(h.mail), nil))
+	h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": milestoneID, "name": "Strip forms", "due": "2026-05-02",
+		"assigneeUserIds": []string{ids["vee"]}}, raj)
+	m, ok = nextMail()
+	check(t, ok && m.To == "vee@example.test" && m.Subject == "Raj assigned you to Strip forms", "mail without Telegram: %+v", m)
 }

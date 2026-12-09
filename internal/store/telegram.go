@@ -18,9 +18,13 @@ const telegramCodeLifetime = 10 * time.Minute
 
 // Notice is a message for some users. Who gets it is worked out inside the
 // transaction that caused it; it is handed to OnNotice after the commit.
+// Every notice goes to Telegram; one marked Email is also mailed, under
+// Subject.
 type Notice struct {
 	UserIDs []string
 	Text    string
+	Subject string
+	Email   bool
 }
 
 // OnNotice sets where notices go. Without it they are dropped. Set it before
@@ -50,6 +54,15 @@ func (s *Store) TelegramChats(ctx context.Context, userIDs []string) ([]int64, e
 	return list(ctx, s.db.R, func(r scanner) (id int64, err error) { return id, r.Scan(&id) },
 		`SELECT l.chat_id FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
 		WHERE l.user_id IN (?`+strings.Repeat(", ?", len(userIDs)-1)+`)`, anys(userIDs)...)
+}
+
+// Emails returns the addresses of the users' enabled accounts.
+func (s *Store) Emails(ctx context.Context, userIDs []string) ([]string, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
+	return list(ctx, s.db.R, scanString, `SELECT email FROM users WHERE disabled_at IS NULL
+		AND id IN (?`+strings.Repeat(", ?", len(userIDs)-1)+`)`, anys(userIDs)...)
 }
 
 func anys(ss []string) []any {
@@ -105,7 +118,8 @@ func (s *Store) unblockedNotices(ctx context.Context, q querier, actorID, doneID
 	return notices, nil
 }
 
-// assignedNotice tells newly assigned people, except the actor.
+// assignedNotice tells newly assigned people, except the actor, by Telegram
+// and email. Pending people aren't in after: their invitation covers them.
 func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID string, before, after []string) (Notice, error) {
 	var added []string
 	for _, id := range after {
@@ -117,8 +131,9 @@ func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID s
 		return Notice{}, nil
 	}
 	task, project, milestone := taskContext(ctx, q, taskID)
-	return Notice{UserIDs: added, Text: fmt.Sprintf("📋 %s assigned you to %s\n%s · %s\n%s/projects/",
-		displayName(ctx, q, actorID), task, project, milestone, s.origin)}, nil
+	actor := displayName(ctx, q, actorID)
+	return Notice{UserIDs: added, Email: true, Subject: fmt.Sprintf("%s assigned you to %s", actor, task),
+		Text: fmt.Sprintf("📋 %s assigned you to %s\n%s · %s\n%s/projects/", actor, task, project, milestone, s.origin)}, nil
 }
 
 // milestoneDoneNotice goes to owners and editors except the actor.

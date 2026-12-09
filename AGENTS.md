@@ -149,12 +149,16 @@ The browser only talks to the same-origin server under `/projects/api/`.
   `GMAIL_ACCOUNT` and `APP_PASSWORD` are set. It is sent in a goroutine after
   the response and is best effort. Without credentials, copy the link from the
   "Share the creation link" dialog.
+- Notices marked `Email` (only "you were assigned") are also mailed to each
+  recipient by `api.Notices`, the dispatcher `cmd/fieldline` wires to
+  `Store.OnNotice`, the same best-effort way. It runs with or without a
+  Telegram bot. Pending assignees get no mail; their invitation covers them.
 - Telegram (`internal/telegram`) is two bots over long polling:
   - Client bot (`TELEGRAM_BOT_TOKEN`): links a chat with an 8-character
     one-time code (hashed, 10 minutes) carried by `t.me/<bot>?start=<code>`.
     Store mutations build `store.Notice`s (user ids and text) inside their
     transaction and emit them after commit through `Store.OnNotice`, which
-    `cmd/fieldline` wires to a dispatcher; `telegram.Deliver` looks up the
+    `cmd/fieldline` wires to `api.Notices`; `telegram.Deliver` looks up the
     users' linked chats with `Store.TelegramChats`. Recipients mirror visibility:
     viewers hear only about tasks assigned to them, and the actor is never
     notified. Finishing a task's last open predecessor tells its assignees

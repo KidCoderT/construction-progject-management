@@ -45,7 +45,7 @@ const usage = `Usage: fieldline <command>
 
 Configuration comes from the environment or a .env file:
   HOST, PORT, APP_ORIGIN, DATABASE_PATH, FILES_DIR, FILES_MAX_BYTES
-  GMAIL_ACCOUNT, APP_PASSWORD (invitation email; unset disables sending)
+  GMAIL_ACCOUNT, APP_PASSWORD (invitation and assignment email; unset disables sending)
   TELEGRAM_BOT_TOKEN (client notifications bot), TELEGRAM_OPS_TOKEN (developer alerts bot)
   TZ (local time zone for the 08:00 reminders, e.g. Asia/Kolkata)
 `
@@ -224,23 +224,21 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	stopAlerts := startOpsAlerts(ctx, cfg, st)
 	defer stopAlerts()
 	var botName string
-	var bot *telegram.Bot
+	var deliver func(store.Notice)
 	if cfg.telegramToken != "" {
-		b := &telegram.Bot{Token: cfg.telegramToken}
-		if name, err := b.Username(ctx); err != nil {
+		bot := &telegram.Bot{Token: cfg.telegramToken}
+		if name, err := bot.Username(ctx); err != nil {
 			slog.Error("Telegram client bot disabled: check TELEGRAM_BOT_TOKEN", "err", err)
 		} else {
-			botName, bot = name, b
+			botName = name
 			telegram.ServeClient(ctx, bot, &telegram.Client{Store: st, MaxBytes: cfg.filesMaxBytes, Download: bot.Download})
+			deliver = func(n store.Notice) { go telegram.Deliver(bot, st, n) }
 		}
 	}
-	st.OnNotice(func(n store.Notice) {
-		if bot != nil {
-			go telegram.Deliver(bot, st, n)
-		}
-	})
+	mailer := mail.New(cfg.gmailAccount, cfg.appPassword)
+	st.OnNotice(api.Notices(st, mailer, deliver))
 	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(),
-		Mailer: mail.New(cfg.gmailAccount, cfg.appPassword), TelegramBot: botName, IPHeader: cfg.ipHeader})
+		Mailer: mailer, TelegramBot: botName, IPHeader: cfg.ipHeader})
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.host, cfg.port),
 		Handler:           handler,

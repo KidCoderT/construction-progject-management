@@ -37,8 +37,8 @@ type harness struct {
 	origin  string
 	db      *db.DB
 	store   *store.Store
-	mail    chan mail.Message // invitation emails the server sent
-	notices chan store.Notice // notices the store emitted
+	mail    chan mail.Message // emails the server sent
+	notices chan store.Notice // notices the store emitted, as Telegram gets them
 }
 
 // fakeMailer records messages instead of sending them.
@@ -78,12 +78,12 @@ func newHarness(t *testing.T) *harness {
 	st := store.New(d, files, origin)
 	sent := make(chan mail.Message, 16)
 	notices := make(chan store.Notice, 64)
-	st.OnNotice(func(n store.Notice) {
+	st.OnNotice(api.Notices(st, fakeMailer(sent), func(n store.Notice) {
 		select {
 		case notices <- n:
 		default:
 		}
-	})
+	}))
 	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent), TelegramBot: "fieldline_test_bot"})
 	srv.Start()
 	t.Cleanup(srv.Close)
