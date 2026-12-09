@@ -7,7 +7,9 @@ import (
 	"fieldline/internal/store"
 )
 
-// The admin panel. Every rule lives in store; members get 404 for these routes.
+// The admin panel (/admin) and the System portal's accounts (/system/users).
+// Every rule lives in store; members get 404 for /admin, and everyone but
+// superadmins for /system.
 
 func (s *server) adminUsers(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	users, err := s.Store.AdminUsers(r.Context(), u)

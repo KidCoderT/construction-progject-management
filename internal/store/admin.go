@@ -12,16 +12,11 @@ import (
 
 // Admin panel rules. Admins and superadmins can open the panel. An admin
 // sees only the projects they own, the people in them and their audit
-// entries; a superadmin sees everything. You manage only accounts ranked
-// below you, except that a superadmin manages everyone else, including other
-// superadmins. Nobody changes their own account here, so the acting
+// entries; a superadmin sees everything. One person can be in several
+// admins' projects, so account actions (create, disable, set a password,
+// change the platform role) are for superadmins only. Admins manage people
+// per project. Nobody changes their own account here, so the acting
 // superadmin always remains and the last one can't be removed.
-
-var rank = map[PlatformRole]int{Member: 0, Admin: 1, Superadmin: 2}
-
-func (u *User) canManage(target PlatformRole) bool {
-	return u.PlatformRole == Superadmin || rank[u.PlatformRole] > rank[target]
-}
 
 // ownedBy selects the ids of the projects a user owns; bind the user id.
 var ownedBy = `SELECT project_id FROM project_memberships WHERE user_id = ? AND role IN (` + rolesWith(PermOwners) + `)`
@@ -29,6 +24,13 @@ var ownedBy = `SELECT project_id FROM project_memberships WHERE user_id = ? AND 
 func requireAdmin(u *User) error {
 	if !u.CanCreateProjects() {
 		return fail(404, "API route not found") // hidden from members
+	}
+	return nil
+}
+
+func requireSuperadmin(u *User) error {
+	if u.PlatformRole != Superadmin {
+		return fail(404, "API route not found")
 	}
 	return nil
 }
@@ -86,7 +88,7 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 		var disabled *string
 		err := r.Scan(&a.ID, &a.Email, &a.Username, &a.Name, &a.PlatformRole, &disabled, &a.CreatedAt, &a.LastSeenAt)
 		a.Disabled = disabled != nil
-		a.CanManage = a.ID != actor.ID && actor.canManage(a.PlatformRole)
+		a.CanManage = a.ID != actor.ID && actor.PlatformRole == Superadmin
 		return a, err
 	}, `SELECT `+userCols+`, u.disabled_at, u.created_at, u.last_seen_at
 		FROM users u`+userScope+` ORDER BY u.disabled_at IS NOT NULL, u.name`, args...)
@@ -110,18 +112,15 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 	return users, nil
 }
 
-// AdminCreateUser creates an account with a password the admin shares. Open
-// project invitations for the email are accepted at the same time.
+// AdminCreateUser creates an account with a password the superadmin shares.
+// Open project invitations for the email are accepted at the same time.
 func (s *Store) AdminCreateUser(ctx context.Context, actor *User, in NewUser) (*User, error) {
-	if err := requireAdmin(actor); err != nil {
+	if err := requireSuperadmin(actor); err != nil {
 		return nil, err
 	}
 	hash, err := in.normalize()
 	if err != nil {
 		return nil, err
-	}
-	if !actor.canManage(in.Role) {
-		return nil, fail(403, "You can't create an account with that role")
 	}
 	var u *User
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -143,7 +142,7 @@ type AdminUserPatch struct {
 
 // adminTarget loads an account the actor may change, inside the transaction.
 func adminTarget(ctx context.Context, tx *sql.Tx, actor *User, userID string) (*User, bool, error) {
-	if err := requireAdmin(actor); err != nil {
+	if err := requireSuperadmin(actor); err != nil {
 		return nil, false, err
 	}
 	var disabled *string
@@ -154,9 +153,6 @@ func adminTarget(ctx context.Context, tx *sql.Tx, actor *User, userID string) (*
 	if u.ID == actor.ID {
 		return nil, false, fail(409, "You can't change your own account here")
 	}
-	if !actor.canManage(u.PlatformRole) {
-		return nil, false, fail(403, "You can't change this account")
-	}
 	return u, disabled != nil, nil
 }
 
@@ -164,9 +160,6 @@ func (s *Store) AdminUpdateUser(ctx context.Context, actor *User, userID string,
 	if in.PlatformRole != nil {
 		if err := oneOf("Role", string(*in.PlatformRole), string(Superadmin), string(Admin), string(Member)); err != nil {
 			return err
-		}
-		if !actor.canManage(*in.PlatformRole) {
-			return fail(403, "You can't give that role")
 		}
 	}
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {

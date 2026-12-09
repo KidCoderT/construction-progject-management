@@ -118,10 +118,11 @@ func New(o Options) http.Handler {
 	route("POST /telegram/link", s.authed(s.telegramLink))
 	route("DELETE /telegram", s.authed(s.telegramUnlink))
 	route("GET /admin/users", s.authed(s.adminUsers))
-	route("POST /admin/users", s.authed(s.adminCreateUser))
-	route("PATCH /admin/users/{id}", s.authed(s.adminUpdateUser))
-	route("POST /admin/users/{id}/password", s.authed(s.adminSetPassword))
 	route("GET /admin/audit", s.authed(s.adminAudit))
+	route("GET /system/users", s.authed(system(s.adminUsers)))
+	route("POST /system/users", s.authed(system(s.adminCreateUser)))
+	route("PATCH /system/users/{id}", s.authed(system(s.adminUpdateUser)))
+	route("POST /system/users/{id}/password", s.authed(system(s.adminSetPassword)))
 	route("GET /files/{id}", s.authed(s.downloadFile))
 	route("DELETE /files/{id}", s.authed(s.deleteFile))
 	route("POST /files/{id}/restore", s.authed(s.restoreFile))
@@ -167,6 +168,16 @@ func (s *server) authed(h userHandler) http.HandlerFunc {
 		if err != nil {
 			writeError(w, err)
 		}
+	}
+}
+
+// system hides a route from everyone but superadmins.
+func system(h userHandler) userHandler {
+	return func(w http.ResponseWriter, r *http.Request, u *store.User) error {
+		if u.PlatformRole != store.Superadmin {
+			return &store.Error{Status: 404, Msg: "API route not found"}
+		}
+		return h(w, r, u)
 	}
 }
 

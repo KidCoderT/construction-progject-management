@@ -83,8 +83,12 @@ The browser only talks to the same-origin server under `/projects/api/`.
     `web/src/admin.js`) returns 404 to members. An admin sees only the
     projects they own (`ownedBy`), the people in them, and those projects'
     audit entries (`GET /admin/audit?project=&user=&before=&limit=`); a
-    superadmin sees everything. You manage only accounts ranked below you; a
-    superadmin manages everyone but themselves.
+    superadmin sees everything.
+  - Account actions (create, disable, set a password, change the platform
+    role, so also making someone an admin) live under `/system/users` and are
+    for superadmins only; everyone else gets 404 on every `/system/*` route.
+    Nobody changes their own account there. Admins manage people per
+    project, through the People routes.
 - **Audit log.** Account changes, project create/delete/archive, member role
   changes and removals, invitations, note and file deletes and restores, and
   task, subtask and milestone deletes call `audit()` inside the same
