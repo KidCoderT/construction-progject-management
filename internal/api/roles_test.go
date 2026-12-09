@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"testing"
@@ -271,4 +272,48 @@ func TestRoles(t *testing.T) {
 		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.lead'`).Scan(&audited)
 		check(t, audited == 6, "lead changes audited: %d", audited)
 	})
+
+	t.Run("fieldline project set-owner recovers a project", func(t *testing.T) {
+		create := func(name string) string {
+			return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body, "id")
+		}
+		id := create("Orphan")
+		if _, err := h.store.Invite(ctx, primary.User, id, store.InviteInput{Email: viewer.Email, Role: store.Viewer}); err != nil {
+			t.Fatal(err)
+		}
+		// The primary owner's account is gone.
+		h.sql(`DELETE FROM project_memberships WHERE project_id = ? AND user_id = ?`, id, primary.ID)
+		h.sql(`UPDATE projects SET primary_owner_id = NULL WHERE id = ?`, id)
+
+		p, u, err := h.store.RecoverOwner(ctx, "Orphan", viewer.Username)
+		check(t, err == nil && u.ID == viewer.ID && p.ID == id, "by name: %v", err)
+		project := find(h.expect(200, "GET", "/workspace", nil, viewer.cookie).body, "projects", "id", id)
+		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == viewer.ID, "viewer recovered the project: %v", project)
+		_, _, err = h.store.RecoverOwner(ctx, id, outsider.Email)
+		check(t, err == nil, "by id and email: %v", err)
+		project = find(h.expect(200, "GET", "/workspace", nil, outsider.cookie).body, "projects", "id", id)
+		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == outsider.ID, "an outsider joins as primary owner: %v", project)
+		check(t, roleOf(h, id, viewer.ID, outsider.cookie) == "owner", "the previous primary owner stays a co-owner")
+		var audited int
+		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.owner' AND actor_user_id IS NULL`).Scan(&audited)
+		check(t, audited == 2, "recoveries audited: %d", audited)
+
+		create("Twin")
+		create("Twin")
+		_, _, err = h.store.RecoverOwner(ctx, "Twin", viewer.Username)
+		check(t, isStatus(err, 400), "ambiguous name: %v", err)
+		_, _, err = h.store.RecoverOwner(ctx, "Nowhere", viewer.Username)
+		check(t, isStatus(err, 404), "unknown project: %v", err)
+		_, _, err = h.store.RecoverOwner(ctx, id, "nobody")
+		check(t, isStatus(err, 404), "unknown account: %v", err)
+	})
+}
+
+func roleOf(h *harness, projectID, userID, cookie string) string {
+	return str(find(h.expect(200, "GET", "/projects/"+projectID+"/members", nil, cookie).body, "members", "userId", userID), "role")
+}
+
+func isStatus(err error, status int) bool {
+	var e *store.Error
+	return errors.As(err, &e) && e.Status == status
 }

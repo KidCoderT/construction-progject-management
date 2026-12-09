@@ -36,6 +36,8 @@ const usage = `Usage: fieldline <command>
   admin create [--superadmin] [--name N] <username> <email>
                                               Create an admin (the first account is always a superadmin)
   user reset-password <username|email>       Set a new password and sign the user out everywhere
+  project set-owner <project> <username|email>
+                                              Make someone a project's primary owner (by project id or name)
   seed                                        Fill the database with demo projects (re-runnable)
   import --from <old.sqlite>                  Copy data from the previous Node/Better Auth database
   mail test <to-address>                      Send one test email with the configured Gmail account
@@ -176,6 +178,12 @@ func run(args []string) error {
 		u, err := st.SetPassword(ctx, args[2], password)
 		if err == nil {
 			fmt.Printf("Password updated for %s; all their sessions were signed out.\n", u.Username)
+		}
+		return err
+	case len(args) == 4 && args[0] == "project" && args[1] == "set-owner":
+		p, u, err := st.RecoverOwner(ctx, args[2], args[3])
+		if err == nil {
+			fmt.Printf("%s is now the primary owner of %q.\n", u.Username, p.Name)
 		}
 		return err
 	case args[0] == "seed":

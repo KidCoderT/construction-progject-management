@@ -492,6 +492,45 @@ func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID
 	})
 }
 
+// RecoverOwner makes an account the primary owner of a project, named by
+// id or by its exact name, adding them as an owner if needed. It is the
+// command line's way out when the primary owner has left.
+func (s *Store) RecoverOwner(ctx context.Context, project, identifier string) (*Project, *User, error) {
+	identifier = strings.ToLower(strings.TrimSpace(identifier))
+	var p *Project
+	var u *User
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+		ids, err := list(ctx, tx, scanString, `SELECT id FROM projects WHERE id = ? OR name = ?`, project, project)
+		switch {
+		case err != nil:
+			return err
+		case len(ids) == 0:
+			return fail(404, "No project with that id or name")
+		case len(ids) > 1:
+			return invalid("Several projects are named %q; use the project id", project)
+		}
+		if p, err = getProject(ctx, tx, ids[0]); err != nil {
+			return err
+		}
+		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM users u WHERE u.username = ? OR u.email = ?`, identifier, identifier)
+		if u, err = scanUser(row.Scan); err != nil {
+			return notFoundIf(err, "No account with that username or email")
+		}
+		if err := joinProject(ctx, tx, p.ID, u.Email, u.ID, Owner); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, Owner, p.ID, u.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE projects SET primary_owner_id = ? WHERE id = ?`, u.ID, p.ID); err != nil {
+			return err
+		}
+		p.PrimaryOwnerID = u.ID
+		return audit(ctx, tx, "", "project.owner", "Made %s primary owner of %q from the command line", describe(ctx, tx, u.ID), p.Name)
+	})
+	return p, u, err
+}
+
 // RemoveMember also drops the member's task assignments and subtask ownership.
 func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID string) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {

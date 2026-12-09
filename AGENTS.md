@@ -29,6 +29,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - The first account is always a superadmin.
   - It prompts for the password, or reads it from stdin when piped.
 - `go run ./cmd/fieldline user reset-password <username|email>`.
+- `go run ./cmd/fieldline project set-owner <project> <username|email>` makes
+  someone the primary owner of a project (by id or exact name), adding them as
+  an owner if needed. It is the recovery path when the primary owner leaves.
 - `go run ./cmd/fieldline seed` loads demo data. It is re-runnable and replaces
   only the demo-named projects.
 - `go run ./cmd/fieldline mail test <address>` sends one email to check the
