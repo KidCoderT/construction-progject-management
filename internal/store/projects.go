@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"fieldline/internal/db"
@@ -67,6 +68,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		return nil, err
 	}
 	now := db.Now()
+	var notices []Notice
 	p := &Project{ID: db.NewID(), Name: in.Name, Location: in.Location, Start: in.Start, End: in.End, Stage: cmp.Or(in.Stage, "Planning")}
 	if err := checkProject(p); err != nil {
 		return nil, err
@@ -86,7 +88,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		}
 		var invite *InviteResult
 		if lead != "" {
-			if invite, err = s.setLead(ctx, tx, u.ID, p, lead); err != nil {
+			if invite, notices, err = s.setLead(ctx, tx, u.ID, p, lead); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE projects SET lead = ?, lead_user_id = ? WHERE id = ?`, p.Lead, p.LeadUserID, p.ID); err != nil {
@@ -99,6 +101,9 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		p.Role, p.LeadInvite = Owner, invite
 		return nil
 	})
+	if err == nil {
+		s.emit(notices)
+	}
 	return p, err
 }
 
@@ -109,36 +114,40 @@ func getProject(ctx context.Context, q querier, id string) (*Project, error) {
 
 // setLead makes email the project's lead in p, without saving p. A lead
 // other than the actor becomes a co-owner: at once if they have an account,
-// otherwise when they accept the owner invitation this returns.
-func (s *Store) setLead(ctx context.Context, tx *sql.Tx, actorID string, p *Project, email string) (*InviteResult, error) {
+// otherwise when they accept the owner invitation this returns. A lead with
+// an account is told by notice and email.
+func (s *Store) setLead(ctx context.Context, tx *sql.Tx, actorID string, p *Project, email string) (*InviteResult, []Notice, error) {
 	p.Lead, p.LeadUserID = "", nil
 	if email == "" {
-		return nil, audit(ctx, tx, actorID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
+		return nil, nil, audit(ctx, tx, actorID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
 	}
 	var userID string
 	var invite *InviteResult
+	var notices []Notice
 	err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE email = ?`, email).Scan(&userID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		p.Lead = email
 		invite = &InviteResult{Email: email, Role: Owner, ProjectName: p.Name}
 		if err := s.newInvitation(ctx, tx, actorID, p.ID, invite); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	case err != nil:
-		return nil, err
+		return nil, nil, err
 	default:
 		p.LeadUserID = &userID
 		if userID != actorID {
 			if err := joinProject(ctx, tx, p.ID, email, userID, Owner); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, Owner, p.ID, userID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			notices = append(notices, Notice{UserIDs: []string{userID}, Email: true, Subject: "You're the lead of " + p.Name,
+				Text: fmt.Sprintf("📋 %s made you lead and co-owner of %s\n%s/projects/", displayName(ctx, tx, actorID), p.Name, s.origin)})
 		}
 	}
-	return invite, audit(ctx, tx, actorID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))
+	return invite, notices, audit(ctx, tx, actorID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))
 }
 
 // UpdateProject edits the project's details. Changing the lead makes a
@@ -155,6 +164,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		}
 	}
 	var p *Project
+	var notices []Notice
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
 		role, err := requirePerm(ctx, tx, id, userID, PermProject)
 		if err != nil {
@@ -177,7 +187,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 			if !can(role, PermOwners) {
 				return fail(403, "Only owners can change the project lead")
 			}
-			if invite, err = s.setLead(ctx, tx, userID, p, lead); err != nil {
+			if invite, notices, err = s.setLead(ctx, tx, userID, p, lead); err != nil {
 				return err
 			}
 		}
@@ -195,6 +205,9 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		p.Role, p.LeadInvite = role, invite
 		return nil
 	})
+	if err == nil {
+		s.emit(notices)
+	}
 	return p, err
 }
 

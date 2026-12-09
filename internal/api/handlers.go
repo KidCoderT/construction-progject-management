@@ -182,6 +182,9 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 	if err != nil {
 		return err
 	}
+	if err := s.checkEmail(r.Context(), in.LeadEmail); err != nil {
+		return err
+	}
 	p, err := s.Store.CreateProject(r.Context(), u, in)
 	if err != nil {
 		return err
@@ -192,6 +195,11 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 
 func (s *server) updateProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	return patch(w, r, u, func(ctx context.Context, userID, id string, in store.ProjectPatch) (*store.Project, error) {
+		if in.LeadEmail != nil {
+			if err := s.checkEmail(ctx, *in.LeadEmail); err != nil {
+				return nil, err
+			}
+		}
 		p, err := s.Store.UpdateProject(ctx, userID, id, in)
 		if err == nil {
 			s.mailInvite(u, p.LeadInvite)
@@ -278,6 +286,25 @@ func (s *server) contacts(w http.ResponseWriter, r *http.Request, u *store.User)
 	return writeJSON(w, 200, map[string]any{"contacts": contacts})
 }
 
+// checkEmail refuses an address with no account whose domain can't receive
+// mail. It runs before the store transaction, so a slow DNS answer never holds
+// the writer. An empty address is left to the store.
+func (s *server) checkEmail(ctx context.Context, address string) error {
+	if s.CheckMailDomain == nil || strings.TrimSpace(address) == "" {
+		return nil
+	}
+	known, err := s.Store.HasAccount(ctx, address)
+	if err != nil || known {
+		return err
+	}
+	email := strings.ToLower(strings.TrimSpace(address))
+	domain := email[strings.LastIndex(email, "@")+1:]
+	if s.CheckMailDomain(ctx, domain) != nil {
+		return &store.Error{Status: 400, Msg: domain + " can't receive email. Check the spelling."}
+	}
+	return nil
+}
+
 func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	projectID, err := pathID(r, "id")
 	if err != nil {
@@ -287,18 +314,8 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 	if err != nil {
 		return err
 	}
-	// The lookup runs before the store transaction, so a slow DNS answer never
-	// holds the writer. An existing account needs no check.
-	if s.CheckMailDomain != nil {
-		known, err := s.Store.HasAccount(r.Context(), in.Email)
-		if err != nil {
-			return err
-		}
-		email := strings.ToLower(strings.TrimSpace(in.Email))
-		domain := email[strings.LastIndex(email, "@")+1:]
-		if !known && s.CheckMailDomain(r.Context(), domain) != nil {
-			return &store.Error{Status: 400, Msg: domain + " can't receive email. Check the spelling."}
-		}
+	if err := s.checkEmail(r.Context(), in.Email); err != nil {
+		return err
 	}
 	res, err := s.Store.Invite(r.Context(), u, projectID, in)
 	if err != nil {

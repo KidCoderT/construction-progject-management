@@ -20,6 +20,7 @@ type Project struct {
 	PrimaryOwnerID string  `json:"primaryOwnerId"`
 	LeadUserID     *string `json:"leadUserId"`
 	LeadName       string  `json:"leadName"`
+	LeadEmail      string  `json:"leadEmail"`
 
 	LeadInvite *InviteResult `json:"leadInvite,omitempty"` // set when this change invited the lead
 }
@@ -116,7 +117,8 @@ type Workspace struct {
 
 const (
 	projectCols = `p.id, p.name, p.location, p.lead, p.start_date, p.end_date, p.stage, p.version, p.created_at, p.updated_at, coalesce(p.primary_owner_id, ''),
-		p.lead_user_id, coalesce((SELECT lu.name FROM users lu WHERE lu.id = p.lead_user_id), '')`
+		p.lead_user_id, coalesce((SELECT lu.name FROM users lu WHERE lu.id = p.lead_user_id), ''),
+		coalesce((SELECT lu.email FROM users lu WHERE lu.id = p.lead_user_id), CASE WHEN p.lead LIKE '%@%' THEN p.lead ELSE '' END)`
 	milestoneCols  = `m.id, m.project_id, m.name, m.due, m.planned_due, m.status, m.version, m.created_at, m.updated_at`
 	taskCols       = `t.id, t.project_id, t.milestone_id, t.name, t.owner_label, t.due, t.planned_due, t.status, t.completed_at, t.priority, t.version, t.created_at, t.updated_at`
 	subtaskCols    = `s.id, s.project_id, s.task_id, s.name, s.due, s.owner_assignee_id, s.crew_label, s.status, s.version, s.created_at, s.updated_at`
@@ -126,7 +128,7 @@ const (
 
 func scanProject(r scanner) (*Project, error) {
 	var p Project
-	return &p, r.Scan(&p.ID, &p.Name, &p.Location, &p.Lead, &p.Start, &p.End, &p.Stage, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.PrimaryOwnerID, &p.LeadUserID, &p.LeadName)
+	return &p, r.Scan(&p.ID, &p.Name, &p.Location, &p.Lead, &p.Start, &p.End, &p.Stage, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.PrimaryOwnerID, &p.LeadUserID, &p.LeadName, &p.LeadEmail)
 }
 
 func scanMilestone(r scanner) (*Milestone, error) {

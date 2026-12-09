@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -300,7 +302,14 @@ func TestRoles(t *testing.T) {
 		check(t, str(self, "leadUserId") == primary.ID && str(self, "leadName") == primary.Name && field(self, "leadInvite") == nil, "creator as lead: %v", self)
 
 		lead := newPerson(store.Member)
+		for len(h.notices) > 0 {
+			<-h.notices
+		}
 		withAccount := create(lead.Email)
+		n := <-h.notices
+		check(t, slices.Equal(n.UserIDs, []string{lead.ID}) && n.Email && strings.Contains(n.Text, "made you lead and co-owner of Lead "+lead.Email), "lead notice: %+v", n)
+		check(t, str(withAccount, "leadEmail") == lead.Email, "leadEmail: %v", withAccount)
+		h.expect(400, "POST", "/projects", J{"name": "Typo lead", "start": "2026-01-01", "end": "2026-12-31", "leadEmail": "site@gmail.con"}, primary.cookie)
 		check(t, str(withAccount, "leadUserId") == lead.ID && str(withAccount, "leadName") == lead.Name && str(withAccount, "primaryOwnerId") == primary.ID, "account as lead: %v", withAccount)
 		check(t, roleIn(str(withAccount, "id"), lead.ID) == "owner", "the lead is a co-owner")
 

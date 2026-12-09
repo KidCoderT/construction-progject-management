@@ -136,6 +136,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
   change it. A lead other than the actor becomes a co-owner: at once with an
   account, otherwise through an `owner` invitation (the only kind), whose
   email `projects.lead` holds until it is accepted. Then `lead_user_id` is set.
+  A lead with an account gets a notice and an email. The email goes through
+  the same domain check as invitations.
 - **Password reset.** `POST /auth/password-reset` always answers 204, so it
   never reveals whether an account exists (503 when mail isn't configured).
   Links live in `password_resets` (token SHA-256 only, 1 hour). `setPassword`
