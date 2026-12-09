@@ -377,6 +377,9 @@ func (s *Store) DeleteMilestone(ctx context.Context, userID, id string) error {
 		if linked > 0 {
 			return fail(409, "Reassign tasks before deleting this milestone")
 		}
+		if err := auditDelete(ctx, tx, userID, "milestone", id, m.ProjectID); err != nil {
+			return err
+		}
 		if files, err = deleteAttachmentsOf(ctx, tx, "milestone", id); err != nil {
 			return err
 		}

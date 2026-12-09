@@ -82,9 +82,14 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
     `web/src/admin.js`) returns 404 to members. You manage only accounts ranked
     below you; a superadmin manages everyone but themselves.
-- **Audit log.** Account changes, project create/delete, member role changes
-  and removals, and invitations call `audit()` inside the same transaction.
-  Summaries are written as text at the time, so they survive deletions.
+- **Audit log.** Account changes, project create/delete/archive, member role
+  changes and removals, invitations, note and file deletes and restores, and
+  task, subtask and milestone deletes call `audit()` inside the same
+  transaction. Summaries are written as text at the time, so they survive
+  deletions.
+  - A task, subtask or milestone delete names every file and note lost with
+    it (`auditDelete`). `GET /tasks|subtasks|milestones/{id}/delete-preview`
+    gives the confirm their counts (`{files, notes}`).
 - **Project roles** are membership rows: `owner`, `manager`, `editor` or
   `viewer`.
   - What each role may do lives only in `rolePerms` (`internal/store/store.go`).

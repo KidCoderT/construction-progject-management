@@ -420,6 +420,21 @@ func (s *server) deleteSubtask(w http.ResponseWriter, r *http.Request, u *store.
 	return remove(w, r, u, s.Store.DeleteSubtask)
 }
 
+// deletePreview tells the confirm how many files and notes go with a delete.
+func (s *server) deletePreview(parentType string) userHandler {
+	return func(w http.ResponseWriter, r *http.Request, u *store.User) error {
+		id, err := pathID(r, "id")
+		if err != nil {
+			return err
+		}
+		lost, err := s.Store.DeletePreview(r.Context(), u.ID, parentType, id)
+		if err != nil {
+			return err
+		}
+		return writeJSON(w, 200, lost)
+	}
+}
+
 func (s *server) addNote(parentType string) userHandler {
 	return func(w http.ResponseWriter, r *http.Request, u *store.User) error {
 		id, err := pathID(r, "id")

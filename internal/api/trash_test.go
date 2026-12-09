@@ -148,6 +148,44 @@ func TestTrash(t *testing.T) {
 		h.expect(204, "POST", "/files/"+recent+"/restore", nil, owner.cookie)
 	})
 
+	t.Run("deleting a task, subtask or milestone says and audits what goes with it", func(t *testing.T) {
+		preview := func(path string, w person) any {
+			return h.expect(200, "GET", path+"/delete-preview", nil, w.cookie).body
+		}
+		m := str(h.expect(201, "POST", "/milestones", J{"projectId": f.project, "name": "Roof", "due": "2026-07-01"}, owner.cookie).body, "id")
+		task := str(h.expect(201, "POST", "/tasks", J{"projectId": f.project, "milestoneId": m, "name": "Trusses", "due": "2026-05-01"}, owner.cookie).body, "id")
+		sub := str(h.expect(201, "POST", "/subtasks", J{"taskId": task, "name": "Bracing", "due": "2026-05-01", "ownerAssigneeId": viewer.ID}, owner.cookie).body, "id")
+		f.upload("/tasks/"+task, owner)
+		f.upload("/tasks/"+task, owner)
+		f.upload("/milestones/"+m, owner)
+		h.expect(201, "POST", "/tasks/"+task+"/notes", J{"body": "On the task"}, owner.cookie)
+		h.expect(201, "POST", "/subtasks/"+sub+"/notes", J{"body": "On the subtask"}, owner.cookie)
+		gone := str(h.expect(201, "POST", "/tasks/"+task+"/notes", J{"body": "Already deleted"}, owner.cookie).body, "id")
+		h.expect(204, "DELETE", "/notes/"+gone, nil, owner.cookie)
+
+		h.expect(403, "GET", "/tasks/"+task+"/delete-preview", nil, editor.cookie)
+		h.expect(403, "GET", "/milestones/"+m+"/delete-preview", nil, editor.cookie)
+		h.expect(404, "GET", "/tasks/"+task+"/delete-preview", nil, h.newPerson(store.Member).cookie)
+		lost := preview("/tasks/"+task, owner)
+		check(t, num(lost, "files") == 2 && num(lost, "notes") == 2, "task: %v", lost)
+		lost = preview("/subtasks/"+sub, owner)
+		check(t, num(lost, "files") == 0 && num(lost, "notes") == 1, "subtask: %v", lost)
+		lost = preview("/milestones/"+m, owner)
+		check(t, num(lost, "files") == 1 && num(lost, "notes") == 0, "milestone: %v", lost)
+
+		h.expect(204, "DELETE", "/subtasks/"+sub, nil, owner.cookie)
+		h.expect(409, "DELETE", "/milestones/"+m, nil, owner.cookie)
+		h.expect(204, "DELETE", "/tasks/"+task, nil, owner.cookie)
+		h.expect(204, "DELETE", "/milestones/"+m, nil, owner.cookie)
+		got := h.audits(`action IN ('task.delete', 'subtask.delete', 'milestone.delete')`)
+		check(t, len(got) == 3, "audit: %v", got)
+		check(t, got[0] == `subtask.delete: Deleted subtask "Bracing" in "Trash" with note "On the subtask"`, "subtask: %s", got[0])
+		// Notes made in the same second have no fixed order.
+		check(t, strings.HasPrefix(got[1], `task.delete: Deleted task "Trusses" in "Trash" with file "site.png", file "site.png", note `) &&
+			strings.Contains(got[1], `note "On the task"`) && strings.Contains(got[1], `note "Already deleted" (already deleted)`), "task: %s", got[1])
+		check(t, got[2] == `milestone.delete: Deleted milestone "Roof" in "Trash" with file "site.png"`, "milestone: %s", got[2])
+	})
+
 	t.Run("deleting a task, milestone or project removes deleted files from disk", func(t *testing.T) {
 		task := f.newTask()
 		onTask := f.upload("/tasks/"+task, owner)

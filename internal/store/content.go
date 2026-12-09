@@ -161,6 +161,93 @@ func (s *Store) PurgeDeleted(ctx context.Context, before time.Time) error {
 	return err
 }
 
+// Lost counts the files and notes that a delete takes with it.
+type Lost struct {
+	Files int `json:"files"`
+	Notes int `json:"notes"`
+}
+
+// DeletePreview counts what deleting a task, subtask or milestone takes
+// with it, for the confirm. It needs the permission the delete needs.
+func (s *Store) DeletePreview(ctx context.Context, userID, parentType, id string) (*Lost, error) {
+	var lost *Lost
+	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+		p := parents[parentType]
+		var projectID string
+		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM `+p.table+` WHERE id = ?`, id).Scan(&projectID); err != nil {
+			return notFoundIf(err, p.missing)
+		}
+		perm := PermDelete
+		if parentType == "milestone" {
+			perm = PermMilestones
+		}
+		if _, err := requireRole(ctx, tx, projectID, userID, perm); err != nil {
+			return err
+		}
+		items, err := lostWith(ctx, tx, parentType, id)
+		lost = &Lost{}
+		for _, it := range items {
+			switch {
+			case it.trashed:
+			case it.kind == "file":
+				lost.Files++
+			default:
+				lost.Notes++
+			}
+		}
+		return err
+	})
+	return lost, err
+}
+
+// lostItem is a file or note that goes with a deleted task, subtask or
+// milestone.
+type lostItem struct {
+	kind, name string
+	trashed    bool // already deleted, and restorable until now
+}
+
+// lostWith lists the files and notes that go with a task (with its
+// subtasks' notes), a subtask or a milestone, files first.
+func lostWith(ctx context.Context, q querier, parentType, id string) ([]lostItem, error) {
+	scan := func(kind string) func(scanner) (lostItem, error) {
+		return func(r scanner) (it lostItem, err error) {
+			it.kind = kind
+			return it, r.Scan(&it.name, &it.trashed)
+		}
+	}
+	files, err := list(ctx, q, scan("file"), `SELECT original_name, deleted_at IS NOT NULL FROM attachments WHERE parent_type = ? AND parent_id = ? ORDER BY created_at, id`, parentType, id)
+	if err != nil {
+		return nil, err
+	}
+	notes, err := list(ctx, q, scan("note"), `SELECT body, deleted_at IS NOT NULL FROM notes WHERE (parent_type = ? AND parent_id = ?)
+		OR (? = 'task' AND parent_type = 'subtask' AND parent_id IN (SELECT id FROM subtasks WHERE task_id = ?)) ORDER BY created_at, id`,
+		parentType, id, parentType, id)
+	return append(files, notes...), err
+}
+
+// auditDelete records the delete of a task, subtask or milestone, naming
+// every file and note lost with it. Call it before the rows go.
+func auditDelete(ctx context.Context, tx *sql.Tx, userID, parentType, id, projectID string) error {
+	items, err := lostWith(ctx, tx, parentType, id)
+	if err != nil {
+		return err
+	}
+	var lost []string
+	for _, it := range items {
+		name := fmt.Sprintf("%s %q", it.kind, excerpt(it.name))
+		if it.trashed {
+			name += " (already deleted)"
+		}
+		lost = append(lost, name)
+	}
+	summary := fmt.Sprintf("Deleted %s in %s", parentName(ctx, tx, parentType, id), projectName(ctx, tx, projectID))
+	if len(lost) > 0 {
+		summary += " with " + strings.Join(lost, ", ")
+	}
+	return audit(ctx, tx, userID, parentType+".delete", "%s", summary)
+}
+
 // excerpt shortens a note or file name for an audit summary.
 func excerpt(s string) string {
 	if r := []rune(s); len(r) > 80 {

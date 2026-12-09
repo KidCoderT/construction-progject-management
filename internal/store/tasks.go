@@ -387,6 +387,9 @@ func (s *Store) DeleteTask(ctx context.Context, userID, id string) error {
 		if _, err := requirePerm(ctx, tx, t.ProjectID, userID, PermDelete); err != nil {
 			return err
 		}
+		if err := auditDelete(ctx, tx, userID, "task", id, t.ProjectID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE (parent_type = 'task' AND parent_id = ?)
 			OR (parent_type = 'subtask' AND parent_id IN (SELECT id FROM subtasks WHERE task_id = ?))`, id, id); err != nil {
 			return err
@@ -542,6 +545,9 @@ func (s *Store) DeleteSubtask(ctx context.Context, userID, id string) error {
 			return err
 		}
 		if _, err := requirePerm(ctx, tx, st.ProjectID, userID, PermDelete); err != nil {
+			return err
+		}
+		if err := auditDelete(ctx, tx, userID, "subtask", id, st.ProjectID); err != nil {
 			return err
 		}
 		for _, q := range []string{`DELETE FROM notes WHERE parent_type = 'subtask' AND parent_id = ?`, `DELETE FROM subtasks WHERE id = ?`} {
