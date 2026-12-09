@@ -248,6 +248,9 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 	return t, err
 }
 
+// errStatusOnly answers a viewer who changes more than the status of their own work.
+var errStatusOnly = fail(403, "You can only change the status of your own tasks")
+
 func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch) (*Task, error) {
 	name, err := optText("Task name", in.Name, 1, 200)
 	if err != nil {
@@ -269,8 +272,13 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		if err != nil {
 			return err
 		}
-		if _, err := requirePerm(ctx, tx, cur.ProjectID, userID, PermTasks); err != nil {
+		_, role, err := requireWork(ctx, tx, userID, "task", id)
+		if err != nil {
 			return err
+		}
+		if !can(role, PermTasks) && (in.ProjectID != nil || in.MilestoneID != nil || in.Name != nil || in.Owner != nil || in.Due != nil ||
+			in.Priority != nil || in.AssigneeUserIDs != nil || in.PredecessorTaskIDs != nil) {
+			return errStatusOnly
 		}
 		if in.ProjectID != nil && *in.ProjectID != cur.ProjectID {
 			return invalid("A task cannot move projects")
@@ -482,8 +490,12 @@ func (s *Store) UpdateSubtask(ctx context.Context, userID, id string, in Subtask
 		if err != nil {
 			return err
 		}
-		if _, err := requirePerm(ctx, tx, cur.ProjectID, userID, PermTasks); err != nil {
+		_, role, err := requireWork(ctx, tx, userID, "subtask", id)
+		if err != nil {
 			return err
+		}
+		if !can(role, PermTasks) && (in.Name != nil || in.Due != nil || in.OwnerAssigneeID != nil || in.CrewLabel != nil) {
+			return errStatusOnly
 		}
 		ownerID := cur.OwnerAssigneeID
 		if owner != nil {

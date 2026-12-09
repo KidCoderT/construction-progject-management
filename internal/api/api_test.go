@@ -394,7 +394,7 @@ func TestAPI(t *testing.T) {
 		h.expect(403, "POST", "/subtasks", J{"taskId": assignedID, "name": "Not allowed", "due": "2026-07-01", "ownerAssigneeId": viewerID}, viewerCookie)
 		h.expect(404, "POST", "/subtasks", J{"taskId": assignedID, "name": "Other project", "due": "2026-07-01", "ownerAssigneeId": outsider.ID}, outsiderCookie)
 		h.expect(400, "POST", "/subtasks", J{"taskId": assignedID, "name": "Wrong owner", "due": "2026-07-01", "ownerAssigneeId": outsider.ID}, editorCookie)
-		h.expect(403, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "status": "Done"}, viewerCookie)
+		h.expect(403, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "name": "Renamed by a viewer", "status": "Done"}, viewerCookie)
 		updated := h.expect(200, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "name": "Pour foundation concrete", "due": "2026-04-01", "status": "Done"}, editorCookie).body
 		check(t, num(updated, "version") == num(visible, "version")+1, "subtask version")
 		ws = h.expect(200, "GET", "/workspace", nil, ownerCookie).body
@@ -449,7 +449,8 @@ func TestAPI(t *testing.T) {
 	t.Run("notes and files respect roles and round-trip data", func(t *testing.T) {
 		note := h.expect(201, "POST", "/tasks/"+assignedID+"/notes", J{"body": "Ordered extra rebar"}, editorCookie).body
 		check(t, str(note, "parentType") == "task" && str(note, "parentId") == assignedID && str(note, "body") == "Ordered extra rebar" && str(note, "authorUsername") == "editor1", "note: %v", note)
-		h.expect(403, "POST", "/tasks/"+assignedID+"/notes", J{"body": "not allowed"}, viewerCookie)
+		h.expect(201, "POST", "/tasks/"+assignedID+"/notes", J{"body": "Checked on site"}, viewerCookie)
+		h.expect(403, "POST", "/tasks/"+hiddenID+"/notes", J{"body": "not their task"}, viewerCookie)
 		h.expect(404, "POST", "/tasks/"+assignedID+"/notes", J{"body": "other project"}, outsiderCookie)
 		h.expect(400, "POST", "/tasks/"+assignedID+"/notes", J{"body": "   "}, editorCookie)
 		check(t, find(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "notes", "id", str(note, "id")) != nil, "viewer sees note")
@@ -471,7 +472,7 @@ func TestAPI(t *testing.T) {
 		dl := h.request("GET", "/files/"+fileID, nil, viewerCookie)
 		check(t, dl.status == 200 && dl.header.Get("Content-Type") == "image/png" && dl.body == string(png), "download: %d %v", dl.status, dl.header)
 		check(t, strings.HasPrefix(dl.header.Get("Content-Disposition"), "inline"), "png is inline")
-		check(t, h.upload("/tasks/"+assignedID+"/files", "site-plan.png", png, viewerCookie).status == 403, "viewer upload")
+		check(t, h.upload("/tasks/"+hiddenID+"/files", "site-plan.png", png, viewerCookie).status == 403, "viewer upload to someone else's task")
 		check(t, h.upload("/tasks/"+assignedID+"/files", "archive.zip", []byte{'P', 'K', 3, 4, 1, 2, 3}, editorCookie).status == 400, "zip rejected")
 		check(t, h.upload("/tasks/"+assignedID+"/files", "fake.png", []byte("<html><script>alert(1)</script>"), editorCookie).status == 400, "content decides, not the name")
 		check(t, h.upload("/tasks/"+assignedID+"/files", "big.png", append(slices.Clone(png), make([]byte, 4096)...), editorCookie).status == 413, "too big")

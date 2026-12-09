@@ -158,11 +158,11 @@ func TestTelegram(t *testing.T) {
 	got = Reply(msg("/done strip forms, all stacked", 101, "private"))
 	check(t, got == "✅ Strip forms is done", "/done: %q", got)
 	check(t, strings.Contains(next(303).Text, "Strip forms is done"), "done notice")
-	// A viewer can't edit, so nothing matches and nothing changes.
-	got = Reply(msg("/done Pour slab", 202, "private"))
-	check(t, strings.HasPrefix(got, "No open task you can edit"), "viewer /done: %q", got)
+	// A viewer works only on tasks assigned to them.
+	got = Reply(msg("/done Cure slab", 202, "private"))
+	check(t, strings.HasPrefix(got, "No open task you can edit"), "viewer /done on someone else's task: %q", got)
 	var status string
-	h.db.W.QueryRow(`SELECT status FROM tasks WHERE name = 'Pour slab'`).Scan(&status)
+	h.db.W.QueryRow(`SELECT status FROM tasks WHERE name = 'Cure slab'`).Scan(&status)
 	check(t, status == "Not started", "viewer changed the task: %s", status)
 	quiet()
 
@@ -184,6 +184,10 @@ func TestTelegram(t *testing.T) {
 	file := find(ws, "files", "parentId", backfill)
 	check(t, str(file, "mimeType") == "image/png" && str(file, "originalName") == "telegram-photo.jpg", "photo file: %v", file)
 	check(t, str(find(ws, "notes", "parentId", backfill), "body") == "Backfill, north side compacted", "photo note")
+	photo.Chat.ID, photo.Caption = 202, "Pour slab, forms checked"
+	check(t, Reply(photo) == "📷 Added to Pour slab", "viewer photo on their task")
+	check(t, Reply(msg("/done Pour slab", 202, "private")) == "✅ Pour slab is done", "viewer /done on their task")
+	check(t, strings.Contains(next(101, 303).Text, "Pour slab is done"), "done notice")
 	photo.Caption = ""
 	check(t, strings.Contains(Reply(photo), "caption"), "a photo needs a caption")
 

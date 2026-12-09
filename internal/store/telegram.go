@@ -163,15 +163,16 @@ func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error)
 		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
 }
 
-// MatchTasks finds the open tasks the user may edit that text names, ignoring
+// MatchTasks finds the open tasks the user may work on that text names, ignoring
 // case: the name contains text, or text starts with the name ("/done Pour
 // slab, all good"). Exact names win over partial matches.
 // ponytail: filters every open task the user can edit in Go, which keeps
 // LIKE escaping and Unicode case out of SQL. Move it into SQL if that list
 // gets large.
 func (s *Store) MatchTasks(ctx context.Context, userID, text string) ([]TaskRef, error) {
-	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t")+` AND pm.role IN (`+rolesWith(PermTasks)+`)
-		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
+	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t")+` WHERE t.status <> 'Done' AND (pm.role IN (`+rolesWith(PermTasks)+`)
+		OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = pm.user_id)
+		OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = pm.user_id)) ORDER BY t.due, t.name`, userID)
 	if err != nil {
 		return nil, err
 	}

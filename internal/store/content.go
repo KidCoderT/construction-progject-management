@@ -28,10 +28,7 @@ func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body
 		AuthorUserID: &u.ID, AuthorUsername: &u.Username, CreatedAt: db.Now()}
 	return n, s.db.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
-		if n.ProjectID, err = parentProject(ctx, tx, parentType, parentID); err != nil {
-			return err
-		}
-		if _, err := requirePerm(ctx, tx, n.ProjectID, u.ID, PermTasks); err != nil {
+		if n.ProjectID, _, err = requireWork(ctx, tx, u.ID, parentType, parentID); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -55,21 +52,43 @@ func (s *Store) DeleteNote(ctx context.Context, userID, id string) error {
 	})
 }
 
-var parents = map[string]struct{ table, missing string }{
-	"task":      {"tasks", "Task not found"},
-	"subtask":   {"subtasks", "Subtask not found"},
-	"milestone": {"milestones", "Milestone not found"},
+var parents = map[string]struct{ table, task, missing string }{
+	"task":      {"tasks", "id", "Task not found"},
+	"subtask":   {"subtasks", "task_id", "Subtask not found"},
+	"milestone": {"milestones", "''", "Milestone not found"},
 }
 
-// parentProject resolves the project of a task, subtask or milestone.
-func parentProject(ctx context.Context, q querier, parentType, parentID string) (string, error) {
+// requireWork checks that the user may change the status of a task or
+// subtask, and add notes and files to it or to a milestone. It returns the
+// project and the user's role. Besides everyone with PermTasks, a viewer
+// may work on a task assigned to them or holding a subtask they own, and on
+// a subtask they own or whose task is assigned to them: what they can see.
+func requireWork(ctx context.Context, q querier, userID, parentType, parentID string) (string, Role, error) {
 	p, ok := parents[parentType]
 	if !ok {
-		return "", invalid("Unknown parent type")
+		return "", "", invalid("Unknown parent type")
 	}
-	var projectID string
-	err := q.QueryRowContext(ctx, `SELECT project_id FROM `+p.table+` WHERE id = ?`, parentID).Scan(&projectID)
-	return projectID, notFoundIf(err, p.missing)
+	var projectID, taskID string
+	err := q.QueryRowContext(ctx, `SELECT project_id, `+p.task+` FROM `+p.table+` WHERE id = ?`, parentID).Scan(&projectID, &taskID)
+	if err != nil {
+		return "", "", notFoundIf(err, p.missing)
+	}
+	role, err := projectRole(ctx, q, projectID, userID)
+	if err != nil || can(role, PermTasks) {
+		return projectID, role, err
+	}
+	subtaskID := ""
+	if parentType == "subtask" {
+		subtaskID = parentID
+	}
+	var mine bool
+	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM task_assignments WHERE task_id = ? AND user_id = ?)
+		OR EXISTS (SELECT 1 FROM subtasks WHERE task_id = ? AND owner_assignee_id = ? AND (? = '' OR id = ?))`,
+		taskID, userID, taskID, userID, subtaskID, subtaskID).Scan(&mine)
+	if err == nil && !mine {
+		err = errForbidden
+	}
+	return projectID, role, err
 }
 
 // --- attachments ------------------------------------------------------------------
@@ -78,10 +97,7 @@ func parentProject(ctx context.Context, q querier, parentType, parentID string) 
 // file to the task or milestone, and returns its project.
 func (s *Store) UploadTarget(ctx context.Context, userID, parentType, parentID string) (projectID string, err error) {
 	err = s.db.Read(ctx, func(tx *sql.Tx) error {
-		if projectID, err = parentProject(ctx, tx, parentType, parentID); err != nil {
-			return err
-		}
-		_, err = requirePerm(ctx, tx, projectID, userID, PermTasks)
+		projectID, _, err = requireWork(ctx, tx, userID, parentType, parentID)
 		return err
 	})
 	return projectID, err
@@ -175,10 +191,7 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment)
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
 		// Re-check inside the write: the parent or the grant may have gone
 		// while the upload streamed.
-		if _, err := parentProject(ctx, tx, a.ParentType, a.ParentID); err != nil {
-			return err
-		}
-		if _, err := requirePerm(ctx, tx, a.ProjectID, userID, PermTasks); err != nil {
+		if _, _, err := requireWork(ctx, tx, userID, a.ParentType, a.ParentID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, uploaded_user_id, created_at)

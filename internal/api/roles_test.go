@@ -69,6 +69,11 @@ func TestRoles(t *testing.T) {
 		return str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "Walls", "due": "2026-05-01",
 			"assigneeUserIds": []string{viewer.ID}}, primary.cookie).body, "id")
 	}
+	othersTask := func() string {
+		return str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "Roof", "due": "2026-05-01",
+			"assigneeUserIds": []string{other.ID}}, primary.cookie).body, "id")
+	}
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0}
 	subtask := func() string {
 		return str(h.expect(201, "POST", "/subtasks", J{"taskId": task(), "name": "Studs", "due": "2026-05-01", "ownerAssigneeId": viewer.ID}, primary.cookie).body, "id")
 	}
@@ -121,6 +126,27 @@ func TestRoles(t *testing.T) {
 		{"edit a subtask", func(w person) resp {
 			return h.request("PATCH", "/subtasks/"+subtask(), J{"version": 1, "name": "Renamed"}, w.cookie)
 		}, [5]int{200, 200, 200, 200, 403}},
+		{"update the status of their task", func(w person) resp {
+			return h.request("PATCH", "/tasks/"+task(), J{"version": 1, "status": "In progress"}, w.cookie)
+		}, [5]int{200, 200, 200, 200, 200}},
+		{"update the status of their subtask", func(w person) resp {
+			return h.request("PATCH", "/subtasks/"+subtask(), J{"version": 1, "status": "Done"}, w.cookie)
+		}, [5]int{200, 200, 200, 200, 200}},
+		{"add a note to their task", func(w person) resp {
+			return h.request("POST", "/tasks/"+task()+"/notes", J{"body": "Checked"}, w.cookie)
+		}, [5]int{201, 201, 201, 201, 201}},
+		{"add a note to their subtask", func(w person) resp {
+			return h.request("POST", "/subtasks/"+subtask()+"/notes", J{"body": "Checked"}, w.cookie)
+		}, [5]int{201, 201, 201, 201, 201}},
+		{"add a photo to their task", func(w person) resp { return h.upload("/tasks/"+task()+"/files", "site.png", png, w.cookie) }, [5]int{201, 201, 201, 201, 201}},
+		{"update the status of someone else's task", func(w person) resp {
+			return h.request("PATCH", "/tasks/"+othersTask(), J{"version": 1, "status": "In progress"}, w.cookie)
+		}, [5]int{200, 200, 200, 200, 403}},
+		{"add a note to someone else's task", func(w person) resp {
+			return h.request("POST", "/tasks/"+othersTask()+"/notes", J{"body": "Checked"}, w.cookie)
+		}, [5]int{201, 201, 201, 201, 403}},
+		{"add a photo to someone else's task", func(w person) resp { return h.upload("/tasks/"+othersTask()+"/files", "site.png", png, w.cookie) }, [5]int{201, 201, 201, 201, 403}},
+		{"add a file to a milestone", func(w person) resp { return h.upload("/milestones/"+m+"/files", "plan.png", png, w.cookie) }, [5]int{201, 201, 201, 201, 403}},
 		{"delete their own note", func(w person) resp { return h.request("DELETE", "/notes/"+note(w.ID), nil, w.cookie) }, [5]int{204, 204, 204, 204, 204}},
 		{"delete their own file", func(w person) resp { return h.request("DELETE", "/files/"+file(w.ID), nil, w.cookie) }, [5]int{204, 204, 204, 204, 204}},
 		{"delete someone else's note", func(w person) resp { return h.request("DELETE", "/notes/"+note(other.ID), nil, w.cookie) }, [5]int{204, 204, 204, 403, 403}},
@@ -178,6 +204,25 @@ func TestRoles(t *testing.T) {
 	}
 
 	outsider := newPerson(store.Member)
+	t.Run("a viewer changes only the status of their own work", func(t *testing.T) {
+		id := task()
+		h.expect(403, "PATCH", "/tasks/"+id, J{"version": 1, "status": "Done", "due": "2026-05-02"}, viewer.cookie)
+		h.expect(403, "PATCH", "/tasks/"+id, J{"version": 1, "assigneeUserIds": []string{}}, viewer.cookie)
+		done := h.expect(200, "PATCH", "/tasks/"+id, J{"version": 1, "status": "Done"}, viewer.cookie).body
+		check(t, str(done, "completedAt") != "", "a viewer completes their task: %v", done)
+
+		// Owning one subtask of a task opens the task and that subtask, not its siblings.
+		parent := othersTask()
+		mine := str(h.expect(201, "POST", "/subtasks", J{"taskId": parent, "name": "Mine", "due": "2026-05-01", "ownerAssigneeId": viewer.ID}, primary.cookie).body, "id")
+		sibling := str(h.expect(201, "POST", "/subtasks", J{"taskId": parent, "name": "Theirs", "due": "2026-05-01", "ownerAssigneeId": other.ID}, primary.cookie).body, "id")
+		h.expect(200, "PATCH", "/subtasks/"+mine, J{"version": 1, "status": "Done"}, viewer.cookie)
+		h.expect(403, "PATCH", "/subtasks/"+mine, J{"version": 2, "crewLabel": "Mine now"}, viewer.cookie)
+		h.expect(403, "PATCH", "/subtasks/"+sibling, J{"version": 1, "status": "Done"}, viewer.cookie)
+		h.expect(403, "POST", "/subtasks/"+sibling+"/notes", J{"body": "Not mine"}, viewer.cookie)
+		h.expect(201, "POST", "/tasks/"+parent+"/notes", J{"body": "Mine is done"}, viewer.cookie)
+		h.expect(404, "PATCH", "/tasks/"+parent, J{"version": 1, "status": "Done"}, outsider.cookie)
+	})
+
 	t.Run("non-members get 404", func(t *testing.T) {
 		h.expect(404, "PATCH", "/projects/"+p, J{"version": version(), "name": "Mine"}, outsider.cookie)
 		h.expect(404, "POST", "/projects/"+p+"/primary-owner", J{"userId": outsider.ID}, outsider.cookie)

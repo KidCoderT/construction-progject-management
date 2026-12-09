@@ -95,6 +95,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     remove the primary owner; they hand the title to a co-owner
     (`POST /projects/{id}/primary-owner`). Only the primary owner changes
     co-owners, and a co-owner may step down or leave (`memberChange`).
+  - A viewer works on a task assigned to them or holding a subtask they own,
+    and on their subtasks: status, notes and files, in the app and in
+    Telegram (`requireWork`). Any other field is **403**.
   - Never use the free-text `owner`, `crew` or `lead` fields for access.
 - **Optimistic concurrency.** Mutations run `WHERE id = ? AND version = ?`, and
   a conflict returns **409**.
