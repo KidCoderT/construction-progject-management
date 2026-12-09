@@ -208,10 +208,6 @@ func (s *server) updateProject(w http.ResponseWriter, r *http.Request, u *store.
 	})
 }
 
-func (s *server) deleteProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	return remove(w, r, u, s.Store.DeleteProject)
-}
-
 func (s *server) archiveProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	return remove(w, r, u, s.Store.ArchiveProject)
 }

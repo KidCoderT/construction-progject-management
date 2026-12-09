@@ -66,7 +66,7 @@ const (
 	PermMilestones Perm = "milestones" // create, edit and delete milestones
 	PermProject    Perm = "project"    // edit project details
 	PermMembers    Perm = "members"    // invite; change and remove editors and viewers
-	PermOwners     Perm = "owners"     // make managers and owners; change managers; delete the project
+	PermOwners     Perm = "owners"     // make managers and owners; change managers
 	PermArchive    Perm = "archive"    // archive and unarchive the project
 )
 

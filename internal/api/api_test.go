@@ -598,15 +598,6 @@ func TestAPI(t *testing.T) {
 		h.expect(204, "POST", "/auth/sign-out", nil, cookie)
 		h.expect(401, "GET", "/workspace", nil, cookie)
 	})
-
-	t.Run("deleting a project removes its files", func(t *testing.T) {
-		up := h.upload("/milestones/"+milestoneB+"/files", "b.png", []byte{137, 80, 78, 71, 13, 10, 26, 10}, ownerCookie)
-		check(t, up.status == 201, "upload")
-		path := h.store.FilePath(str(up.body, "id"))
-		h.expect(204, "DELETE", "/projects/"+pB, nil, ownerCookie)
-		_, err := os.Stat(path)
-		check(t, os.IsNotExist(err), "file removed from disk")
-	})
 }
 
 func TestContacts(t *testing.T) {

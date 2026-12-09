@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"runtime/debug"
 	"strconv"
@@ -111,6 +112,10 @@ func (s *server) systemStatus(w http.ResponseWriter, r *http.Request, u *store.U
 		UptimeSeconds int64  `json:"uptimeSeconds"`
 		*store.Status
 	}{version, int64(time.Since(started).Seconds()), st})
+}
+
+func (s *server) systemDeleteProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, func(ctx context.Context, _, id string) error { return s.Store.DeleteProject(ctx, u, id) })
 }
 
 func (s *server) systemSetOwner(w http.ResponseWriter, r *http.Request, u *store.User) error {

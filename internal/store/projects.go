@@ -108,6 +108,13 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 	return p, err
 }
 
+// archivedAt is when the project was archived, or "" while it isn't.
+func archivedAt(ctx context.Context, q querier, projectID string) (string, error) {
+	var at string
+	err := q.QueryRowContext(ctx, `SELECT coalesce(archived_at, '') FROM projects WHERE id = ?`, projectID).Scan(&at)
+	return at, notFoundIf(err, "Project not found")
+}
+
 func getProject(ctx context.Context, q querier, id string) (*Project, error) {
 	p, err := scanProject(q.QueryRowContext(ctx, `SELECT `+projectCols+` FROM projects p WHERE p.id = ?`, id))
 	return p, notFoundIf(err, "Project not found")
@@ -213,17 +220,25 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 	return p, err
 }
 
-func (s *Store) DeleteProject(ctx context.Context, userID, id string) error {
+// DeleteProject deletes an archived project and everything in it. Only a
+// superadmin may, member or not; owners archive instead.
+func (s *Store) DeleteProject(ctx context.Context, actor *User, id string) error {
+	if err := requireSuperadmin(actor); err != nil {
+		return err
+	}
 	var files []string
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requirePerm(ctx, tx, id, userID, PermOwners); err != nil {
+		at, err := archivedAt(ctx, tx, id)
+		if err != nil {
 			return err
 		}
-		var err error
+		if at == "" {
+			return fail(409, "Archive the project before deleting it")
+		}
 		if files, err = list(ctx, tx, scanString, `SELECT id FROM attachments WHERE project_id = ?`, id); err != nil {
 			return err
 		}
-		if err := audit(ctx, tx, userID, id, "project.delete", "Deleted project %s", projectName(ctx, tx, id)); err != nil {
+		if err := audit(ctx, tx, actor.ID, id, "project.delete", "Deleted project %s", projectName(ctx, tx, id)); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, id) // cascades to everything in the project

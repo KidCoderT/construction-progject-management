@@ -90,6 +90,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     for superadmins only; everyone else gets 404 on every `/system/*` route.
     The System portal also has `GET /system/status`, `GET /system/audit`
     (everything) and owner recovery.
+  - Owners archive projects; only a superadmin deletes one, and only once it
+    is archived (`DELETE /system/projects/{id}`, 409 otherwise).
     Nobody changes their own account there. Admins manage people per
     project, through the People routes.
 - **Audit log.** Account changes, project create/delete/archive, member role

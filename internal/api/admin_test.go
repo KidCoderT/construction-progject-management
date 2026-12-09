@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -241,5 +242,42 @@ func TestSystem(t *testing.T) {
 	t.Run("the full audit log", func(t *testing.T) {
 		entries := list(h.expect(200, "GET", "/system/audit", nil, root).body, "entries")
 		check(t, entries[len(entries)-1].(J)["projectId"] == nil && str(entries[0], "projectId") == p, "account and project entries: %v", entries)
+	})
+}
+
+func TestDeleteProject(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	for _, u := range []store.NewUser{
+		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
+		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password, Role: store.Admin},
+	} {
+		if _, err := h.store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, ann := h.signIn("root"), h.signIn("ann")
+	p := str(h.expect(201, "POST", "/projects", J{"name": "Depot", "start": "2026-01-01", "end": "2026-12-31"}, ann).body, "id")
+
+	t.Run("owners can't delete a project", func(t *testing.T) {
+		h.expect(404, "DELETE", "/projects/"+p, nil, ann)
+		h.expect(404, "DELETE", "/system/projects/"+p, nil, ann)
+	})
+
+	t.Run("a superadmin deletes only an archived project, with its files", func(t *testing.T) {
+		milestone := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, ann).body, "id")
+		up := h.upload("/milestones/"+milestone+"/files", "b.png", []byte{137, 80, 78, 71, 13, 10, 26, 10}, ann)
+		check(t, up.status == 201, "upload")
+		path := h.store.FilePath(str(up.body, "id"))
+
+		h.expect(409, "DELETE", "/system/projects/"+p, nil, root)
+		h.expect(204, "POST", "/projects/"+p+"/archive", nil, ann)
+		h.expect(404, "DELETE", "/system/projects/nowhere", nil, root)
+		h.expect(204, "DELETE", "/system/projects/"+p, nil, root) // root isn't a member
+		_, err := os.Stat(path)
+		check(t, os.IsNotExist(err), "file removed from disk")
+		check(t, find(h.expect(200, "GET", "/workspace", nil, ann).body, "projects", "id", p) == nil, "project gone")
+		e := list(h.expect(200, "GET", "/system/audit?limit=1", nil, root).body, "entries")[0]
+		check(t, str(e, "action") == "project.delete" && str(e, "projectId") == p && str(e, "actor") == "Root", "audited: %v", e)
 	})
 }

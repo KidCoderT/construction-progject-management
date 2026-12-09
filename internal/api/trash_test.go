@@ -201,7 +201,8 @@ func TestTrash(t *testing.T) {
 
 		onProject := f.upload("/milestones/"+f.milestone, owner)
 		h.expect(204, "DELETE", "/files/"+onProject, nil, owner.cookie)
-		h.expect(204, "DELETE", "/projects/"+f.project, nil, owner.cookie)
+		h.expect(204, "POST", "/projects/"+f.project+"/archive", nil, owner.cookie)
+		h.expect(204, "DELETE", "/system/projects/"+f.project, nil, h.newPerson(store.Superadmin).cookie)
 		check(t, !onDisk(h, onProject), "project delete removes its deleted file")
 	})
 }
