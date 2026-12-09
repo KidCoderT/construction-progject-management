@@ -238,7 +238,7 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	mailer := mail.New(cfg.gmailAccount, cfg.appPassword)
 	st.OnNotice(api.Notices(st, mailer, deliver))
 	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(),
-		Mailer: mailer, TelegramBot: botName, IPHeader: cfg.ipHeader})
+		Mailer: mailer, TelegramBot: botName, IPHeader: cfg.ipHeader, CheckMailDomain: checkMailDomain})
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.host, cfg.port),
 		Handler:           handler,
@@ -259,6 +259,39 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdown)
+}
+
+var errNoMail = errors.New("domain can't receive mail")
+
+func checkMailDomain(ctx context.Context, domain string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if !receivesMail(ctx, domain, net.DefaultResolver.LookupMX, net.DefaultResolver.LookupHost) {
+		return errNoMail
+	}
+	return nil
+}
+
+// receivesMail is false only when DNS says so: a null MX record (host "."),
+// or no MX and no address records. A failed lookup counts as true, so an
+// outage never blocks an invite.
+func receivesMail(ctx context.Context, domain string,
+	lookupMX func(context.Context, string) ([]*net.MX, error),
+	lookupHost func(context.Context, string) ([]string, error)) bool {
+	mx, err := lookupMX(ctx, domain)
+	if len(mx) > 0 {
+		return len(mx) > 1 || mx[0].Host != "."
+	}
+	if err != nil && !dnsNotFound(err) {
+		return true
+	}
+	hosts, err := lookupHost(ctx, domain)
+	return len(hosts) > 0 || err != nil && !dnsNotFound(err)
+}
+
+func dnsNotFound(err error) bool {
+	var e *net.DNSError
+	return errors.As(err, &e) && e.IsNotFound
 }
 
 // startOpsAlerts sends error logs to the developer's Telegram chat, plus a

@@ -61,6 +61,20 @@ func normalizeEmail(s string) (string, error) {
 	return s, nil
 }
 
+// HasAccount reports whether email belongs to an account. An invalid address
+// is a 400.
+func (s *Store) HasAccount(ctx context.Context, email string) (bool, error) {
+	email, err := normalizeEmail(email)
+	if err != nil {
+		return false, err
+	}
+	err = s.db.R.QueryRowContext(ctx, `SELECT 1 FROM users WHERE email = ?`, email).Scan(new(int))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 type NewUser struct {
 	Email    string
 	Username string

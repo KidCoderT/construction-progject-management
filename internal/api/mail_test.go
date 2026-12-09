@@ -53,6 +53,35 @@ func TestInvitationEmail(t *testing.T) {
 	}
 }
 
+func TestInviteMailDomain(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	for _, u := range []store.NewUser{
+		{Email: "raj@example.test", Username: "raj", Name: "Raj", Password: password, Role: store.Admin},
+		{Email: "typo@gmail.con", Username: "typo", Name: "Typo", Password: password},
+	} {
+		if _, err := h.store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raj := h.signIn("raj")
+	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
+
+	r := h.expect(400, "POST", "/projects/"+projectID+"/invitations", J{"email": " New@Gmail.con ", "role": "editor"}, raj).body
+	check(t, str(r, "message") == "gmail.con can't receive email. Check the spelling.", "message: %v", r)
+	check(t, len(h.domains) == 1 && <-h.domains == "gmail.con", "gmail.con not checked")
+	members := h.expect(200, "GET", "/projects/"+projectID+"/members", nil, raj).body
+	check(t, len(field(members, "invitations").([]any)) == 0, "a refused invite was stored: %v", members)
+
+	// An existing account on that domain joins without a lookup.
+	added := h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "typo@gmail.con", "role": "viewer"}, raj).body
+	check(t, added.(J)["added"] == true, "existing account not added: %v", added)
+	check(t, len(h.domains) == 0, "looked up the domain of an existing account")
+
+	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "new@example.test", "role": "editor"}, raj)
+	check(t, len(h.domains) == 1 && <-h.domains == "example.test", "example.test not checked")
+}
+
 func TestPasswordReset(t *testing.T) {
 	h := newHarness(t)
 	if _, err := h.store.CreateUser(context.Background(), store.NewUser{Email: "maya@example.test", Username: "maya", Name: "Maya", Password: password}); err != nil {

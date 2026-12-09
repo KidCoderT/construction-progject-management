@@ -119,7 +119,10 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - **Invitations.** Managers and owners add people by email, optionally with a
   name. Only owners invite managers; nobody invites an owner.
   - An existing account joins immediately (`added: true`).
-  - Otherwise the inviter gets a one-time link.
+  - Otherwise the inviter gets a one-time link, unless the domain can't receive
+    mail (null MX, or no MX and no address records): that's a 400. The DNS
+    check (`api.Options.CheckMailDomain`, 2 s) runs before the transaction, and
+    a failed lookup lets the invite through.
   - Accepting the link creates the account (name, username, password), signs
     the person in, and accepts **all** open invitations for that email in one
     transaction.

@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -39,6 +40,7 @@ type harness struct {
 	store   *store.Store
 	mail    chan mail.Message // emails the server sent
 	notices chan store.Notice // notices the store emitted, as Telegram gets them
+	domains chan string       // email domains the invite handler checked
 }
 
 // fakeMailer records messages instead of sending them.
@@ -84,10 +86,23 @@ func newHarness(t *testing.T) *harness {
 		default:
 		}
 	}))
-	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent), TelegramBot: "fieldline_test_bot"})
+	domains := make(chan string, 16)
+	// gmail.con is the one domain that can't receive mail.
+	checkDomain := func(_ context.Context, domain string) error {
+		select {
+		case domains <- domain:
+		default:
+		}
+		if domain == "gmail.con" {
+			return errors.New("no mail")
+		}
+		return nil
+	}
+	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent),
+		TelegramBot: "fieldline_test_bot", CheckMailDomain: checkDomain})
 	srv.Start()
 	t.Cleanup(srv.Close)
-	return &harness{t: t, origin: origin, db: d, store: st, mail: sent, notices: notices}
+	return &harness{t: t, origin: origin, db: d, store: st, mail: sent, notices: notices, domains: domains}
 }
 
 func (h *harness) request(method, path string, body any, cookie string) resp {

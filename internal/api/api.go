@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -34,6 +35,9 @@ type Options struct {
 	// IPHeader names a header the hosting proxy sets to the client IP, e.g.
 	// X-Real-IP on Railway. Set it only behind a proxy that overwrites it.
 	IPHeader string
+	// CheckMailDomain fails when an invited email's domain can't receive
+	// mail. Nil skips the check.
+	CheckMailDomain func(ctx context.Context, domain string) error
 }
 
 // Mailer sends an email. Implemented by *mail.Mailer; nil disables sending.

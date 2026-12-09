@@ -279,6 +279,19 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 	if err != nil {
 		return err
 	}
+	// The lookup runs before the store transaction, so a slow DNS answer never
+	// holds the writer. An existing account needs no check.
+	if s.CheckMailDomain != nil {
+		known, err := s.Store.HasAccount(r.Context(), in.Email)
+		if err != nil {
+			return err
+		}
+		email := strings.ToLower(strings.TrimSpace(in.Email))
+		domain := email[strings.LastIndex(email, "@")+1:]
+		if !known && s.CheckMailDomain(r.Context(), domain) != nil {
+			return &store.Error{Status: 400, Msg: domain + " can't receive email. Check the spelling."}
+		}
+	}
 	res, err := s.Store.Invite(r.Context(), u, projectID, in)
 	if err != nil {
 		return err
