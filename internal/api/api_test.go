@@ -38,7 +38,7 @@ type harness struct {
 	db      *db.DB
 	store   *store.Store
 	mail    chan mail.Message // invitation emails the server sent
-	notices chan store.Notice // Telegram notices the store emitted
+	notices chan store.Notice // notices the store emitted
 }
 
 // fakeMailer records messages instead of sending them.

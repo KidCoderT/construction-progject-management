@@ -43,12 +43,13 @@ func TestTelegram(t *testing.T) {
 		m.Text, m.Chat.ID, m.Chat.Type = text, chat, kind
 		return m
 	}
-	next := func(want ...int64) store.Notice {
+	next := func(want ...string) store.Notice {
 		t.Helper()
 		select {
 		case n := <-h.notices:
-			slices.Sort(n.ChatIDs)
-			check(t, slices.Equal(n.ChatIDs, want), "notice to %v, want %v: %q", n.ChatIDs, want, n.Text)
+			slices.Sort(n.UserIDs)
+			slices.Sort(want)
+			check(t, slices.Equal(n.UserIDs, want), "notice to %v, want %v: %q", n.UserIDs, want, n.Text)
 			return n
 		default:
 			t.Fatalf("no notice, want one to %v", want)
@@ -59,7 +60,7 @@ func TestTelegram(t *testing.T) {
 		t.Helper()
 		select {
 		case n := <-h.notices:
-			t.Fatalf("unexpected notice to %v: %q", n.ChatIDs, n.Text)
+			t.Fatalf("unexpected notice to %v: %q", n.UserIDs, n.Text)
 		default:
 		}
 	}
@@ -83,25 +84,25 @@ func TestTelegram(t *testing.T) {
 	// The actor (raj, chat 303) is never told about their own change.
 	taskID := str(task, "id")
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, raj).body
-	n := next(101)
+	n := next(ids["eddie"])
 	check(t, strings.Contains(n.Text, "Pour footings is done") && strings.Contains(n.Text, "Tower B") && strings.Contains(n.Text, "Raj"), "text: %q", n.Text)
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done", "name": "Pour footings"}, raj).body
 	quiet() // still Done: no repeat
 
 	// Assigning tells only the newly assigned.
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "In progress", "assigneeUserIds": []string{ids["vee"]}}, raj).body
-	check(t, strings.Contains(next(202).Text, "Raj assigned you to Pour footings"), "assignment notice")
+	check(t, strings.Contains(next(ids["vee"]).Text, "Raj assigned you to Pour footings"), "assignment notice")
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "assigneeUserIds": []string{ids["vee"], ids["eddie"]}}, raj).body
-	next(101)
+	next(ids["eddie"])
 	// Now assigned, the viewer hears about Done too.
 	h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, ed)
-	next(202, 303)
+	next(ids["vee"], ids["raj"])
 
 	// Milestones go to owners and editors.
 	var version int // task edits re-sync the milestone deadline and bump its version
 	h.db.W.QueryRow(`SELECT version FROM milestones WHERE id = ?`, str(milestone, "id")).Scan(&version)
 	h.expect(200, "PATCH", "/milestones/"+str(milestone, "id"), J{"version": version, "status": "Complete"}, raj)
-	check(t, strings.Contains(next(101).Text, "Milestone complete: Foundation"), "milestone notice")
+	check(t, strings.Contains(next(ids["eddie"]).Text, "Milestone complete: Foundation"), "milestone notice")
 
 	// Finishing the last blocker tells the waiting task's assignees, except the actor.
 	newTask := func(name string, assignees []string, preds ...string) string {
@@ -110,19 +111,19 @@ func TestTelegram(t *testing.T) {
 	}
 	rebar, forms := newTask("Tie rebar", []string{}), newTask("Set formwork", []string{})
 	newTask("Pour slab", []string{ids["raj"], ids["eddie"], ids["vee"]}, rebar, forms)
-	next(101, 202) // assigned
+	next(ids["eddie"], ids["vee"]) // assigned
 	h.expect(200, "PATCH", "/tasks/"+rebar, J{"version": 1, "status": "Done"}, raj)
-	next(101)
+	next(ids["eddie"])
 	quiet() // formwork still open
 	h.expect(200, "PATCH", "/tasks/"+forms, J{"version": 1, "status": "Done"}, ed)
-	next(303)
-	n = next(202, 303)
+	next(ids["raj"])
+	n = next(ids["vee"], ids["raj"])
 	check(t, n.Text == "🔓 Set formwork is done, so Pour slab can start\nTower B\n"+h.origin+"/projects/", "unblocked: %q", n.Text)
 
 	// Reminders: once a day from 08:00, each linked assignee gets their open
 	// tasks due tomorrow.
 	newTask("Strip forms", []string{ids["eddie"]})
-	next(101)
+	next(ids["eddie"])
 	var reminders []store.Notice
 	remind := func(at time.Time) {
 		t.Helper()
@@ -134,9 +135,13 @@ func TestTelegram(t *testing.T) {
 	remind(morning)
 	check(t, len(reminders) == 0, "nothing before 08:00: %v", reminders)
 	remind(morning.Add(time.Minute))
-	slices.SortFunc(reminders, func(a, b store.Notice) int { return int(a.ChatIDs[0] - b.ChatIDs[0]) })
-	check(t, len(reminders) == 3 && reminders[0].ChatIDs[0] == 101 && reminders[1].ChatIDs[0] == 202 && reminders[2].ChatIDs[0] == 303, "reminders: %v", reminders)
-	check(t, reminders[0].Text == "⏰ Due tomorrow\n• Pour slab (Tower B)\n• Strip forms (Tower B)", "ed's reminder: %q", reminders[0].Text)
+	to := map[string]string{}
+	for _, n := range reminders {
+		check(t, len(n.UserIDs) == 1, "reminder to %v", n.UserIDs)
+		to[n.UserIDs[0]] = n.Text
+	}
+	check(t, len(reminders) == 3 && len(to) == 3 && to[ids["raj"]] != "" && to[ids["vee"]] != "", "reminders: %v", reminders)
+	check(t, to[ids["eddie"]] == "⏰ Due tomorrow\n• Pour slab (Tower B)\n• Strip forms (Tower B)", "ed's reminder: %q", to[ids["eddie"]])
 	remind(morning.Add(3 * time.Hour))
 	check(t, len(reminders) == 3, "sent twice in a day")
 
@@ -145,7 +150,7 @@ func TestTelegram(t *testing.T) {
 	for name, due := range map[string]string{"Backfill": day(0), "Cure slab": day(3)} {
 		h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": name, "due": due,
 			"assigneeUserIds": []string{ids["eddie"]}}, raj)
-		next(101)
+		next(ids["eddie"])
 	}
 	later, _ := time.Parse(time.DateOnly, day(3))
 	got := Reply(msg("/today", 101, "private"))
@@ -157,7 +162,7 @@ func TestTelegram(t *testing.T) {
 	check(t, got == "Several tasks match. Send a more exact name:\n• Pour slab (Tower B)\n• Cure slab (Tower B)", "ambiguous: %q", got)
 	got = Reply(msg("/done strip forms, all stacked", 101, "private"))
 	check(t, got == "✅ Strip forms is done", "/done: %q", got)
-	check(t, strings.Contains(next(303).Text, "Strip forms is done"), "done notice")
+	check(t, strings.Contains(next(ids["raj"]).Text, "Strip forms is done"), "done notice")
 	// A viewer works only on tasks assigned to them.
 	got = Reply(msg("/done Cure slab", 202, "private"))
 	check(t, strings.HasPrefix(got, "No open task you can edit"), "viewer /done on someone else's task: %q", got)
@@ -187,7 +192,7 @@ func TestTelegram(t *testing.T) {
 	photo.Chat.ID, photo.Caption = 202, "Pour slab, forms checked"
 	check(t, Reply(photo) == "📷 Added to Pour slab", "viewer photo on their task")
 	check(t, Reply(msg("/done Pour slab", 202, "private")) == "✅ Pour slab is done", "viewer /done on their task")
-	check(t, strings.Contains(next(101, 303).Text, "Pour slab is done"), "done notice")
+	check(t, strings.Contains(next(ids["eddie"], ids["raj"]).Text, "Pour slab is done"), "done notice")
 	photo.Caption = ""
 	check(t, strings.Contains(Reply(photo), "caption"), "a photo needs a caption")
 
@@ -196,4 +201,10 @@ func TestTelegram(t *testing.T) {
 	check(t, h.expect(200, "GET", "/telegram", nil, vee).body.(J)["connected"] == false, "vee unlinked")
 	h.expect(204, "DELETE", "/telegram", nil, ed)
 	check(t, h.expect(200, "GET", "/telegram", nil, ed).body.(J)["connected"] == false, "ed unlinked")
+
+	// Notices don't depend on a linked chat; the bot looks the chats up.
+	chats, err := h.store.TelegramChats(ctx, []string{ids["eddie"], ids["vee"], ids["raj"]})
+	check(t, err == nil && slices.Equal(chats, []int64{303}), "chats: %v, %v", chats, err)
+	newTask("Seal deck", []string{ids["vee"]})
+	next(ids["vee"])
 }

@@ -185,17 +185,16 @@ func failed(err error) string {
 	return "Something went wrong. Try again in a minute."
 }
 
-// ServeClient starts the client bot: store notices are delivered from now on,
-// and messages and the morning reminders are handled in the background until
-// ctx ends.
+// ServeClient starts the client bot: messages and the morning reminders are
+// handled in the background until ctx ends. Store notices reach it through
+// Deliver.
 func ServeClient(ctx context.Context, b *Bot, c *Client) {
 	st := c.Store
-	st.OnNotice(func(n store.Notice) { go deliver(b, st, n) })
 	go func() {
 		tick := time.NewTicker(15 * time.Minute)
 		defer tick.Stop()
 		for {
-			if err := SendReminders(ctx, st, time.Now(), func(n store.Notice) { deliver(b, st, n) }); err != nil {
+			if err := SendReminders(ctx, st, time.Now(), func(n store.Notice) { Deliver(b, st, n) }); err != nil {
 				slog.Error("telegram reminders failed", "err", err)
 			}
 			select {
@@ -247,14 +246,18 @@ func SendReminders(ctx context.Context, st *store.Store, now time.Time, send fun
 	return err
 }
 
-// deliver sends one notice to each chat, best effort. A chat that blocked the
-// bot is unlinked.
+// Deliver sends a notice to its users' linked chats, best effort. A chat that
+// blocked the bot is unlinked.
 // ponytail: fire-and-forget like email; a lost message on restart is
 // accepted. Add an outbox table if delivery must survive restarts.
-func deliver(b *Bot, st *store.Store, n store.Notice) {
+func Deliver(b *Bot, st *store.Store, n store.Notice) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	for _, chat := range n.ChatIDs {
+	chats, err := st.TelegramChats(ctx, n.UserIDs)
+	if err != nil {
+		slog.Error("telegram notice failed", "err", err)
+	}
+	for _, chat := range chats {
 		err := b.Send(ctx, chat, n.Text)
 		switch {
 		case Blocked(err):

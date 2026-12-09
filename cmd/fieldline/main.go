@@ -224,15 +224,21 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	stopAlerts := startOpsAlerts(ctx, cfg, st)
 	defer stopAlerts()
 	var botName string
+	var bot *telegram.Bot
 	if cfg.telegramToken != "" {
-		bot := &telegram.Bot{Token: cfg.telegramToken}
-		if name, err := bot.Username(ctx); err != nil {
+		b := &telegram.Bot{Token: cfg.telegramToken}
+		if name, err := b.Username(ctx); err != nil {
 			slog.Error("Telegram client bot disabled: check TELEGRAM_BOT_TOKEN", "err", err)
 		} else {
-			botName = name
+			botName, bot = name, b
 			telegram.ServeClient(ctx, bot, &telegram.Client{Store: st, MaxBytes: cfg.filesMaxBytes, Download: bot.Download})
 		}
 	}
+	st.OnNotice(func(n store.Notice) {
+		if bot != nil {
+			go telegram.Deliver(bot, st, n)
+		}
+	})
 	handler := api.New(api.Options{Store: st, Origin: cfg.origin, FilesMaxBytes: cfg.filesMaxBytes, Web: web.FS(),
 		Mailer: mail.New(cfg.gmailAccount, cfg.appPassword), TelegramBot: botName, IPHeader: cfg.ipHeader})
 	srv := &http.Server{

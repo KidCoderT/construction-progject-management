@@ -16,10 +16,10 @@ import (
 
 const telegramCodeLifetime = 10 * time.Minute
 
-// Notice is a Telegram message for linked chats. It is worked out inside the
-// transaction that caused it and handed to OnNotice after the commit.
+// Notice is a message for some users. Who gets it is worked out inside the
+// transaction that caused it; it is handed to OnNotice after the commit.
 type Notice struct {
-	ChatIDs []int64
+	UserIDs []string
 	Text    string
 }
 
@@ -32,14 +32,32 @@ func (s *Store) emit(notices []Notice) {
 		return
 	}
 	for _, n := range notices {
-		if len(n.ChatIDs) > 0 {
+		if len(n.UserIDs) > 0 {
 			s.onNotice(n)
 		}
 	}
 }
 
-func chatIDs(ctx context.Context, q querier, query string, args ...any) ([]int64, error) {
-	return list(ctx, q, func(r scanner) (id int64, err error) { return id, r.Scan(&id) }, query, args...)
+func userIDs(ctx context.Context, q querier, query string, args ...any) ([]string, error) {
+	return list(ctx, q, scanString, query, args...)
+}
+
+// TelegramChats returns the chats linked to the users' enabled accounts.
+func (s *Store) TelegramChats(ctx context.Context, userIDs []string) ([]int64, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
+	return list(ctx, s.db.R, func(r scanner) (id int64, err error) { return id, r.Scan(&id) },
+		`SELECT l.chat_id FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
+		WHERE l.user_id IN (?`+strings.Repeat(", ?", len(userIDs)-1)+`)`, anys(userIDs)...)
+}
+
+func anys(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
 }
 
 func displayName(ctx context.Context, q querier, userID string) string {
@@ -55,18 +73,18 @@ func taskContext(ctx context.Context, q querier, taskID string) (task, project, 
 	return
 }
 
-// taskDoneNotice goes to every linked member except the actor. Viewers hear
+// taskDoneNotice goes to every member except the actor. Viewers hear
 // only about tasks assigned to them, because that is all they can see.
 func (s *Store) taskDoneNotice(ctx context.Context, q querier, actorID, projectID, taskID string) (Notice, error) {
-	ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM project_memberships m JOIN telegram_links l ON l.user_id = m.user_id
+	ids, err := userIDs(ctx, q, `SELECT m.user_id FROM project_memberships m
 		WHERE m.project_id = ? AND m.user_id <> ? AND (m.role IN (`+rolesWith(PermTasks)+`)
 		  OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = ? AND a.user_id = m.user_id))`, projectID, actorID, taskID)
 	task, project, milestone := taskContext(ctx, q, taskID)
-	return Notice{ChatIDs: ids, Text: fmt.Sprintf("✅ %s is done\n%s · %s\nMarked by %s\n%s/projects/",
+	return Notice{UserIDs: ids, Text: fmt.Sprintf("✅ %s is done\n%s · %s\nMarked by %s\n%s/projects/",
 		task, project, milestone, displayName(ctx, q, actorID), s.origin)}, err
 }
 
-// unblockedNotices go to the linked assignees, except the actor, of each open
+// unblockedNotices go to the assignees, except the actor, of each open
 // task whose last unfinished predecessor is doneID. Run it after the update.
 func (s *Store) unblockedNotices(ctx context.Context, q querier, actorID, doneID string) ([]Notice, error) {
 	next, err := list(ctx, q, scanPair, `SELECT t.id, t.name FROM task_dependencies d JOIN tasks t ON t.id = d.task_id
@@ -78,19 +96,18 @@ func (s *Store) unblockedNotices(ctx context.Context, q querier, actorID, doneID
 	done, project, _ := taskContext(ctx, q, doneID)
 	var notices []Notice
 	for _, t := range next {
-		ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM task_assignments a JOIN telegram_links l ON l.user_id = a.user_id
-			WHERE a.task_id = ? AND a.user_id <> ?`, t[0], actorID)
+		ids, err := userIDs(ctx, q, `SELECT user_id FROM task_assignments WHERE task_id = ? AND user_id <> ?`, t[0], actorID)
 		if err != nil {
 			return nil, err
 		}
-		notices = append(notices, Notice{ChatIDs: ids, Text: fmt.Sprintf("🔓 %s is done, so %s can start\n%s\n%s/projects/", done, t[1], project, s.origin)})
+		notices = append(notices, Notice{UserIDs: ids, Text: fmt.Sprintf("🔓 %s is done, so %s can start\n%s\n%s/projects/", done, t[1], project, s.origin)})
 	}
 	return notices, nil
 }
 
 // assignedNotice tells newly assigned people, except the actor.
 func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID string, before, after []string) (Notice, error) {
-	var added []any
+	var added []string
 	for _, id := range after {
 		if id != actorID && !slices.Contains(before, id) {
 			added = append(added, id)
@@ -99,37 +116,35 @@ func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID s
 	if len(added) == 0 {
 		return Notice{}, nil
 	}
-	ids, err := chatIDs(ctx, q, `SELECT chat_id FROM telegram_links WHERE user_id IN (?`+strings.Repeat(", ?", len(added)-1)+`)`, added...)
 	task, project, milestone := taskContext(ctx, q, taskID)
-	return Notice{ChatIDs: ids, Text: fmt.Sprintf("📋 %s assigned you to %s\n%s · %s\n%s/projects/",
-		displayName(ctx, q, actorID), task, project, milestone, s.origin)}, err
+	return Notice{UserIDs: added, Text: fmt.Sprintf("📋 %s assigned you to %s\n%s · %s\n%s/projects/",
+		displayName(ctx, q, actorID), task, project, milestone, s.origin)}, nil
 }
 
-// milestoneDoneNotice goes to linked owners and editors except the actor.
+// milestoneDoneNotice goes to owners and editors except the actor.
 func (s *Store) milestoneDoneNotice(ctx context.Context, q querier, actorID string, m *Milestone) (Notice, error) {
-	ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM project_memberships pm JOIN telegram_links l ON l.user_id = pm.user_id
-		WHERE pm.project_id = ? AND pm.user_id <> ? AND pm.role IN (`+rolesWith(PermTasks)+`)`, m.ProjectID, actorID)
+	ids, err := userIDs(ctx, q, `SELECT user_id FROM project_memberships
+		WHERE project_id = ? AND user_id <> ? AND role IN (`+rolesWith(PermTasks)+`)`, m.ProjectID, actorID)
 	var project string
 	q.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, m.ProjectID).Scan(&project)
-	return Notice{ChatIDs: ids, Text: fmt.Sprintf("🏁 Milestone complete: %s\n%s\nMarked by %s\n%s/projects/",
+	return Notice{UserIDs: ids, Text: fmt.Sprintf("🏁 Milestone complete: %s\n%s\nMarked by %s\n%s/projects/",
 		m.Name, project, displayName(ctx, q, actorID), s.origin)}, err
 }
 
-// DueReminders gives each linked chat one notice listing its user's open
-// tasks due on day (YYYY-MM-DD). Chats with nothing due get none.
+// DueReminders gives each user with a linked chat one notice listing their
+// open tasks due on day (YYYY-MM-DD). Users with nothing due get none.
 func (s *Store) DueReminders(ctx context.Context, day string) ([]Notice, error) {
 	type row struct {
-		chat          int64
-		task, project string
+		user, task, project string
 	}
-	rows, err := list(ctx, s.db.R, func(r scanner) (x row, err error) { return x, r.Scan(&x.chat, &x.task, &x.project) },
-		`SELECT l.chat_id, t.name, p.name FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
+	rows, err := list(ctx, s.db.R, func(r scanner) (x row, err error) { return x, r.Scan(&x.user, &x.task, &x.project) },
+		`SELECT l.user_id, t.name, p.name FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
 		JOIN task_assignments a ON a.user_id = l.user_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
-		WHERE t.due = ? AND t.status <> 'Done' ORDER BY l.chat_id, p.name, t.name`, day)
+		WHERE t.due = ? AND t.status <> 'Done' ORDER BY l.user_id, p.name, t.name`, day)
 	var notices []Notice
 	for _, x := range rows {
-		if len(notices) == 0 || notices[len(notices)-1].ChatIDs[0] != x.chat {
-			notices = append(notices, Notice{ChatIDs: []int64{x.chat}, Text: "⏰ Due tomorrow"})
+		if len(notices) == 0 || notices[len(notices)-1].UserIDs[0] != x.user {
+			notices = append(notices, Notice{UserIDs: []string{x.user}, Text: "⏰ Due tomorrow"})
 		}
 		notices[len(notices)-1].Text += fmt.Sprintf("\n• %s (%s)", x.task, x.project)
 	}
