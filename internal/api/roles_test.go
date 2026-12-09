@@ -202,6 +202,17 @@ func TestRoles(t *testing.T) {
 		{"remove a co-owner", func(w person) resp { return remove(join(store.Owner), w) }, [5]int{204, 403, 403, 403, 403}},
 		{"demote the primary owner", func(w person) resp { return setRole(primary, "manager", w) }, [5]int{409, 409, 409, 403, 403}},
 		{"remove the primary owner", func(w person) resp { return remove(primary, w) }, [5]int{409, 409, 409, 403, 403}},
+		{"archive the project", func(w person) resp {
+			r := h.request("POST", "/projects/"+p+"/archive", nil, w.cookie)
+			h.expect(204, "POST", "/projects/"+p+"/unarchive", nil, primary.cookie)
+			return r
+		}, [5]int{204, 204, 403, 403, 403}},
+		{"unarchive the project", func(w person) resp {
+			h.expect(204, "POST", "/projects/"+p+"/archive", nil, primary.cookie)
+			r := h.request("POST", "/projects/"+p+"/unarchive", nil, w.cookie)
+			h.expect(204, "POST", "/projects/"+p+"/unarchive", nil, primary.cookie)
+			return r
+		}, [5]int{204, 204, 403, 403, 403}},
 		{"hand over the primary title", func(w person) resp {
 			return h.request("POST", "/projects/"+p+"/primary-owner", J{"userId": join(store.Owner).ID}, w.cookie)
 		}, [5]int{skip, 403, 403, 403, 403}}, // the primary owner's handover is below
@@ -249,7 +260,7 @@ func TestRoles(t *testing.T) {
 	})
 
 	t.Run("each project lists what the caller's role allows", func(t *testing.T) {
-		all := []string{"tasks", "delete", "milestones", "project", "members", "owners"}
+		all := []string{"tasks", "delete", "milestones", "project", "members", "owners", "archive"}
 		want := [][]string{all, all, all[:5], {"tasks"}, {}}
 		for i, w := range everyone {
 			project := find(h.expect(200, "GET", "/workspace", nil, w.cookie).body, "projects", "id", p)

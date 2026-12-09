@@ -88,10 +88,10 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - **Project roles** are membership rows: `owner`, `manager`, `editor` or
   `viewer`.
   - What each role may do lives only in `rolePerms` (`internal/store/store.go`).
-    Store methods call `requirePerm`, and SQL role lists come from `rolesWith`.
-    Each project the API returns carries the caller's `permissions` from
-    `rolePerms`; the UI checks those (`can(projectId, perm)`), never role
-    names.
+    Store methods call `requirePerm` for changes and `requireRole` for reads,
+    and SQL role lists come from `rolesWith`. Each project the API returns
+    carries the caller's `permissions` from `rolePerms`; the UI checks those
+    (`can(projectId, perm)`), never role names.
   - Every store method re-checks membership.
   - Non-members get **404**; a member without the permission gets **403**.
   - `projects.primary_owner_id` is one of the owners. Nobody can demote or
@@ -104,6 +104,15 @@ The browser only talks to the same-origin server under `/projects/api/`.
     and on their subtasks: status, notes and files, in the app and in
     Telegram (`requireWork`). Any other field is **403**.
   - Never use the free-text `owner`, `crew` or `lead` fields for access.
+- **Archived projects** (`projects.archived_at`) are read-only. Owners archive
+  and unarchive (`PermArchive`, `POST /projects/{id}/archive|unarchive`).
+  - `requirePerm` answers every change with **409** "Project is archived";
+    writes that skip it (`requireWork`, `requireAuthorOr`, `SetPrimaryOwner`)
+    call `requireActive`. Reads and unarchiving use `requireRole`.
+  - `GET /workspace` leaves archived projects out unless `?archived=1`
+    (`memberOf`). Reminders, `/today` and `/done` leave them out too.
+  - Accepting an invitation skips archived projects; their invitations stay
+    open.
 - **Optimistic concurrency.** Mutations run `WHERE id = ? AND version = ?`, and
   a conflict returns **409**.
 - **Completion stamp.** `tasks.completed_at` is set only on the transition into

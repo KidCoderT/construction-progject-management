@@ -67,13 +67,14 @@ const (
 	PermProject    Perm = "project"    // edit project details
 	PermMembers    Perm = "members"    // invite; change and remove editors and viewers
 	PermOwners     Perm = "owners"     // make managers and owners; change managers; delete the project
+	PermArchive    Perm = "archive"    // archive and unarchive the project
 )
 
 // rolePerms is the only place that says what each project role may do.
 // Changing a co-owner or the primary owner isn't a role permission; see
 // memberChange.
 var rolePerms = map[Role][]Perm{
-	Owner:   {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers, PermOwners},
+	Owner:   {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers, PermOwners, PermArchive},
 	Manager: {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers},
 	Editor:  {PermTasks},
 	Viewer:  {},
@@ -110,7 +111,8 @@ func projectRole(ctx context.Context, q querier, projectID, userID string) (Role
 	return role, err
 }
 
-func requirePerm(ctx context.Context, q querier, projectID, userID string, perm Perm) (Role, error) {
+// requireRole checks that the user's role has perm, for reads.
+func requireRole(ctx context.Context, q querier, projectID, userID string, perm Perm) (Role, error) {
 	role, err := projectRole(ctx, q, projectID, userID)
 	if err != nil {
 		return "", err
@@ -119,6 +121,26 @@ func requirePerm(ctx context.Context, q querier, projectID, userID string, perm 
 		return "", errForbidden
 	}
 	return role, nil
+}
+
+// requirePerm is requireRole for changes, which an archived project refuses.
+func requirePerm(ctx context.Context, q querier, projectID, userID string, perm Perm) (Role, error) {
+	role, err := requireRole(ctx, q, projectID, userID, perm)
+	if err != nil {
+		return "", err
+	}
+	return role, requireActive(ctx, q, projectID)
+}
+
+// requireActive refuses changes to an archived project. Every write that
+// doesn't go through requirePerm calls it itself.
+func requireActive(ctx context.Context, q querier, projectID string) error {
+	var archived bool
+	err := q.QueryRowContext(ctx, `SELECT archived_at IS NOT NULL FROM projects WHERE id = ?`, projectID).Scan(&archived)
+	if err == nil && archived {
+		return fail(409, "Project is archived")
+	}
+	return notFoundIf(err, "Project not found")
 }
 
 var errForbidden = fail(403, "You do not have permission for this action")
@@ -166,9 +188,15 @@ func scanString(r scanner) (s string, err error) { return s, r.Scan(&s) }
 
 func scanPair(r scanner) (p [2]string, err error) { return p, r.Scan(&p[0], &p[1]) }
 
-// memberOf restricts a query to projects the user belongs to; bind the user id.
-func memberOf(alias string) string {
-	return " JOIN project_memberships pm ON pm.project_id = " + alias + ".project_id AND pm.user_id = ?"
+// memberOf restricts a query to projects the user belongs to, by the
+// project id column, leaving out archived projects unless withArchived.
+// Bind the user id.
+func memberOf(projectID string, withArchived bool) string {
+	join := " JOIN project_memberships pm ON pm.project_id = " + projectID + " AND pm.user_id = ?"
+	if !withArchived {
+		join += " JOIN projects ap ON ap.id = pm.project_id AND ap.archived_at IS NULL"
+	}
+	return join
 }
 
 // changed reports whether an UPDATE/DELETE touched a row.

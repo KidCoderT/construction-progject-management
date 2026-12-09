@@ -170,7 +170,7 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 // --- workspace and projects ---------------------------------------------------
 
 func (s *server) workspace(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	ws, err := s.Store.Workspace(r.Context(), u.ID)
+	ws, err := s.Store.Workspace(r.Context(), u.ID, r.URL.Query().Get("archived") == "1")
 	if err != nil {
 		return err
 	}
@@ -210,6 +210,14 @@ func (s *server) updateProject(w http.ResponseWriter, r *http.Request, u *store.
 
 func (s *server) deleteProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	return remove(w, r, u, s.Store.DeleteProject)
+}
+
+func (s *server) archiveProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.ArchiveProject)
+}
+
+func (s *server) unarchiveProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, s.Store.UnarchiveProject)
 }
 
 func (s *server) listMembers(w http.ResponseWriter, r *http.Request, u *store.User) error {

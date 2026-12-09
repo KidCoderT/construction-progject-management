@@ -19,6 +19,7 @@ type Project struct {
 	Role           Role    `json:"role"`
 	Permissions    []Perm  `json:"permissions"`
 	PrimaryOwnerID string  `json:"primaryOwnerId"`
+	ArchivedAt     *string `json:"archivedAt"`
 	LeadUserID     *string `json:"leadUserId"`
 	LeadName       string  `json:"leadName"`
 	LeadEmail      string  `json:"leadEmail"`
@@ -32,10 +33,11 @@ func (p *Project) as(role Role) { p.Role, p.Permissions = role, rolePerms[role] 
 
 // viewerProject is all a viewer sees of a project.
 type viewerProject struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Role        Role   `json:"role"`
-	Permissions []Perm `json:"permissions"`
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	Role        Role    `json:"role"`
+	Permissions []Perm  `json:"permissions"`
+	ArchivedAt  *string `json:"archivedAt"`
 }
 
 type Milestone struct {
@@ -122,7 +124,7 @@ type Workspace struct {
 }
 
 const (
-	projectCols = `p.id, p.name, p.location, p.lead, p.start_date, p.end_date, p.stage, p.version, p.created_at, p.updated_at, coalesce(p.primary_owner_id, ''),
+	projectCols = `p.id, p.name, p.location, p.lead, p.start_date, p.end_date, p.stage, p.version, p.created_at, p.updated_at, coalesce(p.primary_owner_id, ''), p.archived_at,
 		p.lead_user_id, coalesce((SELECT lu.name FROM users lu WHERE lu.id = p.lead_user_id), ''),
 		coalesce((SELECT lu.email FROM users lu WHERE lu.id = p.lead_user_id), CASE WHEN p.lead LIKE '%@%' THEN p.lead ELSE '' END)`
 	milestoneCols  = `m.id, m.project_id, m.name, m.due, m.planned_due, m.status, m.version, m.created_at, m.updated_at`
@@ -134,7 +136,7 @@ const (
 
 func scanProject(r scanner) (*Project, error) {
 	var p Project
-	return &p, r.Scan(&p.ID, &p.Name, &p.Location, &p.Lead, &p.Start, &p.End, &p.Stage, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.PrimaryOwnerID, &p.LeadUserID, &p.LeadName, &p.LeadEmail)
+	return &p, r.Scan(&p.ID, &p.Name, &p.Location, &p.Lead, &p.Start, &p.End, &p.Stage, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.PrimaryOwnerID, &p.ArchivedAt, &p.LeadUserID, &p.LeadName, &p.LeadEmail)
 }
 
 func scanMilestone(r scanner) (*Milestone, error) {
@@ -175,13 +177,13 @@ func set(list []string) map[string]bool {
 // Everyone else sees the whole project. Viewers see every milestone, the
 // project name, and only the tasks assigned to them or that contain a
 // subtask they own. Of milestone files they see those on milestones holding
-// such a task.
-func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error) {
+// such a task. Archived projects are left out unless withArchived.
+func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool) (*Workspace, error) {
 	ws := &Workspace{}
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
 		roles := map[string]Role{}
 		var err error
-		ws.Memberships, err = list(ctx, tx, func(r scanner) (m Membership, err error) { return m, r.Scan(&m.ProjectID, &m.Role) }, `SELECT project_id, role FROM project_memberships WHERE user_id = ? ORDER BY created_at, project_id`, userID)
+		ws.Memberships, err = list(ctx, tx, func(r scanner) (m Membership, err error) { return m, r.Scan(&m.ProjectID, &m.Role) }, `SELECT p.id, pm.role FROM projects p`+memberOf("p.id", withArchived)+` ORDER BY pm.created_at, p.id`, userID)
 		if err != nil {
 			return err
 		}
@@ -190,7 +192,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		}
 		isViewer := func(projectID string) bool { return !can(roles[projectID], PermTasks) }
 
-		projects, err := list(ctx, tx, scanProject, `SELECT `+projectCols+` FROM projects p JOIN project_memberships pm ON pm.project_id = p.id AND pm.user_id = ? ORDER BY pm.created_at, p.id`, userID)
+		projects, err := list(ctx, tx, scanProject, `SELECT `+projectCols+` FROM projects p`+memberOf("p.id", withArchived)+` ORDER BY pm.created_at, p.id`, userID)
 		if err != nil {
 			return err
 		}
@@ -198,7 +200,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		for _, p := range projects {
 			p.as(roles[p.ID])
 			if isViewer(p.ID) {
-				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, Name: p.Name, Role: p.Role, Permissions: p.Permissions})
+				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, Name: p.Name, Role: p.Role, Permissions: p.Permissions, ArchivedAt: p.ArchivedAt})
 			} else {
 				ws.Projects = append(ws.Projects, p)
 			}
@@ -215,7 +217,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		}
 		directSet, ownedSet := set(direct), set(owned)
 
-		allTasks, err := list(ctx, tx, scanTask, `SELECT `+taskCols+` FROM tasks t`+memberOf("t")+` ORDER BY t.created_at, t.id`, userID)
+		allTasks, err := list(ctx, tx, scanTask, `SELECT `+taskCols+` FROM tasks t`+memberOf("t.project_id", withArchived)+` ORDER BY t.created_at, t.id`, userID)
 		if err != nil {
 			return err
 		}
@@ -235,11 +237,11 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			ws.Tasks = append(ws.Tasks, t)
 		}
 
-		assignments, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.user_id FROM task_assignments a`+memberOf("a")+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.user_id`, userID)
+		assignments, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.user_id FROM task_assignments a`+memberOf("a.project_id", withArchived)+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.user_id`, userID)
 		if err != nil {
 			return err
 		}
-		pending, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.email FROM pending_task_assignments a`+memberOf("a")+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.email`, userID)
+		pending, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.email FROM pending_task_assignments a`+memberOf("a.project_id", withArchived)+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.email`, userID)
 		if err != nil {
 			return err
 		}
@@ -253,7 +255,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			}
 		}
 
-		deps, err := list(ctx, tx, scanPair, `SELECT d.task_id, d.predecessor_task_id FROM task_dependencies d`+memberOf("d")+` ORDER BY d.created_at, d.predecessor_task_id`, userID)
+		deps, err := list(ctx, tx, scanPair, `SELECT d.task_id, d.predecessor_task_id FROM task_dependencies d`+memberOf("d.project_id", withArchived)+` ORDER BY d.created_at, d.predecessor_task_id`, userID)
 		if err != nil {
 			return err
 		}
@@ -269,13 +271,13 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			}
 		}
 
-		milestones, err := list(ctx, tx, scanMilestone, `SELECT `+milestoneCols+` FROM milestones m`+memberOf("m")+` ORDER BY m.due, m.id`, userID)
+		milestones, err := list(ctx, tx, scanMilestone, `SELECT `+milestoneCols+` FROM milestones m`+memberOf("m.project_id", withArchived)+` ORDER BY m.due, m.id`, userID)
 		if err != nil {
 			return err
 		}
 		ws.Milestones = milestones
 
-		subtasks, err := list(ctx, tx, scanSubtask, `SELECT `+subtaskCols+` FROM subtasks s`+memberOf("s")+` ORDER BY s.created_at, s.id`, userID)
+		subtasks, err := list(ctx, tx, scanSubtask, `SELECT `+subtaskCols+` FROM subtasks s`+memberOf("s.project_id", withArchived)+` ORDER BY s.created_at, s.id`, userID)
 		if err != nil {
 			return err
 		}
@@ -292,7 +294,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			ws.Subtasks = append(ws.Subtasks, st)
 		}
 
-		notes, err := list(ctx, tx, scanNote, `SELECT `+noteCols+` FROM notes n LEFT JOIN users u ON u.id = n.author_user_id`+memberOf("n")+` WHERE n.deleted_at IS NULL ORDER BY n.created_at, n.id`, userID)
+		notes, err := list(ctx, tx, scanNote, `SELECT `+noteCols+` FROM notes n LEFT JOIN users u ON u.id = n.author_user_id`+memberOf("n.project_id", withArchived)+` WHERE n.deleted_at IS NULL ORDER BY n.created_at, n.id`, userID)
 		if err != nil {
 			return err
 		}
@@ -303,7 +305,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			}
 		}
 
-		files, err := list(ctx, tx, scanAttachment, `SELECT `+attachmentCols+` FROM attachments a`+memberOf("a")+` WHERE a.deleted_at IS NULL ORDER BY a.created_at, a.id`, userID)
+		files, err := list(ctx, tx, scanAttachment, `SELECT `+attachmentCols+` FROM attachments a`+memberOf("a.project_id", withArchived)+` WHERE a.deleted_at IS NULL ORDER BY a.created_at, a.id`, userID)
 		if err != nil {
 			return err
 		}

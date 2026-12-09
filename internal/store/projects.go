@@ -235,6 +235,32 @@ func (s *Store) DeleteProject(ctx context.Context, userID, id string) error {
 	return err
 }
 
+// ArchiveProject makes a project read-only, for owners.
+func (s *Store) ArchiveProject(ctx context.Context, userID, id string) error {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := requirePerm(ctx, tx, id, userID, PermArchive); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE projects SET archived_at = ? WHERE id = ?`, db.Now(), id); err != nil {
+			return err
+		}
+		return audit(ctx, tx, userID, "project.archive", "Archived project %s", projectName(ctx, tx, id))
+	})
+}
+
+// UnarchiveProject is the one change an archived project accepts, from owners.
+func (s *Store) UnarchiveProject(ctx context.Context, userID, id string) error {
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := requireRole(ctx, tx, id, userID, PermArchive); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE projects SET archived_at = NULL WHERE id = ?`, id); err != nil {
+			return err
+		}
+		return audit(ctx, tx, userID, "project.unarchive", "Unarchived project %s", projectName(ctx, tx, id))
+	})
+}
+
 // --- milestones -----------------------------------------------------------------
 
 type MilestoneInput struct {
@@ -389,7 +415,7 @@ type Members struct {
 func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Members, error) {
 	out := &Members{}
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
-		role, err := requirePerm(ctx, tx, projectID, userID, PermTasks)
+		role, err := requireRole(ctx, tx, projectID, userID, PermTasks)
 		if err != nil {
 			return err
 		}
@@ -480,6 +506,9 @@ func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID s
 func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID string) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := projectRole(ctx, tx, projectID, userID); err != nil {
+			return err
+		}
+		if err := requireActive(ctx, tx, projectID); err != nil {
 			return err
 		}
 		primary, err := primaryOwner(ctx, tx, projectID)

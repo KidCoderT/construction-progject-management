@@ -11,17 +11,17 @@ import (
 	"fieldline/internal/store"
 )
 
-// trashFixture is a project with an editor and a viewer, and a task
+// fixture is a project with an editor and a viewer, and a task
 // assigned to the viewer.
-type trashFixture struct {
+type fixture struct {
 	h                        *harness
 	owner, editor, viewer    person
 	project, milestone, task string
 }
 
-func newTrashFixture(t *testing.T) *trashFixture {
+func newFixture(t *testing.T) *fixture {
 	h := newHarness(t)
-	f := &trashFixture{h: h, owner: h.newPerson(store.Admin), editor: h.newPerson(store.Member), viewer: h.newPerson(store.Member)}
+	f := &fixture{h: h, owner: h.newPerson(store.Admin), editor: h.newPerson(store.Member), viewer: h.newPerson(store.Member)}
 	f.project = str(h.expect(201, "POST", "/projects", J{"name": "Trash", "start": "2026-01-01", "end": "2026-12-31"}, f.owner.cookie).body, "id")
 	for _, w := range []struct {
 		person
@@ -36,7 +36,7 @@ func newTrashFixture(t *testing.T) *trashFixture {
 	return f
 }
 
-func (f *trashFixture) newTask() string {
+func (f *fixture) newTask() string {
 	return str(f.h.expect(201, "POST", "/tasks", J{"projectId": f.project, "milestoneId": f.milestone, "name": "Walls", "due": "2026-05-01",
 		"assigneeUserIds": []string{f.viewer.ID}}, f.owner.cookie).body, "id")
 }
@@ -44,7 +44,7 @@ func (f *trashFixture) newTask() string {
 var png = []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0}
 
 // upload adds a photo to a task or milestone ("/tasks/…") and returns its id.
-func (f *trashFixture) upload(parent string, w person) string {
+func (f *fixture) upload(parent string, w person) string {
 	f.h.t.Helper()
 	r := f.h.upload(parent+"/files", "site.png", png, w.cookie)
 	if r.status != 201 {
@@ -81,7 +81,7 @@ func (h *harness) audits(where string) []string {
 }
 
 func TestTrash(t *testing.T) {
-	f := newTrashFixture(t)
+	f := newFixture(t)
 	h, owner, editor, viewer := f.h, f.owner, f.editor, f.viewer
 
 	t.Run("deleted notes and files are hidden from every read until restored", func(t *testing.T) {

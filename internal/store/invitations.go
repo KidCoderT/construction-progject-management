@@ -209,11 +209,13 @@ func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, er
 	return u, err
 }
 
-// acceptOpenInvitations turns every open invitation for u's email into a membership.
+// acceptOpenInvitations turns every open invitation for u's email into a
+// membership. Invitations to archived projects stay open.
 func acceptOpenInvitations(ctx context.Context, tx *sql.Tx, u *User) (int, error) {
 	now := db.Now()
 	open, err := list(ctx, tx, func(r scanner) (inv [3]string, err error) { return inv, r.Scan(&inv[0], &inv[1], &inv[2]) },
-		`SELECT id, project_id, role FROM invitations WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?`, u.Email, now)
+		`SELECT i.id, i.project_id, i.role FROM invitations i JOIN projects p ON p.id = i.project_id AND p.archived_at IS NULL
+		WHERE i.email = ? AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ?`, u.Email, now)
 	if err != nil {
 		return 0, err
 	}

@@ -120,7 +120,7 @@ type Deleted struct {
 func (s *Store) ListDeleted(ctx context.Context, userID, projectID string) ([]Deleted, error) {
 	var out []Deleted
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
-		if _, err := requirePerm(ctx, tx, projectID, userID, PermDelete); err != nil {
+		if _, err := requireRole(ctx, tx, projectID, userID, PermDelete); err != nil {
 			return err
 		}
 		since := db.Time(time.Now().Add(-RestoreWindow))
@@ -198,6 +198,9 @@ func requireWork(ctx context.Context, q querier, userID, parentType, parentID st
 		return "", "", notFoundIf(err, p.missing)
 	}
 	role, err := projectRole(ctx, q, projectID, userID)
+	if err == nil {
+		err = requireActive(ctx, q, projectID)
+	}
 	if err != nil || can(role, PermTasks) {
 		return projectID, role, err
 	}
@@ -393,7 +396,10 @@ func requireAuthorOr(ctx context.Context, q querier, projectID, userID, authorID
 	if err == nil && authorID != userID && !can(role, PermDelete) {
 		return errForbidden
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return requireActive(ctx, q, projectID)
 }
 
 // deleteAttachmentsOf deletes a parent's attachment rows and returns their

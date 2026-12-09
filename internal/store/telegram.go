@@ -188,7 +188,7 @@ func (s *Store) DueReminders(ctx context.Context, day string) ([]Notice, error) 
 	rows, err := list(ctx, s.db.R, func(r scanner) (x row, err error) { return x, r.Scan(&x.user, &x.task, &x.project) },
 		`SELECT l.user_id, t.name, p.name FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
 		JOIN task_assignments a ON a.user_id = l.user_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
-		WHERE t.due = ? AND t.status <> 'Done' ORDER BY l.user_id, p.name, t.name`, day)
+		WHERE t.due = ? AND t.status <> 'Done' AND p.archived_at IS NULL ORDER BY l.user_id, p.name, t.name`, day)
 	var notices []Notice
 	for _, x := range rows {
 		if len(notices) == 0 || notices[len(notices)-1].UserIDs[0] != x.user {
@@ -207,7 +207,8 @@ type TaskRef struct {
 	Version                int
 }
 
-const taskRefFrom = `SELECT t.id, t.name, p.name, t.due, t.version FROM tasks t JOIN projects p ON p.id = t.project_id`
+// taskRefFrom leaves out archived projects.
+const taskRefFrom = `SELECT t.id, t.name, p.name, t.due, t.version FROM tasks t JOIN projects p ON p.id = t.project_id AND p.archived_at IS NULL`
 
 func scanTaskRef(r scanner) (t TaskRef, err error) {
 	return t, r.Scan(&t.ID, &t.Name, &t.Project, &t.Due, &t.Version)
@@ -233,7 +234,7 @@ func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error)
 // LIKE escaping and Unicode case out of SQL. Move it into SQL if that list
 // gets large.
 func (s *Store) MatchTasks(ctx context.Context, userID, text string) ([]TaskRef, error) {
-	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t")+` WHERE t.status <> 'Done' AND (pm.role IN (`+rolesWith(PermTasks)+`)
+	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t.project_id", false)+` WHERE t.status <> 'Done' AND (pm.role IN (`+rolesWith(PermTasks)+`)
 		OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = pm.user_id)
 		OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = pm.user_id)) ORDER BY t.due, t.name`, userID)
 	if err != nil {
