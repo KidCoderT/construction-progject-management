@@ -535,9 +535,17 @@ func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID
 }
 
 // RecoverOwner makes an account the primary owner of a project, named by
-// id or by its exact name, adding them as an owner if needed. It is the
-// command line's way out when the primary owner has left.
-func (s *Store) RecoverOwner(ctx context.Context, project, identifier string) (*Project, *User, error) {
+// id or by its exact name, adding them as an owner if needed. It is the way
+// out when the primary owner has left: a superadmin's, or the command
+// line's when actor is nil.
+func (s *Store) RecoverOwner(ctx context.Context, actor *User, project, identifier string) (*Project, *User, error) {
+	actorID, via := "", " from the command line"
+	if actor != nil {
+		if err := requireSuperadmin(actor); err != nil {
+			return nil, nil, err
+		}
+		actorID, via = actor.ID, ""
+	}
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var p *Project
 	var u *User
@@ -568,7 +576,7 @@ func (s *Store) RecoverOwner(ctx context.Context, project, identifier string) (*
 			return err
 		}
 		p.PrimaryOwnerID = u.ID
-		return audit(ctx, tx, "", p.ID, "project.owner", "Made %s primary owner of %q from the command line", describe(ctx, tx, u.ID), p.Name)
+		return audit(ctx, tx, actorID, p.ID, "project.owner", "Made %s primary owner of %q%s", describe(ctx, tx, u.ID), p.Name, via)
 	})
 	return p, u, err
 }

@@ -181,7 +181,7 @@ func run(args []string) error {
 		}
 		return err
 	case len(args) == 4 && args[0] == "project" && args[1] == "set-owner":
-		p, u, err := st.RecoverOwner(ctx, args[2], args[3])
+		p, u, err := st.RecoverOwner(ctx, nil, args[2], args[3])
 		if err == nil {
 			fmt.Printf("%s is now the primary owner of %q.\n", u.Username, p.Name)
 		}

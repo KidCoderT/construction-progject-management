@@ -190,3 +190,56 @@ func TestAdminScope(t *testing.T) {
 		h.expect(400, "GET", "/admin/audit?before=x", nil, root)
 	})
 }
+
+func TestSystem(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	for _, u := range []store.NewUser{
+		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
+		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password, Role: store.Admin},
+		{Email: "crew@example.test", Username: "crew", Name: "Crew", Password: password},
+	} {
+		if _, err := h.store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, ann, crew := h.signIn("root"), h.signIn("ann"), h.signIn("crew")
+	p := str(h.expect(201, "POST", "/projects", J{"name": "Depot", "start": "2026-01-01", "end": "2026-12-31"}, ann).body, "id")
+	milestone := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, ann).body, "id")
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0}
+	check(t, h.upload("/milestones/"+milestone+"/files", "plan.png", png, ann).status == 201, "upload")
+
+	t.Run("only superadmins see the System routes", func(t *testing.T) {
+		for _, cookie := range []string{ann, crew} {
+			h.expect(404, "GET", "/system/status", nil, cookie)
+			h.expect(404, "GET", "/system/audit", nil, cookie)
+			h.expect(404, "GET", "/system/users", nil, cookie)
+			h.expect(404, "POST", "/system/projects/"+p+"/owner", J{"user": "crew"}, cookie)
+		}
+	})
+
+	t.Run("status", func(t *testing.T) {
+		st := h.expect(200, "GET", "/system/status", nil, root).body
+		check(t, num(st, "accounts") == 3 && num(st, "projects") == 1 && num(st, "files") == 1, "counts: %v", st)
+		check(t, num(st, "filesBytes") == float64(len(png)), "files size: %v", st)
+		check(t, num(st, "databaseBytes") > 0 && num(st, "uptimeSeconds") >= 0, "sizes: %v", st)
+		_, ok := st.(J)["version"]
+		check(t, ok, "version: %v", st)
+	})
+
+	t.Run("a superadmin sets a project's owner", func(t *testing.T) {
+		h.expect(404, "POST", "/system/projects/nowhere/owner", J{"user": "crew"}, root)
+		h.expect(404, "POST", "/system/projects/"+p+"/owner", J{"user": "nobody"}, root)
+		h.expect(204, "POST", "/system/projects/"+p+"/owner", J{"user": "crew@example.test"}, root)
+		project := find(h.expect(200, "GET", "/workspace", nil, crew).body, "projects", "id", p)
+		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") != "", "crew owns the project: %v", project)
+		e := list(h.expect(200, "GET", "/admin/audit?project="+p+"&limit=1", nil, ann).body, "entries")[0]
+		check(t, str(e, "action") == "project.owner" && str(e, "actor") == "Root" && !strings.Contains(str(e, "summary"), "command line"),
+			"the old owner sees who did it: %v", e)
+	})
+
+	t.Run("the full audit log", func(t *testing.T) {
+		entries := list(h.expect(200, "GET", "/system/audit", nil, root).body, "entries")
+		check(t, entries[len(entries)-1].(J)["projectId"] == nil && str(entries[0], "projectId") == p, "account and project entries: %v", entries)
+	})
+}

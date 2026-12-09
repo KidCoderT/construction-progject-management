@@ -406,11 +406,11 @@ func TestRoles(t *testing.T) {
 		h.sql(`DELETE FROM project_memberships WHERE project_id = ? AND user_id = ?`, id, primary.ID)
 		h.sql(`UPDATE projects SET primary_owner_id = NULL WHERE id = ?`, id)
 
-		p, u, err := h.store.RecoverOwner(ctx, "Orphan", viewer.Username)
+		p, u, err := h.store.RecoverOwner(ctx, nil, "Orphan", viewer.Username)
 		check(t, err == nil && u.ID == viewer.ID && p.ID == id, "by name: %v", err)
 		project := find(h.expect(200, "GET", "/workspace", nil, viewer.cookie).body, "projects", "id", id)
 		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == viewer.ID, "viewer recovered the project: %v", project)
-		_, _, err = h.store.RecoverOwner(ctx, id, outsider.Email)
+		_, _, err = h.store.RecoverOwner(ctx, nil, id, outsider.Email)
 		check(t, err == nil, "by id and email: %v", err)
 		project = find(h.expect(200, "GET", "/workspace", nil, outsider.cookie).body, "projects", "id", id)
 		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == outsider.ID, "an outsider joins as primary owner: %v", project)
@@ -421,11 +421,11 @@ func TestRoles(t *testing.T) {
 
 		create("Twin")
 		create("Twin")
-		_, _, err = h.store.RecoverOwner(ctx, "Twin", viewer.Username)
+		_, _, err = h.store.RecoverOwner(ctx, nil, "Twin", viewer.Username)
 		check(t, isStatus(err, 400), "ambiguous name: %v", err)
-		_, _, err = h.store.RecoverOwner(ctx, "Nowhere", viewer.Username)
+		_, _, err = h.store.RecoverOwner(ctx, nil, "Nowhere", viewer.Username)
 		check(t, isStatus(err, 404), "unknown project: %v", err)
-		_, _, err = h.store.RecoverOwner(ctx, id, "nobody")
+		_, _, err = h.store.RecoverOwner(ctx, nil, id, "nobody")
 		check(t, isStatus(err, 404), "unknown account: %v", err)
 	})
 }

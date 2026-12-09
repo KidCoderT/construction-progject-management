@@ -2,14 +2,18 @@ package api
 
 import (
 	"net/http"
+	"runtime/debug"
 	"strconv"
+	"time"
 
 	"fieldline/internal/store"
 )
 
-// The admin panel (/admin) and the System portal's accounts (/system/users).
-// Every rule lives in store; members get 404 for /admin, and everyone but
-// superadmins for /system.
+// The admin panel (/admin) and the System portal (/system). Every rule lives
+// in store; members get 404 for /admin, and everyone but superadmins for
+// /system.
+
+var started = time.Now()
 
 func (s *server) adminUsers(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	users, err := s.Store.AdminUsers(r.Context(), u)
@@ -86,4 +90,42 @@ func (s *server) adminAudit(w http.ResponseWriter, r *http.Request, u *store.Use
 		return err
 	}
 	return writeJSON(w, 200, map[string]any{"entries": entries})
+}
+
+func (s *server) systemStatus(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	st, err := s.Store.Status(r.Context(), u)
+	if err != nil {
+		return err
+	}
+	version := "unknown"
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		version = bi.Main.Version
+		for _, kv := range bi.Settings {
+			if kv.Key == "vcs.revision" {
+				version += " " + kv.Value
+			}
+		}
+	}
+	return writeJSON(w, 200, struct {
+		Version       string `json:"version"`
+		UptimeSeconds int64  `json:"uptimeSeconds"`
+		*store.Status
+	}{version, int64(time.Since(started).Seconds()), st})
+}
+
+func (s *server) systemSetOwner(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	in, err := decode[struct {
+		User string `json:"user"` // username or email
+	}](w, r)
+	if err != nil {
+		return err
+	}
+	if _, _, err := s.Store.RecoverOwner(r.Context(), u, id, in.User); err != nil {
+		return err
+	}
+	return noContent(w)
 }

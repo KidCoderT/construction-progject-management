@@ -124,6 +124,14 @@ func (d *DB) Migrate(ctx context.Context) (applied []string, err error) {
 	return applied, nil
 }
 
+// Size is the database's size in bytes, counted in pages so it doesn't
+// depend on whether the WAL has been checkpointed.
+func (d *DB) Size(ctx context.Context) (int64, error) {
+	var n int64
+	err := d.R.QueryRowContext(ctx, `SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()`).Scan(&n)
+	return n, err
+}
+
 // Pending reports whether any embedded migration has not been applied.
 func (d *DB) Pending(ctx context.Context) (bool, error) {
 	names, _ := fs.Glob(migrations, "migrations/*.sql")

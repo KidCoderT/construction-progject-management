@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"strings"
 
 	"fieldline/internal/auth"
@@ -256,4 +258,39 @@ func (s *Store) AuditLog(ctx context.Context, actor *User, q AuditQuery) ([]Audi
 		return e, r.Scan(&e.ID, &e.At, &e.Actor, &e.ProjectID, &e.Action, &e.Summary)
 	}, `SELECT a.id, a.at, u.name, a.project_id, a.action, a.summary FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY a.id DESC LIMIT ?`, append(args, q.Limit)...)
+}
+
+// Status is the System portal's view of the deployment.
+type Status struct {
+	DatabaseBytes int64 `json:"databaseBytes"`
+	FilesBytes    int64 `json:"filesBytes"` // everything in FILES_DIR
+	Accounts      int   `json:"accounts"`
+	Projects      int   `json:"projects"`
+	Files         int   `json:"files"`
+}
+
+func (s *Store) Status(ctx context.Context, actor *User) (*Status, error) {
+	if err := requireSuperadmin(actor); err != nil {
+		return nil, err
+	}
+	st := &Status{}
+	err := s.db.R.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM projects), (SELECT count(*) FROM attachments)`).
+		Scan(&st.Accounts, &st.Projects, &st.Files)
+	if err != nil {
+		return nil, err
+	}
+	if st.DatabaseBytes, err = s.db.Size(ctx); err != nil {
+		return nil, err
+	}
+	err = filepath.WalkDir(s.filesDir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := d.Info()
+		if err == nil {
+			st.FilesBytes += info.Size()
+		}
+		return err
+	})
+	return st, err
 }

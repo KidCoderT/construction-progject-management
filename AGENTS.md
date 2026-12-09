@@ -31,7 +31,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - `go run ./cmd/fieldline user reset-password <username|email>`.
 - `go run ./cmd/fieldline project set-owner <project> <username|email>` makes
   someone the primary owner of a project (by id or exact name), adding them as
-  an owner if needed. It is the recovery path when the primary owner leaves.
+  an owner if needed. It is the recovery path when the primary owner leaves;
+  superadmins also have it as `POST /system/projects/{id}/owner {user}`.
 - `go run ./cmd/fieldline seed` loads demo data. It is re-runnable and replaces
   only the demo-named projects.
 - `go run ./cmd/fieldline mail test <address>` sends one email to check the
@@ -87,6 +88,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Account actions (create, disable, set a password, change the platform
     role, so also making someone an admin) live under `/system/users` and are
     for superadmins only; everyone else gets 404 on every `/system/*` route.
+    The System portal also has `GET /system/status`, `GET /system/audit`
+    (everything) and owner recovery.
     Nobody changes their own account there. Admins manage people per
     project, through the People routes.
 - **Audit log.** Account changes, project create/delete/archive, member role
