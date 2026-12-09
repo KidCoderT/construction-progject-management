@@ -223,6 +223,7 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	}
 	stopAlerts := startOpsAlerts(ctx, cfg, st)
 	defer stopAlerts()
+	go purgeDeleted(ctx, st)
 	var botName string
 	var deliver func(store.Notice)
 	if cfg.telegramToken != "" {
@@ -259,6 +260,23 @@ func serve(ctx context.Context, cfg config, database *db.DB, st *store.Store) er
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdown)
+}
+
+// purgeDeleted removes notes and files deleted more than store.RestoreWindow
+// ago, at start and then hourly, until ctx ends.
+func purgeDeleted(ctx context.Context, st *store.Store) {
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		if err := st.PurgeDeleted(ctx, time.Now().Add(-store.RestoreWindow)); err != nil && ctx.Err() == nil {
+			slog.Error("purging deleted notes and files failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 var errNoMail = errors.New("domain can't receive mail")

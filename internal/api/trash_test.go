@@ -5,7 +5,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"fieldline/internal/db"
 	"fieldline/internal/store"
 )
 
@@ -125,6 +127,25 @@ func TestTrash(t *testing.T) {
 			`note.restore: Restored note "Studs checked" on task "Walls" in "Trash"`,
 		}
 		check(t, strings.Join(summaries, "\n") == strings.Join(want, "\n"), "audit:\n%s", strings.Join(summaries, "\n"))
+	})
+
+	t.Run("the purge removes deletions older than its cutoff, with their files", func(t *testing.T) {
+		old, recent := f.upload("/tasks/"+f.task, owner), f.upload("/tasks/"+f.task, owner)
+		oldNote := str(h.expect(201, "POST", "/tasks/"+f.task+"/notes", J{"body": "Old"}, owner.cookie).body, "id")
+		for _, path := range []string{"/files/" + old, "/files/" + recent, "/notes/" + oldNote} {
+			h.expect(204, "DELETE", path, nil, owner.cookie)
+		}
+		now := time.Now()
+		h.sql(`UPDATE attachments SET deleted_at = ? WHERE id = ?`, db.Time(now.Add(-73*time.Hour)), old)
+		h.sql(`UPDATE notes SET deleted_at = ? WHERE id = ?`, db.Time(now.Add(-73*time.Hour)), oldNote)
+		if err := h.store.PurgeDeleted(context.Background(), now.Add(-store.RestoreWindow)); err != nil {
+			t.Fatal(err)
+		}
+		check(t, !onDisk(h, old) && onDisk(h, recent), "only the old file leaves the disk")
+		var rows int
+		h.db.R.QueryRow(`SELECT (SELECT count(*) FROM attachments WHERE id IN (?, ?)) + (SELECT count(*) FROM notes WHERE id = ?)`, old, recent, oldNote).Scan(&rows)
+		check(t, rows == 1, "only the recent deletion is left: %d rows", rows)
+		h.expect(204, "POST", "/files/"+recent+"/restore", nil, owner.cookie)
 	})
 
 	t.Run("deleting a task, milestone or project removes deleted files from disk", func(t *testing.T) {

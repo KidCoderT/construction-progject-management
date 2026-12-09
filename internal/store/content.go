@@ -138,6 +138,29 @@ func (s *Store) ListDeleted(ctx context.Context, userID, projectID string) ([]De
 	return out, err
 }
 
+// PurgeDeleted removes for good the notes and files deleted before before,
+// with the files on disk.
+func (s *Store) PurgeDeleted(ctx context.Context, before time.Time) error {
+	cutoff := db.Time(before)
+	var files []string
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if files, err = list(ctx, tx, scanString, `SELECT id FROM attachments WHERE deleted_at < ?`, cutoff); err != nil {
+			return err
+		}
+		for _, table := range []string{"notes", "attachments"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE deleted_at < ?`, cutoff); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		s.removeFiles(files)
+	}
+	return err
+}
+
 // excerpt shortens a note or file name for an audit summary.
 func excerpt(s string) string {
 	if r := []rune(s); len(r) > 80 {

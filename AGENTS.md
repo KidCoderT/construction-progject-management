@@ -161,6 +161,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     404.
   - Cleanup paths (task, milestone and project deletes) include deleted rows,
     so no file is left on disk.
+  - `serve` runs `Store.PurgeDeleted` at start and hourly, which removes the
+    rows deleted more than 3 days ago and their files.
 - **Timestamps** are RFC 3339 UTC text. Keep SQL portable, because Postgres is
   planned (see `docs/go-rewrite-plan.md`).
 
