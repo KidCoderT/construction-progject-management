@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"fieldline/internal/db"
 )
@@ -12,22 +13,22 @@ import (
 // --- projects -------------------------------------------------------------------
 
 type ProjectInput struct {
-	Name     string `json:"name"`
-	Location string `json:"location"`
-	Lead     string `json:"lead"`
-	Start    string `json:"start"`
-	End      string `json:"end"`
-	Stage    string `json:"stage"`
+	Name      string `json:"name"`
+	Location  string `json:"location"`
+	LeadEmail string `json:"leadEmail"`
+	Start     string `json:"start"`
+	End       string `json:"end"`
+	Stage     string `json:"stage"`
 }
 
 type ProjectPatch struct {
-	Name     *string `json:"name"`
-	Location *string `json:"location"`
-	Lead     *string `json:"lead"`
-	Start    *string `json:"start"`
-	End      *string `json:"end"`
-	Stage    *string `json:"stage"`
-	Version  int     `json:"version"`
+	Name      *string `json:"name"`
+	Location  *string `json:"location"`
+	LeadEmail *string `json:"leadEmail"` // "" removes the lead
+	Start     *string `json:"start"`
+	End       *string `json:"end"`
+	Stage     *string `json:"stage"`
+	Version   int     `json:"version"`
 }
 
 func checkProject(p *Project) error {
@@ -36,9 +37,6 @@ func checkProject(p *Project) error {
 		return err
 	}
 	if p.Location, err = text("Location", p.Location, 0, 160); err != nil {
-		return err
-	}
-	if p.Lead, err = text("Project lead", p.Lead, 0, 160); err != nil {
 		return err
 	}
 	if err := date("Start date", p.Start); err != nil {
@@ -53,19 +51,29 @@ func checkProject(p *Project) error {
 	return oneOf("Stage", p.Stage, projectStages...)
 }
 
+func leadEmail(s string) (string, error) {
+	if strings.TrimSpace(s) == "" {
+		return "", nil
+	}
+	return normalizeEmail(s)
+}
+
 func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*Project, error) {
 	if !u.CanCreateProjects() {
 		return nil, fail(403, "Only admins can create projects")
 	}
+	lead, err := leadEmail(in.LeadEmail)
+	if err != nil {
+		return nil, err
+	}
 	now := db.Now()
-	p := &Project{ID: db.NewID(), Name: in.Name, Location: in.Location, Lead: in.Lead, Start: in.Start, End: in.End,
-		Stage: cmp.Or(in.Stage, "Planning"), Version: 1, CreatedAt: now, UpdatedAt: now, Role: Owner, PrimaryOwnerID: u.ID}
+	p := &Project{ID: db.NewID(), Name: in.Name, Location: in.Location, Start: in.Start, End: in.End, Stage: cmp.Or(in.Stage, "Planning")}
 	if err := checkProject(p); err != nil {
 		return nil, err
 	}
-	return p, s.db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Name, p.Location, p.Lead, p.Start, p.End, p.Stage, u.ID, u.ID, now, now)
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO projects (id, name, location, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Name, p.Location, p.Start, p.End, p.Stage, u.ID, u.ID, now, now)
 		if err != nil {
 			return err
 		}
@@ -73,8 +81,25 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		if err != nil {
 			return err
 		}
-		return audit(ctx, tx, u.ID, "project.create", "Created project %q", p.Name)
+		if err := audit(ctx, tx, u.ID, "project.create", "Created project %q", p.Name); err != nil {
+			return err
+		}
+		var invite *InviteResult
+		if lead != "" {
+			if invite, err = s.setLead(ctx, tx, u.ID, p, lead); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE projects SET lead = ?, lead_user_id = ? WHERE id = ?`, p.Lead, p.LeadUserID, p.ID); err != nil {
+				return err
+			}
+		}
+		if p, err = getProject(ctx, tx, p.ID); err != nil {
+			return err
+		}
+		p.Role, p.LeadInvite = Owner, invite
+		return nil
 	})
+	return p, err
 }
 
 func getProject(ctx context.Context, q querier, id string) (*Project, error) {
@@ -82,9 +107,52 @@ func getProject(ctx context.Context, q querier, id string) (*Project, error) {
 	return p, notFoundIf(err, "Project not found")
 }
 
+// setLead makes email the project's lead in p, without saving p. A lead
+// other than the actor becomes a co-owner: at once if they have an account,
+// otherwise when they accept the owner invitation this returns.
+func (s *Store) setLead(ctx context.Context, tx *sql.Tx, actorID string, p *Project, email string) (*InviteResult, error) {
+	p.Lead, p.LeadUserID = "", nil
+	if email == "" {
+		return nil, audit(ctx, tx, actorID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
+	}
+	var userID string
+	var invite *InviteResult
+	err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE email = ?`, email).Scan(&userID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		p.Lead = email
+		invite = &InviteResult{Email: email, Role: Owner, ProjectName: p.Name}
+		if err := s.newInvitation(ctx, tx, actorID, p.ID, invite); err != nil {
+			return nil, err
+		}
+	case err != nil:
+		return nil, err
+	default:
+		p.LeadUserID = &userID
+		if userID != actorID {
+			if err := joinProject(ctx, tx, p.ID, email, userID, Owner); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, Owner, p.ID, userID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return invite, audit(ctx, tx, actorID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))
+}
+
+// UpdateProject edits the project's details. Changing the lead makes a
+// co-owner, so only owners may.
 func (s *Store) UpdateProject(ctx context.Context, userID, id string, in ProjectPatch) (*Project, error) {
 	if err := version(in.Version); err != nil {
 		return nil, err
+	}
+	var lead string
+	if in.LeadEmail != nil {
+		var err error
+		if lead, err = leadEmail(*in.LeadEmail); err != nil {
+			return nil, err
+		}
 	}
 	var p *Project
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -95,20 +163,37 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		if p, err = getProject(ctx, tx, id); err != nil {
 			return err
 		}
-		p.Name, p.Location, p.Lead = or(in.Name, p.Name), or(in.Location, p.Location), or(in.Lead, p.Lead)
+		p.Name, p.Location = or(in.Name, p.Name), or(in.Location, p.Location)
 		p.Start, p.End, p.Stage = or(in.Start, p.Start), or(in.End, p.End), or(in.Stage, p.Stage)
 		if err := checkProject(p); err != nil {
 			return err
 		}
-		p.UpdatedAt = db.Now()
-		ok, err := changed(tx.ExecContext(ctx, `UPDATE projects SET name = ?, location = ?, lead = ?, start_date = ?, end_date = ?, stage = ?, version = version + 1, updated_at = ?
-			WHERE id = ? AND version = ?`, p.Name, p.Location, p.Lead, p.Start, p.End, p.Stage, p.UpdatedAt, id, in.Version))
+		current := p.Lead
+		if p.LeadUserID != nil {
+			tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = ?`, *p.LeadUserID).Scan(&current)
+		}
+		var invite *InviteResult
+		if in.LeadEmail != nil && lead != current {
+			if !can(role, PermOwners) {
+				return fail(403, "Only owners can change the project lead")
+			}
+			if invite, err = s.setLead(ctx, tx, userID, p, lead); err != nil {
+				return err
+			}
+		}
+		ok, err := changed(tx.ExecContext(ctx, `UPDATE projects SET name = ?, location = ?, lead = ?, lead_user_id = ?, start_date = ?, end_date = ?, stage = ?,
+			version = version + 1, updated_at = ? WHERE id = ? AND version = ?`, p.Name, p.Location, p.Lead, p.LeadUserID, p.Start, p.End, p.Stage, db.Now(), id, in.Version))
 		if err == nil && !ok {
 			return fail(409, "Project changed elsewhere. Refresh and try again")
 		}
-		p.Version = in.Version + 1
-		p.Role = role
-		return err
+		if err != nil {
+			return err
+		}
+		if p, err = getProject(ctx, tx, id); err != nil {
+			return err
+		}
+		p.Role, p.LeadInvite = role, invite
+		return nil
 	})
 	return p, err
 }

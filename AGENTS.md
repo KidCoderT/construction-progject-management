@@ -106,15 +106,20 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - **Task dependencies.**
   - Self links, cycles and cross-project links are rejected.
   - "Blocked" is display-only.
-- **Invitations.** An owner adds people by email, optionally with a name.
+- **Invitations.** Managers and owners add people by email, optionally with a
+  name. Only owners invite managers; nobody invites an owner.
   - An existing account joins immediately (`added: true`).
-  - Otherwise the owner gets a one-time link.
+  - Otherwise the inviter gets a one-time link.
   - Accepting the link creates the account (name, username, password), signs
     the person in, and accepts **all** open invitations for that email in one
     transaction.
   - Work assigned before sign-up uses `pending:` + base64url(sha256(email)).
   - Revoking an invitation clears that pending work; an invitation that expires
     keeps it.
+- **Project lead** is a person, chosen by email (`leadEmail`). Only owners
+  change it. A lead other than the actor becomes a co-owner: at once with an
+  account, otherwise through an `owner` invitation (the only kind), whose
+  email `projects.lead` holds until it is accepted. Then `lead_user_id` is set.
 - **Password reset.** `POST /auth/password-reset` always answers 204, so it
   never reveals whether an account exists (503 when mail isn't configured).
   Links live in `password_resets` (token SHA-256 only, 1 hour). `setPassword`

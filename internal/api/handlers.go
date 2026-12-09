@@ -186,11 +186,18 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 	if err != nil {
 		return err
 	}
+	s.mailInvite(u, p.LeadInvite)
 	return writeJSON(w, 201, p)
 }
 
 func (s *server) updateProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	return patch(w, r, u, s.Store.UpdateProject)
+	return patch(w, r, u, func(ctx context.Context, userID, id string, in store.ProjectPatch) (*store.Project, error) {
+		p, err := s.Store.UpdateProject(ctx, userID, id, in)
+		if err == nil {
+			s.mailInvite(u, p.LeadInvite)
+		}
+		return p, err
+	})
 }
 
 func (s *server) deleteProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
@@ -276,14 +283,18 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 	if err != nil {
 		return err
 	}
-	// A new email invite also goes out by mail, in the background so a slow
-	// SMTP server never delays the response. Delivery is best effort: the
-	// invite exists and its link is in the response either way.
-	if !res.Added && s.Mailer != nil && s.Mailer.Enabled() {
-		res.Emailed = true
-		go s.sendInvite(u, *res)
-	}
+	s.mailInvite(u, res)
 	return writeJSON(w, 201, res)
+}
+
+// mailInvite sends a new email invite by mail, in the background so a slow
+// SMTP server never delays the response. Delivery is best effort: the
+// invite exists and its link is in the response either way.
+func (s *server) mailInvite(inviter *store.User, res *store.InviteResult) {
+	if res != nil && !res.Added && s.Mailer != nil && s.Mailer.Enabled() {
+		res.Emailed = true
+		go s.sendInvite(inviter, *res)
+	}
 }
 
 // sendInvite mails the one-time link under "<inviter> via Fieldline".

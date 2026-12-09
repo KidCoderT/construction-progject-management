@@ -3,7 +3,9 @@ package api_test
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"testing"
+	"time"
 
 	"fieldline/internal/db"
 	"fieldline/internal/store"
@@ -210,5 +212,63 @@ func TestRoles(t *testing.T) {
 		var audited int
 		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.owner'`).Scan(&audited)
 		check(t, audited == 2, "handovers audited: %d", audited)
+	})
+
+	t.Run("the project lead is a person who becomes a co-owner", func(t *testing.T) {
+		create := func(lead string) any {
+			return h.expect(201, "POST", "/projects", J{"name": "Lead " + lead, "start": "2026-01-01", "end": "2026-12-31", "leadEmail": lead}, primary.cookie).body
+		}
+		roleIn := func(projectID, userID string) string {
+			return str(find(h.expect(200, "GET", "/projects/"+projectID+"/members", nil, primary.cookie).body, "members", "userId", userID), "role")
+		}
+		self := create(primary.Email)
+		check(t, str(self, "leadUserId") == primary.ID && str(self, "leadName") == primary.Name && field(self, "leadInvite") == nil, "creator as lead: %v", self)
+
+		lead := newPerson(store.Member)
+		withAccount := create(lead.Email)
+		check(t, str(withAccount, "leadUserId") == lead.ID && str(withAccount, "leadName") == lead.Name && str(withAccount, "primaryOwnerId") == primary.ID, "account as lead: %v", withAccount)
+		check(t, roleIn(str(withAccount, "id"), lead.ID) == "owner", "the lead is a co-owner")
+
+		for len(h.mail) > 0 {
+			<-h.mail
+		}
+		pending := create("site.lead@example.test")
+		invite := field(pending, "leadInvite")
+		check(t, str(pending, "lead") == "site.lead@example.test" && field(pending, "leadUserId") == nil && str(invite, "role") == "owner", "pending lead: %v", pending)
+		select {
+		case m := <-h.mail:
+			check(t, m.To == "site.lead@example.test" && field(invite, "emailed") == true, "lead invitation mailed to %s", m.To)
+		case <-time.After(2 * time.Second):
+			t.Fatal("the lead's invitation wasn't mailed")
+		}
+		link, _ := url.Parse(str(invite, "inviteUrl"))
+		check(t, h.accept(link.Query().Get("invite"), "Site Lead", "sitelead").status == 200, "lead accepts")
+		accepted := find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", str(pending, "id"))
+		check(t, str(accepted, "leadName") == "Site Lead" && str(accepted, "lead") == "", "lead after signup: %v", accepted)
+		check(t, roleIn(str(pending, "id"), str(accepted, "leadUserId")) == "owner", "the new account is a co-owner")
+		h.expect(400, "POST", "/projects", J{"name": "Bad lead", "start": "2026-01-01", "end": "2026-12-31", "leadEmail": "not-an-email"}, primary.cookie)
+
+		id := str(self, "id")
+		for _, w := range []struct {
+			person
+			role store.Role
+		}{{manager, store.Manager}, {editor, store.Editor}} {
+			if _, err := h.store.Invite(ctx, primary.User, id, store.InviteInput{Email: w.Email, Role: w.role}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		v := num(self, "version")
+		h.expect(200, "PATCH", "/projects/"+id, J{"version": v, "location": "North", "leadEmail": primary.Email}, manager.cookie)
+		h.expect(403, "PATCH", "/projects/"+id, J{"version": v + 1, "leadEmail": editor.Email}, manager.cookie)
+		h.expect(400, "PATCH", "/projects/"+id, J{"version": v + 1, "leadEmail": "not-an-email"}, primary.cookie)
+		changed := h.expect(200, "PATCH", "/projects/"+id, J{"version": v + 1, "leadEmail": editor.Email}, primary.cookie).body
+		check(t, str(changed, "leadUserId") == editor.ID && roleIn(id, editor.ID) == "owner", "editor became lead and co-owner: %v", changed)
+		changed = h.expect(200, "PATCH", "/projects/"+id, J{"version": v + 2, "leadEmail": manager.Email}, primary.cookie).body
+		check(t, str(changed, "leadUserId") == manager.ID && roleIn(id, manager.ID) == "owner" && roleIn(id, editor.ID) == "owner", "the previous lead stays a co-owner: %v", changed)
+		cleared := h.expect(200, "PATCH", "/projects/"+id, J{"version": v + 3, "leadEmail": ""}, primary.cookie).body
+		check(t, field(cleared, "leadUserId") == nil && str(cleared, "leadName") == "", "lead removed: %v", cleared)
+		var audited int
+		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.lead'`).Scan(&audited)
+		check(t, audited == 6, "lead changes audited: %d", audited)
 	})
 }

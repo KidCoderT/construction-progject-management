@@ -70,32 +70,38 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 			return err
 		}
 
-		now := time.Now()
-		// An expired invite keeps its row for audit but frees the slot, so it
-		// can be reissued. Work pre-assigned to the email carries over.
-		if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE project_id = ? AND email = ?
-			AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at <= ?`, db.Time(now), projectID, email, db.Time(now)); err != nil {
-			return err
-		}
-		var open int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM invitations WHERE project_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
-			projectID, email).Scan(&open); err != nil {
-			return err
-		}
-		if open > 0 {
-			return fail(409, "An invitation is already pending for this email")
-		}
-		token := auth.NewToken()
-		res.ID, res.ExpiresAt = db.NewID(), db.Time(now.Add(invitationLifetime))
-		res.InviteURL = s.origin + "/projects/?invite=" + url.QueryEscape(token)
-		_, err = tx.ExecContext(ctx, `INSERT INTO invitations (id, project_id, email, name, role, token_hash, invited_by_user_id, expires_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, res.ID, projectID, email, name, in.Role, auth.HashToken(token), inviter.ID, res.ExpiresAt, db.Time(now))
-		if err != nil {
-			return err
-		}
-		return audit(ctx, tx, inviter.ID, "invite.create", "Invited <%s> to %s as %s", email, projectName(ctx, tx, projectID), in.Role)
+		return s.newInvitation(ctx, tx, inviter.ID, projectID, res)
 	})
 	return res, err
+}
+
+// newInvitation creates a one-time link for res.Email, which has no account
+// yet, filling in res.
+func (s *Store) newInvitation(ctx context.Context, tx *sql.Tx, inviterID, projectID string, res *InviteResult) error {
+	now := time.Now()
+	// An expired invite keeps its row for audit but frees the slot, so it
+	// can be reissued. Work pre-assigned to the email carries over.
+	if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE project_id = ? AND email = ?
+		AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at <= ?`, db.Time(now), projectID, res.Email, db.Time(now)); err != nil {
+		return err
+	}
+	var open int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM invitations WHERE project_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
+		projectID, res.Email).Scan(&open); err != nil {
+		return err
+	}
+	if open > 0 {
+		return fail(409, "An invitation is already pending for this email")
+	}
+	token := auth.NewToken()
+	res.ID, res.ExpiresAt = db.NewID(), db.Time(now.Add(invitationLifetime))
+	res.InviteURL = s.origin + "/projects/?invite=" + url.QueryEscape(token)
+	_, err := tx.ExecContext(ctx, `INSERT INTO invitations (id, project_id, email, name, role, token_hash, invited_by_user_id, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, res.ID, projectID, res.Email, res.Name, res.Role, auth.HashToken(token), inviterID, res.ExpiresAt, db.Time(now))
+	if err != nil {
+		return err
+	}
+	return audit(ctx, tx, inviterID, "invite.create", "Invited <%s> to %s as %s", res.Email, projectName(ctx, tx, projectID), res.Role)
 }
 
 // requireInviter checks that userID may invite people as role, or revoke
@@ -244,6 +250,9 @@ func joinProject(ctx context.Context, tx *sql.Tx, projectID, email, userID strin
 		{`DELETE FROM pending_task_assignments WHERE project_id = ? AND email = ?`, []any{projectID, email}},
 		{`UPDATE subtasks SET owner_assignee_id = ?, version = version + 1, updated_at = ? WHERE project_id = ? AND owner_assignee_id = ?`,
 			[]any{userID, now, projectID, pendingAssigneeID(email)}},
+		// A lead who was invited by email becomes the lead.
+		{`UPDATE projects SET lead_user_id = ?, lead = '' WHERE id = ? AND lead = ? AND lead_user_id IS NULL`,
+			[]any{userID, projectID, email}},
 		// An owner adding an existing account settles any open invite for it.
 		{`UPDATE invitations SET accepted_at = ?, accepted_by_user_id = ? WHERE project_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
 			[]any{now, userID, projectID, email}},

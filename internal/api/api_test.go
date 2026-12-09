@@ -279,7 +279,7 @@ func TestAPI(t *testing.T) {
 	check(t, str(field(session.body, "user"), "platformRole") == "admin", "platform role: %v", session.body)
 
 	projectInput := func(name string) J {
-		return J{"name": name, "location": "Site", "lead": "", "start": "2026-01-01", "end": "2026-12-31", "stage": "Planning"}
+		return J{"name": name, "location": "Site", "leadEmail": "", "start": "2026-01-01", "end": "2026-12-31", "stage": "Planning"}
 	}
 	t.Run("only platform admins create projects", func(t *testing.T) {
 		h.expect(403, "POST", "/projects", projectInput("Nope"), outsiderCookie)
