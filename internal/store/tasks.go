@@ -205,7 +205,7 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 	var t *Task
 	var notices []Notice
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requireRole(ctx, tx, in.ProjectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, in.ProjectID, userID, PermTasks); err != nil {
 			return err
 		}
 		if err := requireMilestone(ctx, tx, in.ProjectID, in.MilestoneID); err != nil {
@@ -269,7 +269,7 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		if err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, cur.ProjectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, cur.ProjectID, userID, PermTasks); err != nil {
 			return err
 		}
 		if in.ProjectID != nil && *in.ProjectID != cur.ProjectID {
@@ -371,7 +371,7 @@ func (s *Store) DeleteTask(ctx context.Context, userID, id string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, t.ProjectID, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, t.ProjectID, userID, PermDelete); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE (parent_type = 'task' AND parent_id = ?)
@@ -439,7 +439,7 @@ func (s *Store) CreateSubtask(ctx context.Context, userID string, in SubtaskInpu
 		if err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, t.ProjectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, t.ProjectID, userID, PermTasks); err != nil {
 			return err
 		}
 		if _, err := resolveAssignees(ctx, tx, t.ProjectID, []string{in.OwnerAssigneeID}); err != nil {
@@ -482,7 +482,7 @@ func (s *Store) UpdateSubtask(ctx context.Context, userID, id string, in Subtask
 		if err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, cur.ProjectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, cur.ProjectID, userID, PermTasks); err != nil {
 			return err
 		}
 		ownerID := cur.OwnerAssigneeID
@@ -524,7 +524,7 @@ func (s *Store) DeleteSubtask(ctx context.Context, userID, id string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, st.ProjectID, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, st.ProjectID, userID, PermDelete); err != nil {
 			return err
 		}
 		for _, q := range []string{`DELETE FROM notes WHERE parent_type = 'subtask' AND parent_id = ?`, `DELETE FROM subtasks WHERE id = ?`} {

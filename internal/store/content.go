@@ -18,7 +18,7 @@ import (
 
 // --- notes ----------------------------------------------------------------------
 
-// AddNote appends a note to a task or subtask. Owners and editors only.
+// AddNote appends a note to a task or subtask.
 func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body string) (*Note, error) {
 	body, err := text("Note", body, 1, 5000)
 	if err != nil {
@@ -31,7 +31,7 @@ func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body
 		if n.ProjectID, err = parentProject(ctx, tx, parentType, parentID); err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, n.ProjectID, u.ID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, n.ProjectID, u.ID, PermTasks); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -46,7 +46,7 @@ func (s *Store) DeleteNote(ctx context.Context, userID, id string) error {
 		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM notes WHERE id = ?`, id).Scan(&projectID); err != nil {
 			return notFoundIf(err, "Note not found")
 		}
-		if _, err := requireRole(ctx, tx, projectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, projectID, userID, PermTasks); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM notes WHERE id = ?`, id)
@@ -80,7 +80,7 @@ func (s *Store) UploadTarget(ctx context.Context, userID, parentType, parentID s
 		if projectID, err = parentProject(ctx, tx, parentType, parentID); err != nil {
 			return err
 		}
-		_, err = requireRole(ctx, tx, projectID, userID, canEdit...)
+		_, err = requirePerm(ctx, tx, projectID, userID, PermTasks)
 		return err
 	})
 	return projectID, err
@@ -177,7 +177,7 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment)
 		if _, err := parentProject(ctx, tx, a.ParentType, a.ParentID); err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, a.ProjectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, a.ProjectID, userID, PermTasks); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, uploaded_user_id, created_at)
@@ -198,7 +198,7 @@ func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment,
 			return notFoundIf(err, "File not found")
 		}
 		role, err := projectRole(ctx, tx, a.ProjectID, userID)
-		if err != nil || role != Viewer {
+		if err != nil || can(role, PermTasks) {
 			return err
 		}
 		taskFilter := `t.id = ?`
@@ -224,7 +224,7 @@ func (s *Store) DeleteAttachment(ctx context.Context, userID, id string) error {
 		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM attachments WHERE id = ?`, id).Scan(&projectID); err != nil {
 			return notFoundIf(err, "File not found")
 		}
-		if _, err := requireRole(ctx, tx, projectID, userID, canEdit...); err != nil {
+		if _, err := requirePerm(ctx, tx, projectID, userID, PermTasks); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE id = ?`, id)

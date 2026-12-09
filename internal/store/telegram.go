@@ -59,7 +59,7 @@ func taskContext(ctx context.Context, q querier, taskID string) (task, project, 
 // only about tasks assigned to them, because that is all they can see.
 func (s *Store) taskDoneNotice(ctx context.Context, q querier, actorID, projectID, taskID string) (Notice, error) {
 	ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM project_memberships m JOIN telegram_links l ON l.user_id = m.user_id
-		WHERE m.project_id = ? AND m.user_id <> ? AND (m.role <> 'viewer'
+		WHERE m.project_id = ? AND m.user_id <> ? AND (m.role IN (`+rolesWith(PermTasks)+`)
 		  OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = ? AND a.user_id = m.user_id))`, projectID, actorID, taskID)
 	task, project, milestone := taskContext(ctx, q, taskID)
 	return Notice{ChatIDs: ids, Text: fmt.Sprintf("✅ %s is done\n%s · %s\nMarked by %s\n%s/projects/",
@@ -108,7 +108,7 @@ func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID s
 // milestoneDoneNotice goes to linked owners and editors except the actor.
 func (s *Store) milestoneDoneNotice(ctx context.Context, q querier, actorID string, m *Milestone) (Notice, error) {
 	ids, err := chatIDs(ctx, q, `SELECT l.chat_id FROM project_memberships pm JOIN telegram_links l ON l.user_id = pm.user_id
-		WHERE pm.project_id = ? AND pm.user_id <> ? AND pm.role <> 'viewer'`, m.ProjectID, actorID)
+		WHERE pm.project_id = ? AND pm.user_id <> ? AND pm.role IN (`+rolesWith(PermTasks)+`)`, m.ProjectID, actorID)
 	var project string
 	q.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, m.ProjectID).Scan(&project)
 	return Notice{ChatIDs: ids, Text: fmt.Sprintf("🏁 Milestone complete: %s\n%s\nMarked by %s\n%s/projects/",
@@ -170,7 +170,7 @@ func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error)
 // LIKE escaping and Unicode case out of SQL. Move it into SQL if that list
 // gets large.
 func (s *Store) MatchTasks(ctx context.Context, userID, text string) ([]TaskRef, error) {
-	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t")+` AND pm.role IN ('owner', 'editor')
+	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t")+` AND pm.role IN (`+rolesWith(PermTasks)+`)
 		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
 	if err != nil {
 		return nil, err

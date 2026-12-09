@@ -56,7 +56,37 @@ const (
 	Viewer Role = "viewer"
 )
 
-var canEdit = []Role{Owner, Editor}
+// Perm is something a project role allows.
+type Perm string
+
+const (
+	PermTasks      Perm = "tasks"      // see and edit every task and subtask, with their notes and files
+	PermDelete     Perm = "delete"     // delete tasks and subtasks
+	PermMilestones Perm = "milestones" // create, edit and delete milestones
+	PermProject    Perm = "project"    // edit project details
+	PermMembers    Perm = "members"    // invite; change and remove editors and viewers
+	PermOwners     Perm = "owners"     // delete the project
+)
+
+// rolePerms is the only place that says what each project role may do.
+var rolePerms = map[Role][]Perm{
+	Owner:  {PermTasks, PermDelete, PermMilestones, PermProject, PermMembers, PermOwners},
+	Editor: {PermTasks},
+	Viewer: {},
+}
+
+func can(role Role, perm Perm) bool { return slices.Contains(rolePerms[role], perm) }
+
+// rolesWith lists the roles that have perm as SQL literals, for role IN (…).
+func rolesWith(perm Perm) string {
+	var out []string
+	for _, role := range []Role{Owner, Editor, Viewer} {
+		if can(role, perm) {
+			out = append(out, "'"+string(role)+"'")
+		}
+	}
+	return strings.Join(out, ", ")
+}
 
 // querier is satisfied by *sql.DB and *sql.Tx.
 type querier interface {
@@ -76,16 +106,18 @@ func projectRole(ctx context.Context, q querier, projectID, userID string) (Role
 	return role, err
 }
 
-func requireRole(ctx context.Context, q querier, projectID, userID string, allowed ...Role) (Role, error) {
+func requirePerm(ctx context.Context, q querier, projectID, userID string, perm Perm) (Role, error) {
 	role, err := projectRole(ctx, q, projectID, userID)
 	if err != nil {
 		return "", err
 	}
-	if !slices.Contains(allowed, role) {
-		return "", fail(403, "You do not have permission for this action")
+	if !can(role, perm) {
+		return "", errForbidden
 	}
 	return role, nil
 }
+
+var errForbidden = fail(403, "You do not have permission for this action")
 
 // pendingAssigneeID is the stable id the browser uses for an invited email
 // before the account exists. It never reveals the email.

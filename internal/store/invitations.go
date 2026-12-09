@@ -48,7 +48,7 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 	}
 	res := &InviteResult{Email: email, Name: name, Role: in.Role}
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requireRole(ctx, tx, projectID, inviter.ID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, projectID, inviter.ID, PermMembers); err != nil {
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, projectID).Scan(&res.ProjectName); err != nil {
@@ -100,7 +100,7 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 
 func (s *Store) RevokeInvitation(ctx context.Context, userID, projectID, invitationID string) error {
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requireRole(ctx, tx, projectID, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, projectID, userID, PermMembers); err != nil {
 			return err
 		}
 		var email string

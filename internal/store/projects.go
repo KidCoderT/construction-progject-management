@@ -69,7 +69,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`, p.ID, u.ID, now)
+		_, err = tx.ExecContext(ctx, `INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`, p.ID, u.ID, Owner, now)
 		if err != nil {
 			return err
 		}
@@ -88,10 +88,10 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 	}
 	var p *Project
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requireRole(ctx, tx, id, userID, Owner); err != nil {
+		role, err := requirePerm(ctx, tx, id, userID, PermProject)
+		if err != nil {
 			return err
 		}
-		var err error
 		if p, err = getProject(ctx, tx, id); err != nil {
 			return err
 		}
@@ -107,7 +107,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 			return fail(409, "Project changed elsewhere. Refresh and try again")
 		}
 		p.Version = in.Version + 1
-		p.Role = Owner
+		p.Role = role
 		return err
 	})
 	return p, err
@@ -116,7 +116,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 func (s *Store) DeleteProject(ctx context.Context, userID, id string) error {
 	var files []string
 	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requireRole(ctx, tx, id, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, id, userID, PermOwners); err != nil {
 			return err
 		}
 		var err error
@@ -172,7 +172,7 @@ func (s *Store) CreateMilestone(ctx context.Context, userID string, in Milestone
 	m := &Milestone{ID: db.NewID(), ProjectID: in.ProjectID, Name: in.Name, Due: in.Due, PlannedDue: &in.Due,
 		Status: in.Status, Version: 1, CreatedAt: now, UpdatedAt: now}
 	return m, s.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := requireRole(ctx, tx, in.ProjectID, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, in.ProjectID, userID, PermMilestones); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO milestones (id, project_id, name, due, planned_due, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -196,7 +196,7 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 		if m, err = getMilestone(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, m.ProjectID, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, m.ProjectID, userID, PermMilestones); err != nil {
 			return err
 		}
 		if in.ProjectID != nil && *in.ProjectID != m.ProjectID {
@@ -241,7 +241,7 @@ func (s *Store) DeleteMilestone(ctx context.Context, userID, id string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := requireRole(ctx, tx, m.ProjectID, userID, Owner); err != nil {
+		if _, err := requirePerm(ctx, tx, m.ProjectID, userID, PermMilestones); err != nil {
 			return err
 		}
 		var linked int
@@ -269,14 +269,14 @@ type ProjectMember struct {
 	UserID   string  `json:"userId"`
 	Username string  `json:"username"`
 	Name     string  `json:"name"`
-	Email    *string `json:"email,omitempty"` // owners only
+	Email    *string `json:"email,omitempty"` // only to those who manage members
 	Role     Role    `json:"role"`
 }
 
 type PendingInvite struct {
 	ID         string  `json:"id"`
 	Name       string  `json:"name"`
-	Email      *string `json:"email,omitempty"` // owners only
+	Email      *string `json:"email,omitempty"` // only to those who manage members
 	Role       Role    `json:"role"`
 	ExpiresAt  string  `json:"expiresAt"`
 	AssigneeID string  `json:"assigneeId"` // lets editors assign work before signup
@@ -290,7 +290,7 @@ type Members struct {
 func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Members, error) {
 	out := &Members{}
 	err := s.db.Read(ctx, func(tx *sql.Tx) error {
-		role, err := requireRole(ctx, tx, projectID, userID, canEdit...)
+		role, err := requirePerm(ctx, tx, projectID, userID, PermTasks)
 		if err != nil {
 			return err
 		}
@@ -298,12 +298,12 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 			var m ProjectMember
 			var email string
 			err := r.Scan(&m.UserID, &m.Username, &m.Name, &email, &m.Role)
-			if role == Owner {
+			if can(role, PermMembers) {
 				m.Email = &email
 			}
 			return &m, err
 		}, `SELECT u.id, u.username, u.name, u.email, m.role FROM project_memberships m JOIN users u ON u.id = m.user_id
-			WHERE m.project_id = ? ORDER BY m.role = 'owner' DESC, m.created_at, u.username`, projectID)
+			WHERE m.project_id = ? ORDER BY m.role = ? DESC, m.created_at, u.username`, projectID, Owner)
 		if err != nil {
 			return err
 		}
@@ -312,7 +312,7 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 			var email string
 			err := r.Scan(&p.ID, &p.Name, &email, &p.Role, &p.ExpiresAt)
 			p.AssigneeID = pendingAssigneeID(email)
-			if role == Owner {
+			if can(role, PermMembers) {
 				p.Email = &email
 			}
 			return &p, err
@@ -325,7 +325,7 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 
 // memberTarget loads a non-owner member that the caller (an owner) may change.
 func memberTarget(ctx context.Context, tx *sql.Tx, userID, projectID, memberID string) error {
-	if _, err := requireRole(ctx, tx, projectID, userID, Owner); err != nil {
+	if _, err := requirePerm(ctx, tx, projectID, userID, PermMembers); err != nil {
 		return err
 	}
 	var role Role

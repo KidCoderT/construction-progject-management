@@ -172,7 +172,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		for _, m := range ws.Memberships {
 			roles[m.ProjectID] = m.Role
 		}
-		isViewer := func(projectID string) bool { return roles[projectID] == Viewer }
+		isViewer := func(projectID string) bool { return !can(roles[projectID], PermTasks) }
 
 		projects, err := list(ctx, tx, scanProject, `SELECT `+projectCols+` FROM projects p JOIN project_memberships pm ON pm.project_id = p.id AND pm.user_id = ? ORDER BY pm.created_at, p.id`, userID)
 		if err != nil {
@@ -181,7 +181,7 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		ws.Projects = make([]any, 0, len(projects))
 		for _, p := range projects {
 			p.Role = roles[p.ID]
-			if p.Role == Viewer {
+			if isViewer(p.ID) {
 				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, Name: p.Name, Role: p.Role})
 			} else {
 				ws.Projects = append(ws.Projects, p)
@@ -218,11 +218,11 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 			ws.Tasks = append(ws.Tasks, t)
 		}
 
-		assignments, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.user_id FROM task_assignments a`+memberOf("a")+` AND pm.role <> 'viewer' ORDER BY a.created_at, a.user_id`, userID)
+		assignments, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.user_id FROM task_assignments a`+memberOf("a")+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.user_id`, userID)
 		if err != nil {
 			return err
 		}
-		pending, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.email FROM pending_task_assignments a`+memberOf("a")+` AND pm.role <> 'viewer' ORDER BY a.created_at, a.email`, userID)
+		pending, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.email FROM pending_task_assignments a`+memberOf("a")+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.email`, userID)
 		if err != nil {
 			return err
 		}
