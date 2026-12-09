@@ -182,9 +182,9 @@ func (h *harness) signIn(identifier string) string {
 }
 
 // invite issues an invitation and returns its token and id.
-func (h *harness) invite(projectID, name, email, role, cookie string) (token, id string) {
+func (h *harness) invite(projectID, email, role, cookie string) (token, id string) {
 	h.t.Helper()
-	r := h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "name": name, "role": role}, cookie)
+	r := h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": role}, cookie)
 	u, err := url.Parse(str(r.body, "inviteUrl"))
 	if err != nil || u.Query().Get("invite") == "" {
 		h.t.Fatalf("no creation link returned: %v", r.body)
@@ -312,14 +312,15 @@ func TestAPI(t *testing.T) {
 	milestoneB := str(h.expect(201, "POST", "/milestones", milestoneInput(pB, "Other site"), ownerCookie).body, "id")
 
 	t.Run("emailed invitations create accounts and cannot be reused", func(t *testing.T) {
-		token, _ := h.invite(pA, "Ed Itor", "editor@example.test", "editor", ownerCookie)
+		h.expect(400, "POST", "/projects/"+pA+"/invitations", J{"email": "editor@example.test", "name": "Ed Itor", "role": "editor"}, ownerCookie)
+		token, _ := h.invite(pA, "editor@example.test", "editor", ownerCookie)
 		info := h.expect(200, "GET", "/invitations/"+token, nil, "").body
-		check(t, str(info, "projectName") == "Alpha" && str(info, "name") == "Ed Itor" && str(info, "email") == "editor@example.test", "info: %v", info)
+		check(t, str(info, "projectName") == "Alpha" && str(info, "email") == "editor@example.test", "info: %v", info)
 		accepted := h.accept(token, "Ed Itor", "editor1")
 		check(t, accepted.status == 200 && strings.Contains(accepted.cookie, "fl_session="), "accept signs in: %v", accepted)
 		check(t, h.accept(token, "Ed Itor", "editor1b").status == 404, "token reuse must fail")
 
-		token, _ = h.invite(pA, "", "viewer@example.test", "viewer", ownerCookie)
+		token, _ = h.invite(pA, "viewer@example.test", "viewer", ownerCookie)
 		check(t, h.accept(token, "Vi Ewer", "outsider").status == 409, "taken username must fail")
 		check(t, h.accept(token, "Vi Ewer", "x").status == 400, "short username must fail")
 		check(t, h.request("POST", "/invitations/accept", J{"token": token, "name": "V", "username": "viewer1", "password": "short"}, "").status == 400, "short password")
@@ -536,17 +537,17 @@ func TestAPI(t *testing.T) {
 	})
 
 	t.Run("an invitee can receive tasks before signup and see them immediately after", func(t *testing.T) {
-		_, inviteID := h.invite(pA, "Future One", "future@example.test", "viewer", ownerCookie)
-		pending := find(h.expect(200, "GET", "/projects/"+pA+"/members", nil, editorCookie).body, "invitations", "name", "Future One")
+		_, inviteID := h.invite(pA, "future@example.test", "viewer", ownerCookie)
+		pending := find(h.expect(200, "GET", "/projects/"+pA+"/members", nil, editorCookie).body, "invitations", "id", inviteID)
 		pendingID := str(pending, "assigneeId")
-		check(t, strings.HasPrefix(pendingID, "pending:") && field(pending, "email") == nil, "editors see a pending id, not the email: %v", pending)
+		check(t, strings.HasPrefix(pendingID, "pending:") && str(pending, "email") == "future@example.test", "editors see a pending id and the email: %v", pending)
 		planned := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneA, "Ready on first login", pendingID), editorCookie).body
 		child := h.expect(201, "POST", "/subtasks", J{"taskId": str(planned, "id"), "name": "Prepare formwork", "due": "2026-07-01", "ownerAssigneeId": pendingID}, editorCookie).body
 		check(t, slices.Equal(strs(planned, "assigneeUserIds"), []string{pendingID}), "pending assignee")
 
 		// Expiry and reissue to the same email keep the pre-assigned work.
 		h.sql(`UPDATE invitations SET expires_at = ? WHERE id = ?`, db.Time(time.Now().Add(-time.Second)), inviteID)
-		token, replacementID := h.invite(pA, "Future One", "future@example.test", "viewer", ownerCookie)
+		token, replacementID := h.invite(pA, "future@example.test", "viewer", ownerCookie)
 		replacement := find(h.expect(200, "GET", "/projects/"+pA+"/members", nil, ownerCookie).body, "invitations", "id", replacementID)
 		check(t, str(replacement, "assigneeId") == pendingID && str(replacement, "email") == "future@example.test", "owner sees email: %v", replacement)
 		check(t, h.accept(token, "Future One", "future1").status == 200, "accept")
@@ -563,19 +564,19 @@ func TestAPI(t *testing.T) {
 	})
 
 	t.Run("one signup joins every project the email was invited to", func(t *testing.T) {
-		tokenA, _ := h.invite(pA, "Multi", "multi@example.test", "viewer", ownerCookie)
-		h.invite(pB, "Multi", "multi@example.test", "editor", ownerCookie)
+		tokenA, _ := h.invite(pA, "multi@example.test", "viewer", ownerCookie)
+		h.invite(pB, "multi@example.test", "editor", ownerCookie)
 		check(t, h.accept(tokenA, "Multi", "multi").status == 200, "accept")
 		ws := h.expect(200, "GET", "/workspace", nil, h.signIn("multi")).body
 		check(t, sameSet(idsOf(ws, "projects"), []string{pA, pB}), "joined both: %v", idsOf(ws, "projects"))
 	})
 
 	t.Run("expired and owner-revoked links cannot be accepted", func(t *testing.T) {
-		token, id := h.invite(pB, "", "late@example.test", "viewer", ownerCookie)
+		token, id := h.invite(pB, "late@example.test", "viewer", ownerCookie)
 		h.sql(`UPDATE invitations SET expires_at = ? WHERE id = ?`, db.Time(time.Now().Add(-time.Second)), id)
 		h.expect(404, "GET", "/invitations/"+token, nil, "")
 		check(t, h.accept(token, "Late", "lateuser").status == 404, "expired accept")
-		token, id = h.invite(pB, "", "late@example.test", "viewer", ownerCookie)
+		token, id = h.invite(pB, "late@example.test", "viewer", ownerCookie)
 		h.expect(200, "GET", "/invitations/"+token, nil, "")
 		pending := find(h.expect(200, "GET", "/projects/"+pB+"/members", nil, ownerCookie).body, "invitations", "id", id)
 		var taskB string

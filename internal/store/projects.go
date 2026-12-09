@@ -372,12 +372,11 @@ type ProjectMember struct {
 }
 
 type PendingInvite struct {
-	ID         string  `json:"id"`
-	Name       string  `json:"name"`
-	Email      *string `json:"email,omitempty"` // only to those who manage members
-	Role       Role    `json:"role"`
-	ExpiresAt  string  `json:"expiresAt"`
-	AssigneeID string  `json:"assigneeId"` // lets editors assign work before signup
+	ID         string `json:"id"`
+	Email      string `json:"email"`
+	Role       Role   `json:"role"`
+	ExpiresAt  string `json:"expiresAt"`
+	AssigneeID string `json:"assigneeId"` // lets editors assign work before signup
 }
 
 type Members struct {
@@ -407,14 +406,10 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 		}
 		out.Invitations, err = list(ctx, tx, func(r scanner) (*PendingInvite, error) {
 			var p PendingInvite
-			var email string
-			err := r.Scan(&p.ID, &p.Name, &email, &p.Role, &p.ExpiresAt)
-			p.AssigneeID = pendingAssigneeID(email)
-			if can(role, PermMembers) {
-				p.Email = &email
-			}
+			err := r.Scan(&p.ID, &p.Email, &p.Role, &p.ExpiresAt)
+			p.AssigneeID = pendingAssigneeID(p.Email)
 			return &p, err
-		}, `SELECT id, name, email, role, expires_at FROM invitations
+		}, `SELECT id, email, role, expires_at FROM invitations
 			WHERE project_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at`, projectID, db.Now())
 		return err
 	})

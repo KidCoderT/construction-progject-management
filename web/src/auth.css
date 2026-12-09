@@ -35,3 +35,4 @@ dialog .assignee-option input{width:auto;margin:0;flex:none}
 .member-controls select{margin:0;width:auto;padding:6px;font-size:11px}
 @media(max-width:760px){.account-name{display:none}.top-actions{gap:5px}.top-actions #signOutButton{padding:8px}.auth-card{padding:25px}.assignee-options{grid-template-columns:1fr}}
 @media(max-width:480px){#refreshButton{display:none}}
+.field-hint{display:block;margin-top:6px;font-size:12px;font-weight:650;color:#1d5fc4}.field-hint:empty{display:none}

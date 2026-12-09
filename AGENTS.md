@@ -116,8 +116,10 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - "Blocked" is display-only. The server computes each task's `blocked` flag
     (a predecessor isn't Done), so viewers see it even when the predecessor
     is hidden from them.
-- **Invitations.** Managers and owners add people by email, optionally with a
-  name. Only owners invite managers; nobody invites an owner.
+- **Invitations.** Managers and owners add people by email only; new users
+  enter their own name when they sign up (`invitations.name` stays empty).
+  Only owners invite managers; nobody invites an owner. Everyone who can
+  assign work sees pending invitations' emails.
   - An existing account joins immediately (`added: true`).
   - Otherwise the inviter gets a one-time link, unless the domain can't receive
     mail (null MX, or no MX and no address records): that's a 400. The DNS

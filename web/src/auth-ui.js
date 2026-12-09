@@ -69,7 +69,6 @@ async function renderInvitation(token, onAuthenticated) {
   const suggested = invitation.email.split('@')[0].toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 30);
   card(`${brand}<p class="eyebrow">Project invitation</p><h1>Join ${escapeHtml(invitation.projectName)}</h1><p class="auth-intro">Create your account for <strong>${escapeHtml(invitation.email)}</strong> to get ${escapeHtml(invitation.role)} access.</p><form id="acceptForm"><label>Your name<input name="name" required maxlength="80" autocomplete="name"></label><label>Username<input name="username" required minlength="3" maxlength="30" pattern="[a-z0-9_.]+" title="3–30 lowercase letters, numbers, dots or underscores" autocomplete="username"></label><label>Password<input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><label>Confirm password<input name="confirmPassword" type="password" required minlength="12" autocomplete="new-password"></label><p class="auth-error" role="alert" hidden></p><button class="button primary" type="submit">Create account and join</button></form>`);
   const form = authScreen.querySelector('#acceptForm');
-  form.elements.name.value = invitation.name;
   form.elements.username.value = suggested;
   onSubmit(form, async ({ name, username, password, confirmPassword }) => {
     if (password !== confirmPassword) throw new Error('Passwords do not match');

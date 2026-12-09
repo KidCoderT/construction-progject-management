@@ -15,7 +15,6 @@ const invitationLifetime = 7 * 24 * time.Hour
 
 type InviteInput struct {
 	Email string `json:"email"`
-	Name  string `json:"name"`
 	Role  Role   `json:"role"`
 }
 
@@ -39,14 +38,10 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 	if err != nil {
 		return nil, err
 	}
-	name, err := text("Name", in.Name, 0, 80)
-	if err != nil {
-		return nil, err
-	}
 	if err := oneOf("Role", string(in.Role), string(Manager), string(Editor), string(Viewer)); err != nil {
 		return nil, err
 	}
-	res := &InviteResult{Email: email, Name: name, Role: in.Role}
+	res := &InviteResult{Email: email, Role: in.Role}
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if err := requireInviter(ctx, tx, projectID, inviter.ID, in.Role); err != nil {
 			return err
@@ -97,7 +92,7 @@ func (s *Store) newInvitation(ctx context.Context, tx *sql.Tx, inviterID, projec
 	res.ID, res.ExpiresAt = db.NewID(), db.Time(now.Add(invitationLifetime))
 	res.InviteURL = s.origin + "/projects/?invite=" + url.QueryEscape(token)
 	_, err := tx.ExecContext(ctx, `INSERT INTO invitations (id, project_id, email, name, role, token_hash, invited_by_user_id, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, res.ID, projectID, res.Email, res.Name, res.Role, auth.HashToken(token), inviterID, res.ExpiresAt, db.Time(now))
+		VALUES (?, ?, ?, '', ?, ?, ?, ?, ?)`, res.ID, projectID, res.Email, res.Role, auth.HashToken(token), inviterID, res.ExpiresAt, db.Time(now))
 	if err != nil {
 		return err
 	}
@@ -146,7 +141,6 @@ func (s *Store) RevokeInvitation(ctx context.Context, userID, projectID, invitat
 type InvitationInfo struct {
 	ProjectName string `json:"projectName"`
 	Email       string `json:"email"`
-	Name        string `json:"name"`
 	Role        Role   `json:"role"`
 }
 
@@ -162,9 +156,9 @@ func openInvitation(ctx context.Context, q querier, token string) (*openInvite, 
 		return nil, errInviteGone
 	}
 	var inv openInvite
-	err := q.QueryRowContext(ctx, `SELECT i.id, i.project_id, i.email, i.name, i.role, p.name FROM invitations i JOIN projects p ON p.id = i.project_id
+	err := q.QueryRowContext(ctx, `SELECT i.id, i.project_id, i.email, i.role, p.name FROM invitations i JOIN projects p ON p.id = i.project_id
 		WHERE i.token_hash = ? AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ?`, auth.HashToken(token), db.Now()).
-		Scan(&inv.id, &inv.projectID, &inv.Email, &inv.Name, &inv.Role, &inv.ProjectName)
+		Scan(&inv.id, &inv.projectID, &inv.Email, &inv.Role, &inv.ProjectName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errInviteGone
 	}

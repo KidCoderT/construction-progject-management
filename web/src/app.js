@@ -35,6 +35,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   let data = { projects: [], tasks: [], subtasks: [], milestones: [], notes: [], files: [], memberships: [] };
   let currentUser = null;
   const membersByProject = new Map();
+  let contacts = [];
   let selectedProjectId = null;
   let adminOpen = false;
   let taskFilter = 'All tasks';
@@ -102,6 +103,8 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     $('#subtaskForm').reset();
     $('#assigneeOptions').replaceChildren();
     $('#membersList').replaceChildren();
+    contacts = [];
+    $('#contactOptions').replaceChildren();
     $('#view').replaceChildren();
     $('#projectNav').replaceChildren();
     $('#breadcrumbCurrent').textContent = 'Overview';
@@ -132,13 +135,13 @@ import { leaveAdmin, renderAdmin } from './admin.js';
   };
   const progressBar = (value) => `<div class="progress" role="progressbar" aria-valuenow="${value}" aria-valuemin="0" aria-valuemax="100"><i style="width:${value}%"></i></div><div class="progress-label">${value}% complete</div>`;
   const memberList = (projectId) => membersByProject.get(projectId) || [];
-  const memberName = (member) => member.name || member.username || member.email || (member.pending ? 'Invited person' : 'Member');
+  const memberName = (member) => member.name || member.username || member.email || 'Member';
   const memberLabel = (member) => `${memberName(member)}${member.pending ? ' (invited)' : ''}`;
   const findMember = (projectId, userId) => memberList(projectId).find((member) => member.userId === userId);
   // Pending invitations are assignable too: work moves to the person when they sign up.
   const assignableMembers = (response) => [
     ...response.members,
-    ...response.invitations.map((invite) => ({ userId: invite.assigneeId, name: invite.name, email: invite.email, role: invite.role, pending: true })),
+    ...response.invitations.map((invite) => ({ userId: invite.assigneeId, email: invite.email, role: invite.role, pending: true })),
   ];
   function taskOwnerLabel(task) {
     const assigned = task.assigneeUserIds.map((id) => {
@@ -353,6 +356,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     form.reset();
     const error = form.querySelector('.form-error');
     if (error) error.hidden = true;
+    if (type === 'project') loadContacts();
     if (type !== 'project') form.elements.due.disabled = false;
     form.elements.id.value = item?.id || '';
     if (type !== 'project') form.elements.projectId.value = item?.projectId || selectedProjectId;
@@ -509,16 +513,30 @@ import { leaveAdmin, renderAdmin } from './admin.js';
       const controls = role === 'owner' ? '<span class="badge blue">Owner</span>' : `<select data-member-role="${escapeHtml(userId)}" aria-label="Role for ${name}"><option value="editor" ${role === 'editor' ? 'selected' : ''}>Editor</option><option value="viewer" ${role === 'viewer' ? 'selected' : ''}>Viewer</option></select><button class="icon-button" type="button" data-remove-member="${escapeHtml(userId)}" aria-label="Remove ${name}">×</button>`;
       return `<div class="member-row"><div><strong>${name}</strong><span>@${escapeHtml(member.username)}${member.email ? ` · ${escapeHtml(member.email)}` : ''}</span></div><div class="member-controls">${controls}</div></div>`;
     });
-    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.name || invite.email)}</strong><span>${escapeHtml(invite.email)} · Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span><button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button></div></div>`);
+    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.email)}</strong><span>Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span><button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button></div></div>`);
     $('#membersList').innerHTML = `<h3>Project members</h3>${rows.length ? rows.join('') : '<p class="muted">No members yet.</p>'}${invitations.length ? `<h3>Invitations</h3>${invitations.join('')}` : ''}`;
     $('#membersDialog').dataset.projectId = projectId;
   }
 
+  // Suggestions for the invite and lead email fields. Only one of those
+  // dialogs is open at a time, so they share one datalist.
+  async function loadContacts(projectId) {
+    try { contacts = (await api.contacts(projectId)).contacts; } catch { contacts = []; }
+    $('#contactOptions').innerHTML = contacts.map((contact) => `<option value="${escapeHtml(contact.email)}">${escapeHtml(contact.name)}</option>`).join('');
+  }
+  const showInviteHint = () => {
+    const email = $('#inviteForm').elements.email.value.trim().toLowerCase();
+    const contact = contacts.find((item) => item.email === email);
+    $('#inviteHint').textContent = contact ? `${contact.name} · joins right away` : '';
+  };
+
   async function openMembersDialog(projectId) {
     if (!isOwner(projectId)) return;
     try {
-      const response = await api.members(projectId);
+      const [response] = await Promise.all([api.members(projectId), loadContacts(projectId)]);
       renderMembers(projectId, response);
+      $('#inviteForm').reset();
+      showInviteHint();
       $('#membersDialogTitle').textContent = `People · ${data.projects.find((project) => project.id === projectId)?.name || 'Project'}`;
       $('#membersDialog').showModal();
     } catch (error) { toast(error.message); }
@@ -656,6 +674,7 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     }
   });
   document.addEventListener('input', (event) => {
+    if (event.target === $('#inviteForm').elements.email) showInviteHint();
     if (event.target.id === 'taskSearch') {
       const position = event.target.selectionStart;
       taskSearch = event.target.value;
@@ -779,8 +798,10 @@ import { leaveAdmin, renderAdmin } from './admin.js';
     button.disabled = true;
     try {
       const invite = await api.invite(projectId, values);
-      renderMembers(projectId, await api.members(projectId));
+      const [response] = await Promise.all([api.members(projectId), loadContacts(projectId)]);
+      renderMembers(projectId, response);
       event.target.reset();
+      showInviteHint();
       if (invite.added) await refreshWorkspace(`${invite.name || invite.email} added to the project`);
       else showInviteLink(invite);
     } catch (error) { showFormError(event.target, error.message); }
