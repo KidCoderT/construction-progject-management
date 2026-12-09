@@ -89,6 +89,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
   `viewer`.
   - What each role may do lives only in `rolePerms` (`internal/store/store.go`).
     Store methods call `requirePerm`, and SQL role lists come from `rolesWith`.
+    Each project the API returns carries the caller's `permissions` from
+    `rolePerms`; the UI checks those (`can(projectId, perm)`), never role
+    names.
   - Every store method re-checks membership.
   - Non-members get **404**; a member without the permission gets **403**.
   - `projects.primary_owner_id` is one of the owners. Nobody can demote or

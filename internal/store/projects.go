@@ -98,7 +98,8 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		if p, err = getProject(ctx, tx, p.ID); err != nil {
 			return err
 		}
-		p.Role, p.LeadInvite = Owner, invite
+		p.as(Owner)
+		p.LeadInvite = invite
 		return nil
 	})
 	if err == nil {
@@ -202,7 +203,8 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		if p, err = getProject(ctx, tx, id); err != nil {
 			return err
 		}
-		p.Role, p.LeadInvite = role, invite
+		p.as(role)
+		p.LeadInvite = invite
 		return nil
 	})
 	if err == nil {

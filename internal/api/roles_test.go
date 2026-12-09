@@ -234,6 +234,19 @@ func TestRoles(t *testing.T) {
 		}
 	})
 
+	t.Run("each project lists what the caller's role allows", func(t *testing.T) {
+		all := []string{"tasks", "delete", "milestones", "project", "members", "owners"}
+		want := [][]string{all, all, all[:5], {"tasks"}, {}}
+		for i, w := range everyone {
+			project := find(h.expect(200, "GET", "/workspace", nil, w.cookie).body, "projects", "id", p)
+			check(t, field(project, "permissions") != nil && slices.Equal(strs(project, "permissions"), want[i]), "%s: %v", w.Username, project)
+		}
+		created := h.expect(201, "POST", "/projects", J{"name": "Mine", "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body
+		check(t, slices.Equal(strs(created, "permissions"), all), "create: %v", created)
+		updated := h.expect(200, "PATCH", "/projects/"+p, J{"version": version(), "location": "Yard"}, manager.cookie).body
+		check(t, slices.Equal(strs(updated, "permissions"), all[:5]), "update: %v", updated)
+	})
+
 	t.Run("viewers see every milestone, and whether their tasks are blocked", func(t *testing.T) {
 		empty := milestone()
 		file := h.upload("/milestones/"+empty+"/files", "plan.png", png, primary.cookie)

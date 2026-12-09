@@ -17,6 +17,7 @@ type Project struct {
 	CreatedAt      string  `json:"createdAt"`
 	UpdatedAt      string  `json:"updatedAt"`
 	Role           Role    `json:"role"`
+	Permissions    []Perm  `json:"permissions"`
 	PrimaryOwnerID string  `json:"primaryOwnerId"`
 	LeadUserID     *string `json:"leadUserId"`
 	LeadName       string  `json:"leadName"`
@@ -25,11 +26,16 @@ type Project struct {
 	LeadInvite *InviteResult `json:"leadInvite,omitempty"` // set when this change invited the lead
 }
 
+// as sets the caller's role on p and what it lets them do, so the UI never
+// reasons about role names.
+func (p *Project) as(role Role) { p.Role, p.Permissions = role, rolePerms[role] }
+
 // viewerProject is all a viewer sees of a project.
 type viewerProject struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Role Role   `json:"role"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Role        Role   `json:"role"`
+	Permissions []Perm `json:"permissions"`
 }
 
 type Milestone struct {
@@ -190,9 +196,9 @@ func (s *Store) Workspace(ctx context.Context, userID string) (*Workspace, error
 		}
 		ws.Projects = make([]any, 0, len(projects))
 		for _, p := range projects {
-			p.Role = roles[p.ID]
+			p.as(roles[p.ID])
 			if isViewer(p.ID) {
-				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, Name: p.Name, Role: p.Role})
+				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, Name: p.Name, Role: p.Role, Permissions: p.Permissions})
 			} else {
 				ws.Projects = append(ws.Projects, p)
 			}
