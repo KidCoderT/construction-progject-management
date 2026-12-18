@@ -16,13 +16,14 @@ func TestAdmin(t *testing.T) {
 	ctx := context.Background()
 	for _, u := range []store.NewUser{
 		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
-		{Email: "boss@example.test", Username: "boss", Name: "Boss", Password: password, Role: store.Admin},
+		{Email: "boss@example.test", Username: "boss", Name: "Boss", Password: password},
 		{Email: "crew@example.test", Username: "crew", Name: "Crew", Password: password},
 	} {
 		if _, err := h.store.CreateUser(ctx, u); err != nil {
 			t.Fatal(err)
 		}
 	}
+	h.clients("boss@example.test")
 	root, boss, crew := h.signIn("root"), h.signIn("boss"), h.signIn("crew")
 	users := h.expect(200, "GET", "/system/users", nil, root).body
 	idOf := func(username string) string { return str(find(users, "users", "username", username), "id") }
@@ -55,11 +56,10 @@ func TestAdmin(t *testing.T) {
 		check(t, find(r, "users", "username", "root").(J)["canManage"] == false, "but not themselves")
 	})
 
-	t.Run("superadmin creates accounts, admins too", func(t *testing.T) {
+	t.Run("superadmin creates accounts, and there is no admin role", func(t *testing.T) {
 		h.expect(201, "POST", "/system/users", J{"email": "new@example.test", "username": "newbie", "name": "New", "password": password, "platformRole": "member"}, root)
-		h.signIn("newbie")
-		h.expect(201, "POST", "/system/users", J{"email": "a2@example.test", "username": "admin2", "name": "A2", "password": password, "platformRole": "admin"}, root)
-		h.expect(201, "POST", "/projects", J{"name": "Customer", "start": "2026-01-01", "end": "2026-02-01"}, h.signIn("admin2"))
+		h.expect(403, "POST", "/projects", J{"name": "Customer", "start": "2026-01-01", "end": "2026-02-01"}, h.signIn("newbie"))
+		h.expect(400, "POST", "/system/users", J{"email": "a2@example.test", "username": "admin2", "name": "A2", "password": password, "platformRole": "admin"}, root)
 	})
 
 	t.Run("nobody changes their own account", func(t *testing.T) {
@@ -67,8 +67,12 @@ func TestAdmin(t *testing.T) {
 		h.expect(409, "POST", "/system/users/"+rootID+"/password", J{"password": password}, root)
 	})
 
-	t.Run("superadmin promotes, disables and resets", func(t *testing.T) {
-		h.expect(204, "PATCH", "/system/users/"+crewID, J{"platformRole": "admin"}, root)
+	t.Run("superadmin promotes, gives a workspace, disables and resets", func(t *testing.T) {
+		h.expect(400, "PATCH", "/system/users/"+crewID, J{"platformRole": "admin"}, root)
+		h.expect(204, "PATCH", "/system/users/"+crewID, J{"platformRole": "superadmin"}, root)
+		h.expect(204, "PATCH", "/system/users/"+crewID, J{"platformRole": "member"}, root)
+		h.expect(403, "POST", "/projects", J{"name": "Promoted", "start": "2026-01-01", "end": "2026-02-01"}, crew)
+		h.workspace("crew@example.test", "Crew Co", 1, 0)
 		h.expect(201, "POST", "/projects", J{"name": "Promoted", "start": "2026-01-01", "end": "2026-02-01"}, crew)
 
 		h.expect(204, "PATCH", "/system/users/"+crewID, J{"disabled": true}, root)
@@ -89,32 +93,35 @@ func TestAdmin(t *testing.T) {
 			actions = append(actions, str(e, "action"))
 		}
 		got := strings.Join(actions, " ")
-		want := "user.password user.enable user.disable project.create user.role project.create user.create user.create user.create user.create user.create"
+		want := "user.password user.enable user.disable project.create payment.record workspace.create user.role user.role user.create payment.record workspace.create user.create user.create user.create"
 		check(t, got == want, "audit actions: got %q, want %q", got, want)
 		check(t, str(entries[0], "actor") == "Root", "actor name: %v", entries[0])
 		check(t, entries[len(entries)-1].(J)["actor"] == nil, "CLI entries have no actor: %v", entries[len(entries)-1])
-		check(t, strings.Contains(str(entries[4], "summary"), "Crew <crew@example.test> from member to admin"), "summary: %v", entries[4])
+		check(t, strings.Contains(str(entries[7], "summary"), "Crew <crew@example.test> from member to superadmin"), "summary: %v", entries[7])
 		check(t, str(entries[3], "projectId") != "", "project actions record the project: %v", entries[3])
-		check(t, len(list(h.expect(200, "GET", "/admin/audit", nil, boss).body, "entries")) == 0, "an admin owning nothing sees no entries")
-		check(t, entries[4].(J)["projectId"] == nil, "account actions have no project: %v", entries[4])
+		bossSees := list(h.expect(200, "GET", "/admin/audit", nil, boss).body, "entries")
+		check(t, len(bossSees) == 2 && str(bossSees[0], "action") == "payment.record", "a workspace owner with no projects sees only their workspace's entries: %v", bossSees)
+		check(t, entries[7].(J)["projectId"] == nil, "account actions have no project: %v", entries[7])
 	})
 }
 
-// TestAdminScope: an admin sees only the projects they own, the people in
-// them and their audit entries. A superadmin sees everything.
+// TestAdminScope: a workspace owner sees only the projects in their
+// workspaces, the people in them and their audit entries. A superadmin sees
+// everything.
 func TestAdminScope(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	for _, u := range []store.NewUser{
 		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
-		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password, Role: store.Admin},
-		{Email: "bob@example.test", Username: "bob", Name: "Bob", Password: password, Role: store.Admin},
+		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password},
+		{Email: "bob@example.test", Username: "bob", Name: "Bob", Password: password},
 		{Email: "crew@example.test", Username: "crew", Name: "Crew", Password: password},
 	} {
 		if _, err := h.store.CreateUser(ctx, u); err != nil {
 			t.Fatal(err)
 		}
 	}
+	h.clients("ann@example.test", "bob@example.test")
 	root, ann, bob := h.signIn("root"), h.signIn("ann"), h.signIn("bob")
 	project := func(name, cookie string) string {
 		return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, cookie).body, "id")
@@ -149,7 +156,7 @@ func TestAdminScope(t *testing.T) {
 		return out
 	}
 
-	t.Run("an admin sees the people in their projects, but no superadmin", func(t *testing.T) {
+	t.Run("an owner sees the people in their projects, but no superadmin", func(t *testing.T) {
 		check(t, slices.Equal(usernames(ann), []string{"ann", "crew"}), "ann sees %v", usernames(ann))
 		check(t, slices.Equal(usernames(bob), []string{"bob", "crew"}), "bob sees %v", usernames(bob))
 		check(t, len(usernames(root)) == 4, "root sees everyone: %v", usernames(root))
@@ -160,21 +167,22 @@ func TestAdminScope(t *testing.T) {
 		check(t, len(list(crew, "projects")) == 2, "root sees all of crew's projects: %v", crew)
 	})
 
-	t.Run("an admin sees only their projects' audit entries", func(t *testing.T) {
-		check(t, slices.Equal(projectsIn(audit(ann, "")), []string{annP}), "ann's entries: %v", projectsIn(audit(ann, "")))
-		check(t, slices.Equal(projectsIn(audit(bob, "")), []string{bobP}), "bob's entries: %v", projectsIn(audit(bob, "")))
-		check(t, len(audit(ann, "?project="+bobP)) == 0, "filtering by another admin's project shows nothing")
+	t.Run("an owner sees only their workspace's audit entries", func(t *testing.T) {
+		// <nil>: the workspace's own entries, its creation and payments.
+		check(t, sameSet(projectsIn(audit(ann, "")), []string{annP, "<nil>"}), "ann's entries: %v", projectsIn(audit(ann, "")))
+		check(t, sameSet(projectsIn(audit(bob, "")), []string{bobP, "<nil>"}), "bob's entries: %v", projectsIn(audit(bob, "")))
+		check(t, len(audit(ann, "?project="+bobP)) == 0, "filtering by another owner's project shows nothing")
 		all := projectsIn(audit(root, ""))
 		check(t, slices.Contains(all, annP) && slices.Contains(all, bobP) && slices.Contains(all, "<nil>"), "root sees everything, account entries too: %v", all)
 	})
 
-	t.Run("a co-owner sees the project too", func(t *testing.T) {
+	t.Run("a co-owner of a project in someone else's workspace doesn't see it", func(t *testing.T) {
 		add(annP, "bob@example.test", "manager", ann)
 		check(t, len(audit(bob, "?project="+annP)) == 0, "a manager isn't an owner")
 		bobID := str(find(h.expect(200, "GET", "/admin/users", nil, root).body, "users", "username", "bob"), "id")
 		h.expect(200, "PATCH", "/projects/"+annP+"/members/"+bobID, J{"role": "owner"}, ann)
-		check(t, len(audit(bob, "?project="+annP)) > 0, "a co-owner sees the project's entries")
-		check(t, slices.Contains(usernames(bob), "ann"), "and its people: %v", usernames(bob))
+		check(t, len(audit(bob, "?project="+annP)) == 0, "a co-owner doesn't see the project's entries")
+		check(t, !slices.Contains(usernames(bob), "ann"), "or its people: %v", usernames(bob))
 	})
 
 	t.Run("paging and filters", func(t *testing.T) {
@@ -197,13 +205,14 @@ func TestSystem(t *testing.T) {
 	ctx := context.Background()
 	for _, u := range []store.NewUser{
 		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
-		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password, Role: store.Admin},
+		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password},
 		{Email: "crew@example.test", Username: "crew", Name: "Crew", Password: password},
 	} {
 		if _, err := h.store.CreateUser(ctx, u); err != nil {
 			t.Fatal(err)
 		}
 	}
+	h.clients("ann@example.test")
 	root, ann, crew := h.signIn("root"), h.signIn("ann"), h.signIn("crew")
 	p := str(h.expect(201, "POST", "/projects", J{"name": "Depot", "start": "2026-01-01", "end": "2026-12-31"}, ann).body, "id")
 	milestone := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, ann).body, "id")
@@ -216,6 +225,7 @@ func TestSystem(t *testing.T) {
 			h.expect(404, "GET", "/system/audit", nil, cookie)
 			h.expect(404, "GET", "/system/users", nil, cookie)
 			h.expect(404, "POST", "/system/projects/"+p+"/owner", J{"user": "crew"}, cookie)
+			h.expect(404, "GET", "/system/workspaces", nil, cookie)
 		}
 	})
 
@@ -228,20 +238,23 @@ func TestSystem(t *testing.T) {
 		check(t, ok, "version: %v", st)
 	})
 
-	t.Run("a superadmin sets a project's owner", func(t *testing.T) {
-		h.expect(404, "POST", "/system/projects/nowhere/owner", J{"user": "crew"}, root)
-		h.expect(404, "POST", "/system/projects/"+p+"/owner", J{"user": "nobody"}, root)
-		h.expect(204, "POST", "/system/projects/"+p+"/owner", J{"user": "crew@example.test"}, root)
+	t.Run("a superadmin changes a workspace's owner", func(t *testing.T) {
+		ws := str(find(h.expect(200, "GET", "/system/workspaces", nil, root).body, "workspaces", "ownerEmail", "ann@example.test"), "id")
+		h.expect(404, "POST", "/system/projects/"+p+"/owner", J{"user": "crew@example.test"}, root) // the per-project route is gone
+		h.expect(404, "POST", "/system/workspaces/nowhere/owner", J{"user": "crew"}, root)
+		h.expect(404, "POST", "/system/workspaces/"+ws+"/owner", J{"user": "nobody"}, root)
+		h.expect(204, "POST", "/system/workspaces/"+ws+"/owner", J{"user": "crew@example.test"}, root)
 		project := find(h.expect(200, "GET", "/workspace", nil, crew).body, "projects", "id", p)
 		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") != "", "crew owns the project: %v", project)
-		e := list(h.expect(200, "GET", "/admin/audit?project="+p+"&limit=1", nil, ann).body, "entries")[0]
-		check(t, str(e, "action") == "project.owner" && str(e, "actor") == "Root" && !strings.Contains(str(e, "summary"), "command line"),
-			"the old owner sees who did it: %v", e)
+		e := list(h.expect(200, "GET", "/admin/audit?limit=1", nil, crew).body, "entries")[0]
+		check(t, str(e, "action") == "workspace.owner" && field(e, "actor") == nil && !strings.Contains(str(e, "summary"), "command line"),
+			"the new owner doesn't see which superadmin did it: %v", e)
+		h.expect(404, "GET", "/admin/audit", nil, ann) // ann owns no workspace now
 	})
 
 	t.Run("the full audit log", func(t *testing.T) {
 		entries := list(h.expect(200, "GET", "/system/audit", nil, root).body, "entries")
-		check(t, entries[len(entries)-1].(J)["projectId"] == nil && str(entries[0], "projectId") == p, "account and project entries: %v", entries)
+		check(t, entries[len(entries)-1].(J)["projectId"] == nil && find(map[string]any{"entries": entries}, "entries", "projectId", p) != nil, "account and project entries: %v", entries)
 	})
 }
 
@@ -250,12 +263,13 @@ func TestDeleteProject(t *testing.T) {
 	ctx := context.Background()
 	for _, u := range []store.NewUser{
 		{Email: "root@example.test", Username: "root", Name: "Root", Password: password, Role: store.Superadmin},
-		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password, Role: store.Admin},
+		{Email: "ann@example.test", Username: "ann", Name: "Ann", Password: password},
 	} {
 		if _, err := h.store.CreateUser(ctx, u); err != nil {
 			t.Fatal(err)
 		}
 	}
+	h.clients("ann@example.test")
 	root, ann := h.signIn("root"), h.signIn("ann")
 	p := str(h.expect(201, "POST", "/projects", J{"name": "Depot", "start": "2026-01-01", "end": "2026-12-31"}, ann).body, "id")
 

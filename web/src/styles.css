@@ -47,3 +47,21 @@
 }
 .status-select{padding:5px 6px;border:1px solid #c8d4e5;border-radius:4px;background:#fff;color:#1d5fc4;font-size:11px;font-weight:750}
 #projectForm input[readonly]{background:#f3f6fa;color:#5f7088}
+
+/* Workspaces: the owner's projects left and storage, payments, System cards. Stacked, so they fit 360px. */
+.workspace-group .section-heading h3{font-size:15px;margin:0}.workspace-group .section-heading{flex-wrap:wrap;margin-top:18px}
+.workspace-usage{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;padding:14px 18px;margin-bottom:10px;font-size:13px;color:#3f5068}
+.usage-slots strong{font-size:20px;color:#142a4a;margin-right:4px}.usage-storage{flex:1 1 200px;min-width:0}.usage-storage span{display:block;margin-top:6px;font-size:12px;color:#5f7088}
+.usage-action{flex:1 1 100%}.usage-action .button{width:100%;max-width:260px}.usage-action p{margin:0;font-size:12px}
+.progress.full i{background:#ad4640}
+.contact-note{margin:0 0 14px;padding:12px 16px;border:1px solid #bcd3f0;border-left:4px solid #1d5fc4;border-radius:6px;background:#eef5fd;font-size:13px;font-weight:650;color:#17325a}
+.payments-panel{padding:14px 18px;margin-top:10px}.payments-panel h3{margin:0 0 4px;font-size:14px}
+.payment-list{display:grid}.payment-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 16px;padding:11px 0;border-top:1px solid #ebeff5;font-size:13px}.payment-row:first-child{border-top:0}
+.payment-row>div:first-child{min-width:0;flex:1 1 180px}.payment-row span{display:block;color:#5f7088;font-size:12px;margin-top:3px;overflow-wrap:anywhere}.payment-grant{display:flex;gap:10px;font-weight:700;color:#2a6e52}.payment-grant span{color:inherit;margin:0}
+.workspace-cards{display:grid}.workspace-card{display:grid;gap:10px;padding:14px 18px;border-top:1px solid #ebeff5;font-size:13px}.workspace-card:first-child{border-top:0}
+.workspace-card-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px}.workspace-card-head>div:first-child{min-width:0}.workspace-card .secondary{display:block;color:#5f7088;font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.workspace-actions{display:flex;flex-wrap:wrap;gap:6px}
+#systemPaymentsList{max-height:60vh;overflow:auto}
+.stat{min-width:0}.stat small{overflow-wrap:anywhere}
+/* Under 760px these tables stack: one card per row, no sideways scroll. The task table is step 5. */
+@media(max-width:760px){.stack-sm table{min-width:0}.stack-sm thead{display:none}.stack-sm tr,.stack-sm td{display:block}.stack-sm td{border-bottom:0;padding:4px 16px;overflow-wrap:anywhere}.stack-sm tr{padding:10px 0;border-bottom:1px solid #ebeff5}.stack-sm tr:last-child{border-bottom:0}.stack-sm .admin-actions{justify-content:flex-start;flex-wrap:wrap}}

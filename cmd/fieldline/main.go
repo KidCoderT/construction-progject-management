@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -32,11 +33,16 @@ const usage = `Usage: fieldline <command>
 
   serve                                       Run the web server (default)
   migrate                                     Apply database migrations
-  admin create [--superadmin] [--name N] <username> <email>
-                                              Create an admin (the first account is always a superadmin)
+  user create [--superadmin] [--name N] <username> <email>
+                                              Create an account, a member unless --superadmin
+                                              (the first account is always a superadmin)
   user reset-password <username|email>       Set a new password and sign the user out everywhere
-  project set-owner <project> <username|email>
-                                              Make someone a project's primary owner (by project id or name)
+  workspace create <name> <username|email>    Give an account a workspace (no slots until paid)
+  workspace set-owner <workspace> <username|email>
+                                              Hand a workspace and all its projects to someone
+  workspace pay <workspace> --slots N --storage-gb N [--amount A] [--currency C]
+                [--method M] [--reference R] [--note N] [--received YYYY-MM-DD]
+                                              Record a payment (by workspace id or name)
   seed                                        Fill the database with demo projects (re-runnable)
   mail test <to-address>                      Send one test email with the configured Gmail account
   telegram connect-ops                        Link your Telegram chat to the developer alerts bot
@@ -150,8 +156,22 @@ func run(args []string) error {
 		return errors.New("database is not migrated; run: fieldline migrate")
 	}
 	switch {
-	case len(args) >= 2 && args[0] == "admin" && args[1] == "create":
-		return adminCreate(ctx, st, args[2:])
+	case len(args) >= 2 && args[0] == "user" && args[1] == "create":
+		return userCreate(ctx, st, args[2:])
+	case len(args) == 4 && args[0] == "workspace" && args[1] == "create":
+		w, err := st.CreateWorkspace(ctx, nil, args[2], args[3])
+		if err == nil {
+			fmt.Printf("Created workspace %q (%s) for %s. Record a payment to give it project slots and storage.\n", w.Name, w.ID, w.OwnerEmail)
+		}
+		return err
+	case len(args) == 4 && args[0] == "workspace" && args[1] == "set-owner":
+		w, u, err := st.SetWorkspaceOwner(ctx, nil, args[2], args[3])
+		if err == nil {
+			fmt.Printf("%s now owns %q and is primary owner of its %d projects.\n", u.Username, w.Name, w.Projects)
+		}
+		return err
+	case len(args) >= 3 && args[0] == "workspace" && args[1] == "pay":
+		return workspacePay(ctx, st, args[2], args[3:])
 	case len(args) == 2 && args[0] == "telegram" && args[1] == "connect-ops":
 		if cfg.opsToken == "" {
 			return errors.New("set TELEGRAM_OPS_TOKEN first (the token @BotFather gave you for the alerts bot)")
@@ -169,12 +189,6 @@ func run(args []string) error {
 		u, err := st.SetPassword(ctx, args[2], password)
 		if err == nil {
 			fmt.Printf("Password updated for %s; all their sessions were signed out.\n", u.Username)
-		}
-		return err
-	case len(args) == 4 && args[0] == "project" && args[1] == "set-owner":
-		p, u, err := st.RecoverOwner(ctx, nil, args[2], args[3])
-		if err == nil {
-			fmt.Printf("%s is now the primary owner of %q.\n", u.Username, p.Name)
 		}
 		return err
 	case args[0] == "seed":
@@ -315,17 +329,17 @@ func startOpsAlerts(ctx context.Context, cfg config, st *store.Store) func() {
 	return func() { say("⏹ Fieldline stopped on " + host) }
 }
 
-func adminCreate(ctx context.Context, st *store.Store, args []string) error {
-	fs := flag.NewFlagSet("admin create", flag.ContinueOnError)
+func userCreate(ctx context.Context, st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("user create", flag.ContinueOnError)
 	superadmin := fs.Bool("superadmin", false, "grant superadmin")
 	name := fs.String("name", "", "display name (defaults to the username)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: fieldline admin create [--superadmin] [--name N] <username> <email>")
+		return errors.New("usage: fieldline user create [--superadmin] [--name N] <username> <email>")
 	}
-	role := store.Admin
+	role := store.Member
 	if n, err := st.CountUsers(ctx); err != nil {
 		return err
 	} else if *superadmin || n == 0 {
@@ -338,6 +352,37 @@ func adminCreate(ctx context.Context, st *store.Store, args []string) error {
 	u, err := st.CreateUser(ctx, store.NewUser{Username: fs.Arg(0), Email: fs.Arg(1), Name: cmp.Or(*name, fs.Arg(0)), Password: password, Role: role})
 	if err == nil {
 		fmt.Printf("Created %s (%s). Sign in at APP_ORIGIN/projects/.\n", u.Username, u.PlatformRole)
+	}
+	return err
+}
+
+// workspacePay records a payment. Amounts are in major units (25000.50) and
+// storage in GB, as on the System page.
+func workspacePay(ctx context.Context, st *store.Store, workspace string, args []string) error {
+	fs := flag.NewFlagSet("workspace pay", flag.ContinueOnError)
+	slots := fs.Int64("slots", 0, "project slots granted (negative to correct)")
+	storageGB := fs.Float64("storage-gb", 0, "storage granted in GB (negative to correct)")
+	amount := fs.Float64("amount", 0, "amount received, e.g. 25000.50")
+	in := store.PaymentInput{}
+	fs.StringVar(&in.Currency, "currency", "INR", "three-letter currency code")
+	fs.StringVar(&in.Method, "method", "comp", strings.Join(store.PaymentMethods, ", "))
+	fs.StringVar(&in.Reference, "reference", "", "bank or UPI reference, cheque number")
+	fs.StringVar(&in.Note, "note", "", "internal note")
+	fs.StringVar(&in.ReceivedOn, "received", "", "date received, YYYY-MM-DD (default today)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: fieldline workspace pay <workspace> --slots N --storage-gb N [--amount A] [--method M] ...")
+	}
+	// Checked as floats: NaN, infinities and huge values don't survive int64().
+	if !(math.Abs(*amount*100) <= store.MaxAmountMinor) || !(math.Abs(*storageGB*(1<<30)) <= store.MaxStorageBytes) {
+		return errors.New("--amount and --storage-gb must be finite numbers within what one payment can record")
+	}
+	in.Slots, in.StorageBytes, in.AmountMinor = *slots, int64(math.Round(*storageGB*(1<<30))), int64(math.Round(*amount*100))
+	p, err := st.RecordPayment(ctx, nil, workspace, in)
+	if err == nil {
+		fmt.Printf("Recorded payment %s: %+d slots, %+.2f GB.\n", p.ID, p.Slots, float64(p.StorageBytes)/(1<<30))
 	}
 	return err
 }

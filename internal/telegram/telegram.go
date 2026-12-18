@@ -133,7 +133,8 @@ type Message struct {
 	Text    string `json:"text"`
 	Caption string `json:"caption"`
 	Photo   []struct {
-		FileID string `json:"file_id"`
+		FileID   string `json:"file_id"`
+		FileSize int64  `json:"file_size"`
 	} `json:"photo"`
 	Chat struct {
 		ID   int64  `json:"id"`

@@ -60,7 +60,6 @@ func TestArchive(t *testing.T) {
 			{"DELETE", "/projects/" + p + "/invitations/" + invitation, nil, owner},
 			{"PATCH", "/projects/" + p + "/members/" + editor.ID, J{"role": "viewer"}, owner},
 			{"DELETE", "/projects/" + p + "/members/" + editor.ID, nil, owner},
-			{"POST", "/projects/" + p + "/primary-owner", J{"userId": editor.ID}, owner},
 			{"POST", "/milestones", J{"projectId": p, "name": "New", "due": "2026-06-01"}, owner},
 			{"PATCH", "/milestones/" + f.milestone, J{"version": 1, "name": "Renamed"}, owner},
 			{"DELETE", "/milestones/" + f.milestone, nil, owner},

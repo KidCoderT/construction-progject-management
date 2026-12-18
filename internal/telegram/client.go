@@ -127,11 +127,12 @@ func (c *Client) photo(ctx context.Context, m Message) string {
 	if reply != "" {
 		return reply
 	}
+	largest := m.Photo[len(m.Photo)-1]
 	projectID, err := c.Store.UploadTarget(ctx, u.ID, "task", t.ID)
 	if err != nil {
 		return failed(err)
 	}
-	body, err := c.Download(ctx, m.Photo[len(m.Photo)-1].FileID)
+	body, err := c.Download(ctx, largest.FileID)
 	if err != nil {
 		return failed(err)
 	}

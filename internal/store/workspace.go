@@ -8,6 +8,7 @@ import (
 
 type Project struct {
 	ID             string  `json:"id"`
+	WorkspaceID    string  `json:"workspaceId"`
 	Name           string  `json:"name"`
 	Location       string  `json:"location"`
 	Lead           string  `json:"lead"` // an older free-text label, or the email of a lead yet to sign up
@@ -35,6 +36,7 @@ func (p *Project) as(role Role) { p.Role, p.Permissions = role, rolePerms[role] 
 // viewerProject is all a viewer sees of a project.
 type viewerProject struct {
 	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspaceId"`
 	Name        string  `json:"name"`
 	Role        Role    `json:"role"`
 	Permissions []Perm  `json:"permissions"`
@@ -115,17 +117,18 @@ type Membership struct {
 }
 
 type Workspace struct {
-	Projects    []any         `json:"projects"`
-	Milestones  []*Milestone  `json:"milestones"`
-	Tasks       []*Task       `json:"tasks"`
-	Subtasks    []*Subtask    `json:"subtasks"`
-	Notes       []*Note       `json:"notes"`
-	Files       []*Attachment `json:"files"`
-	Memberships []Membership  `json:"memberships"`
+	Workspaces  []WorkspaceInfo `json:"workspaces"`
+	Projects    []any           `json:"projects"`
+	Milestones  []*Milestone    `json:"milestones"`
+	Tasks       []*Task         `json:"tasks"`
+	Subtasks    []*Subtask      `json:"subtasks"`
+	Notes       []*Note         `json:"notes"`
+	Files       []*Attachment   `json:"files"`
+	Memberships []Membership    `json:"memberships"`
 }
 
 const (
-	projectCols = `p.id, p.name, p.location, p.lead, p.start_date, p.end_date, p.stage, p.version, p.created_at, p.updated_at, coalesce(p.primary_owner_id, ''), p.archived_at,
+	projectCols = `p.id, p.workspace_id, p.name, p.location, p.lead, p.start_date, p.end_date, p.stage, p.version, p.created_at, p.updated_at, coalesce(p.primary_owner_id, ''), p.archived_at,
 		p.lead_user_id, coalesce((SELECT lu.name FROM users lu WHERE lu.id = p.lead_user_id), ''),
 		coalesce((SELECT lu.email FROM users lu WHERE lu.id = p.lead_user_id), CASE WHEN p.lead LIKE '%@%' THEN p.lead ELSE '' END)`
 	milestoneCols  = `m.id, m.project_id, m.name, m.due, m.planned_due, m.status, m.version, m.created_at, m.updated_at`
@@ -137,7 +140,7 @@ const (
 
 func scanProject(r scanner) (*Project, error) {
 	var p Project
-	return &p, r.Scan(&p.ID, &p.Name, &p.Location, &p.Lead, &p.Start, &p.End, &p.Stage, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.PrimaryOwnerID, &p.ArchivedAt, &p.LeadUserID, &p.LeadName, &p.LeadEmail)
+	return &p, r.Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.Location, &p.Lead, &p.Start, &p.End, &p.Stage, &p.Version, &p.CreatedAt, &p.UpdatedAt, &p.PrimaryOwnerID, &p.ArchivedAt, &p.LeadUserID, &p.LeadName, &p.LeadEmail)
 }
 
 func scanMilestone(r scanner) (*Milestone, error) {
@@ -197,11 +200,14 @@ func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool)
 		if err != nil {
 			return err
 		}
+		if ws.Workspaces, err = workspacesOf(ctx, tx, userID); err != nil {
+			return err
+		}
 		ws.Projects = make([]any, 0, len(projects))
 		for _, p := range projects {
 			p.as(roles[p.ID])
 			if isViewer(p.ID) {
-				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, Name: p.Name, Role: p.Role, Permissions: p.Permissions, ArchivedAt: p.ArchivedAt})
+				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, Role: p.Role, Permissions: p.Permissions, ArchivedAt: p.ArchivedAt})
 			} else {
 				ws.Projects = append(ws.Projects, p)
 			}

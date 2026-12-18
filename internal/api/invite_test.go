@@ -30,7 +30,7 @@ func (h *harness) project(owner person, name string, extra J) string {
 // real mailbox owner's sign-up joins only A's project until they accept B's.
 func TestInviteLinkTakeover(t *testing.T) {
 	h := newHarness(t)
-	clientA, clientB := h.newPerson(store.Admin), h.newPerson(store.Admin)
+	clientA, clientB := h.newClient(), h.newClient()
 	const target = "sub@firm.test"
 
 	pB := h.project(clientB, "B: Hospital wing", J{"leadEmail": target})
@@ -73,7 +73,7 @@ func TestInviteLinkTakeover(t *testing.T) {
 // activity of the person.
 func TestInviteAccountProbe(t *testing.T) {
 	h := newHarness(t)
-	clientA, clientB, worker := h.newPerson(store.Admin), h.newPerson(store.Admin), h.newPerson(store.Member)
+	clientA, clientB, worker := h.newClient(), h.newClient(), h.newPerson(store.Member)
 	pB := h.project(clientB, "B: Tower", nil)
 	h.join(pB, worker.Email, "editor", clientB.cookie, worker.cookie)
 	h.expect(200, "GET", "/workspace", nil, worker.cookie)
@@ -119,7 +119,7 @@ func TestInviteAccountProbe(t *testing.T) {
 // work can wait for them, and nothing happens until they accept.
 func TestInviteExistingAccount(t *testing.T) {
 	h := newHarness(t)
-	owner, worker := h.newPerson(store.Admin), h.newPerson(store.Member)
+	owner, worker := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Depot", nil)
 	m := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, owner.cookie).body, "id")
 	for len(h.notices) > 0 {
@@ -149,7 +149,7 @@ func TestInviteExistingAccount(t *testing.T) {
 // Accept and decline act only on the signed-in person's own open invitation.
 func TestAcceptDeclineInvitation(t *testing.T) {
 	h := newHarness(t)
-	owner, worker, other := h.newPerson(store.Admin), h.newPerson(store.Member), h.newPerson(store.Member)
+	owner, worker, other := h.newClient(), h.newPerson(store.Member), h.newPerson(store.Member)
 	p := h.project(owner, "Depot", nil)
 	m := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, owner.cookie).body, "id")
 	invite := func(email, role string) (id, pendingID string) {
@@ -209,7 +209,7 @@ func TestAcceptDeclineInvitation(t *testing.T) {
 // the person signs in and accepts there.
 func TestInviteLinkForExistingAccount(t *testing.T) {
 	h := newHarness(t)
-	owner, root := h.newPerson(store.Admin), h.newPerson(store.Superadmin)
+	owner, root := h.newClient(), h.newPerson(store.Superadmin)
 	p := h.project(owner, "Depot", nil)
 	token, id := h.invite(p, "late@example.test", "editor", owner.cookie)
 	// A superadmin creates the account meanwhile; that joins nothing either.
@@ -235,7 +235,7 @@ func TestInviteLinkForExistingAccount(t *testing.T) {
 // Inviting needs a mailer, because the link goes out only by email.
 func TestInviteWithoutMailer(t *testing.T) {
 	h := newHarness(t, func(o *api.Options) { o.Mailer = nil })
-	owner, worker := h.newPerson(store.Admin), h.newPerson(store.Member)
+	owner, worker := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Depot", nil)
 	for _, email := range []string{"new@example.test", worker.Email} {
 		r := h.expect(503, "POST", "/projects/"+p+"/invitations", J{"email": email, "role": "editor"}, owner.cookie)
@@ -255,7 +255,7 @@ func TestInviteWithoutMailer(t *testing.T) {
 // Naming a lead answers the same whether or not the address has an account.
 func TestLeadAnswersAlike(t *testing.T) {
 	h := newHarness(t)
-	owner, known := h.newPerson(store.Admin), h.newPerson(store.Member)
+	owner, known := h.newClient(), h.newPerson(store.Member)
 	fields := func(email string) []any {
 		p := h.expect(201, "POST", "/projects", J{"name": "Lead", "start": "2026-01-01", "end": "2026-12-31", "leadEmail": email}, owner.cookie).body
 		_, hasInvite := p.(J)["leadInvite"]

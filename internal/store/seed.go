@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -12,6 +14,11 @@ import (
 )
 
 var demoProjects = []string{"Riverside Medical Centre", "Harbour Bridge Retrofit", "Northgate Apartments", "City Library Renovation"}
+
+// demoWorkspace holds the demo projects. The seed is the one trusted path
+// that writes projects without CreateProject: on its first run it records a
+// comp payment that covers them, and a re-run replaces them in their slots.
+const demoWorkspace = "Demo workspace"
 
 var png1px, _ = base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 
@@ -51,21 +58,31 @@ type seedTask struct {
 	doneAgo        int
 }
 
-// SeedDemo replaces the demo projects (matched by name) with fresh demo data
-// owned by the first superadmin or admin. Other projects are left alone.
+// SeedDemo replaces the demo projects in the demo workspace with fresh demo
+// data. The workspace is the one named demoWorkspace that the first active
+// superadmin owns, created on the first run; they own the projects. Other
+// projects and workspaces are left alone.
 func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 	day := func(offset int) string { return time.Now().AddDate(0, 0, offset).Format("2006-01-02") }
 	stamp := func(offset int) string { return db.Time(time.Now().AddDate(0, 0, offset)) }
 	var owner string
 	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		users, err := list(ctx, tx, scanPair, `SELECT id, username FROM users WHERE disabled_at IS NULL
-			ORDER BY CASE platform_role WHEN 'superadmin' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at`)
+			ORDER BY platform_role = 'superadmin' DESC, created_at, id`)
 		if err != nil {
 			return err
 		}
 		if len(users) == 0 {
-			return fmt.Errorf("no accounts yet; run: fieldline admin create <username> <email>")
+			return fmt.Errorf("no accounts yet; run: fieldline user create <username> <email>")
 		}
+		// Only a workspace the seeding account owns: a client may name theirs
+		// "Demo workspace" too.
+		var workspaceID string
+		err = tx.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE name = ? AND owner_user_id = ? ORDER BY created_at, id LIMIT 1`, demoWorkspace, users[0][0]).Scan(&workspaceID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		err = nil
 		owner = users[0][1]
 		people := map[string]string{"owner": users[0][0]}
 		if len(users) > 1 {
@@ -74,9 +91,22 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		if len(users) > 2 {
 			people["viewer"] = users[2][0]
 		}
+		if workspaceID == "" {
+			workspaceID = db.NewID()
+			if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (id, name, owner_user_id, created_at) VALUES (?, ?, ?, ?)`, workspaceID, demoWorkspace, people["owner"], db.Now()); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO payments (id, workspace_id, currency, method, note, slots, storage_bytes, received_on, created_at)
+				VALUES (?, ?, 'INR', 'comp', 'Demo data', ?, ?, ?, ?)`, db.NewID(), workspaceID, len(demoProjects), 1<<30, day(0), db.Now()); err != nil {
+				return err
+			}
+			if err := auditWorkspace(ctx, tx, "", workspaceID, "workspace.create", "Created workspace %q for the demo data", demoWorkspace); err != nil {
+				return err
+			}
+		}
 
 		for _, name := range demoProjects {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE name = ?`, name); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE name = ? AND workspace_id = ?`, name, workspaceID); err != nil {
 				return err
 			}
 		}
@@ -100,8 +130,8 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		}
 		project := func(name, location, lead string, start, end int, stage string, members map[string]Role) string {
 			id := db.NewID()
-			exec(`INSERT INTO projects (id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, name, location, lead, day(start), day(end), stage, people["owner"], people["owner"], now, now)
+			exec(`INSERT INTO projects (id, workspace_id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, workspaceID, name, location, lead, day(start), day(end), stage, people["owner"], people["owner"], now, now)
 			exec(`INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`, id, people["owner"], now)
 			for who, role := range members {
 				if people[who] != "" {
@@ -237,6 +267,25 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 			return err
 		}
 
+		// A re-run puts the demo projects back in the slots they had. A demo
+		// project renamed since then keeps its slot, so the seed pays for any
+		// project the slots no longer cover.
+		exec(`UPDATE workspaces SET slots_used = greatest(slots_used, (SELECT count(*) FROM projects WHERE workspace_id = ?)) WHERE id = ?`, workspaceID, workspaceID)
+		if err != nil {
+			return err
+		}
+		topUp := `INSERT INTO payments (id, workspace_id, currency, method, note, slots, storage_bytes, received_on, created_at)
+			SELECT ?, w.id, 'INR', 'comp', 'Demo data', w.slots_used - paid.slots, 0, ?, ? FROM workspaces w,
+				(SELECT coalesce(sum(slots), 0) AS slots FROM payments WHERE workspace_id = ?) paid
+			WHERE w.id = ? AND w.slots_used > paid.slots`
+		if paid, err := changed(tx.ExecContext(ctx, topUp, db.NewID(), day(0), db.Now(), workspaceID, workspaceID)); err != nil {
+			return err
+		} else if paid {
+			if err := auditWorkspace(ctx, tx, "", workspaceID, "payment.record", "Recorded a comp payment for workspace %q to cover the demo projects", demoWorkspace); err != nil {
+				return err
+			}
+		}
+
 		// Roll deadlines up from children, exactly as edits do.
 		taskIDs, err := list(ctx, tx, scanString, `SELECT id FROM tasks`)
 		for _, id := range taskIDs {
@@ -249,5 +298,5 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Seeded %d demo projects owned by %q.", len(demoProjects), owner), nil
+	return fmt.Sprintf("Seeded %d demo projects in %q, owned by %q.", len(demoProjects), demoWorkspace, owner), nil
 }

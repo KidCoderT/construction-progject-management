@@ -19,7 +19,7 @@ func TestTelegram(t *testing.T) {
 	ctx := context.Background()
 	ids := map[string]string{}
 	for _, u := range []store.NewUser{
-		{Email: "raj@example.test", Username: "raj", Name: "Raj", Password: password, Role: store.Admin},
+		{Email: "raj@example.test", Username: "raj", Name: "Raj", Password: password},
 		{Email: "ed@example.test", Username: "eddie", Name: "Ed", Password: password},
 		{Email: "vee@example.test", Username: "vee", Name: "Vee", Password: password},
 	} {
@@ -29,6 +29,7 @@ func TestTelegram(t *testing.T) {
 		}
 		ids[u.Username] = created.ID
 	}
+	h.clients("raj@example.test")
 	raj, ed, vee := h.signIn("raj"), h.signIn("eddie"), h.signIn("vee")
 	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
 	h.join(projectID, "ed@example.test", "editor", raj, ed)

@@ -19,7 +19,7 @@ func TestInviteClosedLeadInvitationNeverMakesLead(t *testing.T) {
 	for _, how := range []string{"declined", "revoked", "expired"} {
 		t.Run(how, func(t *testing.T) {
 			h := newHarness(t)
-			owner, manager, x := h.newPerson(store.Admin), h.newPerson(store.Member), h.newPerson(store.Member)
+			owner, manager, x := h.newClient(), h.newPerson(store.Member), h.newPerson(store.Member)
 			p := h.project(owner, "Lead "+how, J{"leadEmail": x.Email})
 			h.join(p, manager.Email, "manager", owner.cookie, manager.cookie)
 			leadInv := str(find(h.expect(200, "GET", "/projects/"+p+"/members", nil, owner.cookie).body, "invitations", "email", x.Email), "id")
@@ -49,7 +49,7 @@ func TestInviteClosedLeadInvitationNeverMakesLead(t *testing.T) {
 // declining account.
 func TestInviteDeclineAuditHasNoActor(t *testing.T) {
 	h := newHarness(t)
-	inviter, w := h.newPerson(store.Admin), h.newPerson(store.Member)
+	inviter, w := h.newClient(), h.newPerson(store.Member)
 	h.sql(`UPDATE users SET name = 'Secret Real Name' WHERE id = ?`, w.ID)
 	p := h.project(inviter, "Probe", nil)
 	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "viewer"}, inviter.cookie)
@@ -68,7 +68,7 @@ func TestInviteDeclineAuditHasNoActor(t *testing.T) {
 // Two concurrent accepts of one invitation make one membership.
 func TestInviteConcurrentAccept(t *testing.T) {
 	h := newHarness(t)
-	owner, w := h.newPerson(store.Admin), h.newPerson(store.Member)
+	owner, w := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Race", nil)
 	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "viewer"}, owner.cookie)
 	id := str(list(h.expect(200, "GET", "/invitations/mine", nil, w.cookie).body, "invitations")[0], "id")
@@ -93,7 +93,7 @@ func TestInviteConcurrentAccept(t *testing.T) {
 // and a look-alike address can't take it.
 func TestInviteEmailCaseAndSpaces(t *testing.T) {
 	h := newHarness(t)
-	owner, w := h.newPerson(store.Admin), h.newPerson(store.Member)
+	owner, w := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Case", nil)
 	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": "  " + toUpper(w.Email) + " ", "role": "viewer"}, owner.cookie)
 	h.expect(409, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "viewer"}, owner.cookie)
@@ -116,7 +116,7 @@ func toUpper(s string) string {
 // Changing the lead withdraws the earlier lead's invitation.
 func TestInviteLeadChangeWithdrawsOldInvitation(t *testing.T) {
 	h := newHarness(t)
-	owner, x, y := h.newPerson(store.Admin), h.newPerson(store.Member), h.newPerson(store.Member)
+	owner, x, y := h.newClient(), h.newPerson(store.Member), h.newPerson(store.Member)
 	p := h.project(owner, "Lead swap", J{"leadEmail": x.Email})
 	v := num(find(h.expect(200, "GET", "/workspace", nil, owner.cookie).body, "projects", "id", p), "version")
 	h.expect(200, "PATCH", "/projects/"+p, J{"version": v, "leadEmail": y.Email}, owner.cookie)

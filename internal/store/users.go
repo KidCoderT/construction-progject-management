@@ -17,7 +17,6 @@ type PlatformRole string
 
 const (
 	Superadmin PlatformRole = "superadmin"
-	Admin      PlatformRole = "admin"
 	Member     PlatformRole = "member"
 )
 
@@ -27,11 +26,6 @@ type User struct {
 	Username     string       `json:"username"`
 	Name         string       `json:"name"`
 	PlatformRole PlatformRole `json:"platformRole"`
-}
-
-// CanCreateProjects: only platform admins start projects; everyone else is invited.
-func (u *User) CanCreateProjects() bool {
-	return u.PlatformRole == Admin || u.PlatformRole == Superadmin
 }
 
 const userCols = `u.id, u.email, u.username, u.name, u.platform_role`
@@ -82,7 +76,7 @@ func (in *NewUser) normalize() (hash string, err error) {
 	if in.Role == "" {
 		in.Role = Member
 	}
-	if err := oneOf("Role", string(in.Role), string(Superadmin), string(Admin), string(Member)); err != nil {
+	if err := oneOf("Role", string(in.Role), string(Superadmin), string(Member)); err != nil {
 		return "", err
 	}
 	hash, err = auth.HashPassword(in.Password)

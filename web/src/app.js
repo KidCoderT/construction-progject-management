@@ -4,7 +4,7 @@ import './subtasks.css';
 import './auth.css';
 import { api } from './api.js';
 import { hideAuthScreen, showAuthScreen } from './auth-ui.js';
-import { leaveAdmin, renderAdmin } from './admin.js';
+import { leaveAdmin, renderAdmin, usageBar } from './admin.js';
 import { leaveSystem, renderSystem } from './system.js';
 
 (() => {
@@ -33,7 +33,7 @@ import { leaveSystem, renderSystem } from './system.js';
     return date;
   };
 
-  let data = { projects: [], tasks: [], subtasks: [], milestones: [], notes: [], files: [], memberships: [] };
+  let data = { workspaces: [], projects: [], tasks: [], subtasks: [], milestones: [], notes: [], files: [], memberships: [] };
   let currentUser = null;
   const membersByProject = new Map();
   let contacts = [];
@@ -55,7 +55,7 @@ import { leaveSystem, renderSystem } from './system.js';
     try {
       const response = await api.workspace(showArchived);
       if (generation !== connectionGeneration || navigator.onLine === false) throw new Error('Connection lost. Reconnect to view your workspace.');
-      if (!['projects', 'tasks', 'subtasks', 'milestones', 'notes', 'files', 'memberships'].every((key) => Array.isArray(response[key]))) throw new Error('Invalid workspace response');
+      if (!['workspaces', 'projects', 'tasks', 'subtasks', 'milestones', 'notes', 'files', 'memberships'].every((key) => Array.isArray(response[key]))) throw new Error('Invalid workspace response');
       data = response;
       membersByProject.clear();
       if (seesAll(selectedProjectId)) {
@@ -87,7 +87,12 @@ import { leaveSystem, renderSystem } from './system.js';
   const can = (projectId, perm) => Boolean(projectFor(projectId)?.permissions.includes(perm)) && (perm === 'archive' || !isArchived(projectId));
   // Viewers see only their own tasks; everyone else sees all of them, archived or not.
   const seesAll = (projectId) => Boolean(projectFor(projectId)?.permissions.includes('tasks'));
-  const canCreateProjects = () => ['admin', 'superadmin'].includes(currentUser?.platformRole);
+  // A workspace owner creates projects against the slots their payments bought.
+  const ownedWorkspaces = () => data.workspaces.filter((workspace) => workspace.owned);
+  const slotsLeft = (workspace) => workspace.slotsBought - workspace.slotsUsed;
+  const canCreateProjects = () => ownedWorkspaces().some((workspace) => slotsLeft(workspace) > 0);
+  const NO_SLOT = 'Every paid project is in use. Another project needs a payment: contact us to add one.';
+  const NO_WORKSPACE = 'Contact us to get your own workspace';
   // Only owners change managers and owners, or cancel their invitations.
   const needsOwner = (role) => role === 'manager' || role === 'owner';
 
@@ -101,7 +106,7 @@ import { leaveSystem, renderSystem } from './system.js';
 
   function clearWorkspaceState() {
     currentUser = null;
-    data = { projects: [], tasks: [], subtasks: [], milestones: [], notes: [], files: [], memberships: [] };
+    data = { workspaces: [], projects: [], tasks: [], subtasks: [], milestones: [], notes: [], files: [], memberships: [] };
     membersByProject.clear();
     selectedProjectId = null;
     recentlyDeleted = null;
@@ -224,6 +229,11 @@ import { leaveSystem, renderSystem } from './system.js';
   }
 
   function renderNavigation() {
+    // Workspaces can change on any refresh, so these follow the data.
+    const owner = ownedWorkspaces().length > 0;
+    $('#newProjectButton').hidden = $('#addProjectNav').hidden = !owner;
+    $('#adminNav').hidden = !owner && currentUser?.platformRole !== 'superadmin';
+    $('#systemNav').hidden = currentUser?.platformRole !== 'superadmin';
     $('#projectCount').textContent = data.projects.length;
     $('#projectNav').innerHTML = data.projects.map((project) => `<button type="button" class="nav-link ${selectedProjectId === project.id ? 'active' : ''}" data-open-project="${escapeHtml(project.id)}"><span class="project-initial">${escapeHtml(project.name.slice(0, 1).toUpperCase())}</span><span class="truncate">${escapeHtml(project.name)}</span></button>`).join('');
     $('#overviewNav').classList.toggle('active', !selectedProjectId && !portal);
@@ -231,6 +241,9 @@ import { leaveSystem, renderSystem } from './system.js';
     $('#systemNav').classList.toggle('active', portal === 'system');
     $('#breadcrumbCurrent').textContent = { admin: 'Admin', system: 'System' }[portal] ?? data.projects.find((project) => project.id === selectedProjectId)?.name ?? 'Overview';
   }
+
+  // The owner's numbers for one workspace, and where a new project starts.
+  const workspaceUsage = (workspace) => `<div class="panel workspace-usage">${usageBar(workspace)}<div class="usage-action">${slotsLeft(workspace) > 0 ? `<button type="button" class="button primary" data-new-project="${escapeHtml(workspace.id)}">＋ New project</button>` : `<p class="muted">${NO_SLOT}</p>`}</div></div>`;
 
   function renderOverview() {
     const hasViewerProjects = data.projects.some((project) => !seesAll(project.id));
@@ -240,17 +253,27 @@ import { leaveSystem, renderSystem } from './system.js';
     const dueSoon = open.filter((task) => daysUntil(task.due) >= 0 && daysUntil(task.due) <= 7).length;
     const overdue = open.filter((task) => daysUntil(task.due) < 0).length;
     const nextMilestones = data.milestones.filter((milestone) => milestone.status !== 'Complete').sort((a, b) => a.due.localeCompare(b.due)).slice(0, 5);
-    const projectRows = data.projects.map((project) => {
+    const projectRow = (project) => {
       const nameCell = `<td><button type="button" class="text-button" data-open-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button>${project.archivedAt ? ' <span class="badge gray">Archived</span>' : ''}${!seesAll(project.id) ? '' : `<span class="secondary">${escapeHtml(project.location || 'Location not set')}</span>`}</td>`;
       if (allViewerProjects) return `<tr>${nameCell}<td>${progressBar(progress(project.id))}</td></tr>`;
       if (!seesAll(project.id)) return `<tr>${nameCell}<td colspan="3" class="muted">Assigned tasks only</td><td>${progressBar(progress(project.id))}</td></tr>`;
       return `<tr>${nameCell}<td>${badge(project.stage)}</td><td>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</td><td>${formatDate(project.end)}</td><td>${progressBar(progress(project.id))}</td></tr>`;
-    }).join('');
+    };
+    const projectTable = (projects) => `<table><thead><tr><th>Project</th>${allViewerProjects ? '' : '<th>Stage</th><th>Lead</th><th>Target finish</th>'}<th>${allViewerProjects ? 'My progress' : 'Progress'}</th></tr></thead><tbody>${projects.map(projectRow).join('')}</tbody></table>`;
+    // Projects grouped by workspace; an owner's workspace shows even before its first project.
+    const groups = data.workspaces
+      .map((workspace) => ({ workspace, projects: data.projects.filter((project) => project.workspaceId === workspace.id) }))
+      .filter((group) => group.workspace.owned || group.projects.length);
+    const workspaceSections = groups.map(({ workspace, projects }) => `<div class="workspace-group"><div class="section-heading"><h3>${escapeHtml(workspace.name)}</h3><span>${workspace.owned ? 'Your workspace · ' : ''}${projects.length} ${projects.length === 1 ? 'project' : 'projects'}</span></div>
+      ${workspace.owned ? workspaceUsage(workspace) : ''}
+      <div class="panel table-wrap stack-sm ${allViewerProjects ? 'viewer-table' : ''}">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>${slotsLeft(workspace) > 0 ? 'Create your first project to start tracking work.' : ''}</div>`}</div></div>`).join('');
+    const noWorkspace = ownedWorkspaces().length ? '' : `<p class="contact-note">${NO_WORKSPACE}</p>`;
     $('#view').innerHTML = `<div class="content">
       <div class="page-title-row"><div><p class="eyebrow">Site overview</p><h1>Good ${new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'}.</h1><p class="subhead">A clear view of your active work and upcoming dates.</p></div></div>
       <section class="overview-intro"><div class="intro-copy"><p class="eyebrow">Current workload</p><h2>${hasViewerProjects ? `${data.projects.length} projects in your workspace` : `${active} active ${active === 1 ? 'project' : 'projects'} across your sites`}</h2><p>${hasViewerProjects ? 'Track the work available to you and keep upcoming dates in view.' : 'Keep deadlines visible, resolve blocked work, and track each project from planning through completion.'}</p></div><div class="intro-right"><div><strong>${open.length}</strong><span>open tasks to move forward</span></div></div></section>
       <section class="stats" aria-label="Summary"><div class="stat"><span>Total projects</span><strong>${data.projects.length}</strong><small>Available to you</small></div><div class="stat"><span>${hasViewerProjects ? 'Visible tasks' : 'Active projects'}</span><strong>${hasViewerProjects ? data.tasks.length : active}</strong><small>${hasViewerProjects ? 'In your workspace' : 'In progress now'}</small></div><div class="stat"><span>Due in 7 days</span><strong>${dueSoon}</strong><small>Open tasks</small></div><div class="stat"><span>Overdue tasks</span><strong>${overdue}</strong><small>Needs attention</small></div></section>
-      <div class="section-heading"><h2>Projects</h2><span><label class="archived-filter"><input type="checkbox" id="archivedFilter" ${showArchived ? 'checked' : ''}> Archived</label> ${data.projects.length} total</span></div><div class="panel table-wrap ${allViewerProjects ? 'viewer-table' : ''}">${data.projects.length ? `<table><thead><tr><th>Project</th>${allViewerProjects ? '' : '<th>Stage</th><th>Lead</th><th>Target finish</th>'}<th>${allViewerProjects ? 'My progress' : 'Progress'}</th></tr></thead><tbody>${projectRows}</tbody></table>` : `<div class="empty"><strong>No projects yet</strong>${canCreateProjects() ? 'Create your first project to start tracking work.<br><button type="button" class="button primary" data-add="project">New project</button>' : 'An admin will add you to a project.'}</div>`}</div>
+      <div class="section-heading"><h2>Projects</h2><span><label class="archived-filter"><input type="checkbox" id="archivedFilter" ${showArchived ? 'checked' : ''}> Archived</label> ${data.projects.length} total</span></div>${noWorkspace}
+      ${workspaceSections || '<div class="panel"><div class="empty"><strong>No projects yet</strong>You will see a project here once someone adds you to it.</div></div>'}
       <div class="section-heading"><h2>Upcoming milestones</h2><span>Across all projects</span></div><div class="panel">${nextMilestones.length ? `<div class="mini-list">${nextMilestones.map((milestone) => milestoneRow(milestone, true)).join('')}</div>` : `<div class="empty"><strong>No upcoming milestones</strong>Add a milestone within a project to see it here.</div>`}</div>
     </div>`;
   }
@@ -385,9 +408,11 @@ import { leaveSystem, renderSystem } from './system.js';
     return members;
   }
 
-  async function openDialog(type, item = null) {
+  async function openDialog(type, item = null, workspaceId = null) {
     const projectId = item?.projectId || selectedProjectId;
-    if (type === 'project' && (item ? !can(item.id, 'project') : !canCreateProjects())) return;
+    if (type === 'project' && !item && !ownedWorkspaces().length) return;
+    if (type === 'project' && !item && !canCreateProjects()) { toast(NO_SLOT); return; }
+    if (type === 'project' && item && !can(item.id, 'project')) return;
     if (type === 'milestone' && !can(projectId, 'milestones')) return;
     if (type === 'task' && !can(projectId, 'tasks')) return;
     const dialog = $(`#${type}Dialog`);
@@ -425,6 +450,13 @@ import { leaveSystem, renderSystem } from './system.js';
     if (type === 'project') {
       form.elements.leadEmail.readOnly = Boolean(item) && !can(item.id, 'owners');
       form.dataset.leadEmail = form.elements.leadEmail.value;
+      // A new project takes a slot in a workspace you own; the choice shows only when there are several.
+      const open = ownedWorkspaces().filter((workspace) => slotsLeft(workspace) > 0);
+      const select = form.elements.workspaceId;
+      select.innerHTML = item ? '' : open.map((workspace) => `<option value="${escapeHtml(workspace.id)}">${escapeHtml(workspace.name)} · ${slotsLeft(workspace)} left</option>`).join('');
+      if (workspaceId) select.value = workspaceId;
+      select.disabled = Boolean(item);
+      $('#projectWorkspaceField').hidden = Boolean(item) || open.length < 2;
     }
     if (item && type !== 'project') {
       const derived = type === 'task'
@@ -565,7 +597,7 @@ import { leaveSystem, renderSystem } from './system.js';
       if (userId === primaryId) controls = tag('Primary owner');
       else if (role === 'owner' && userId === currentUser?.id) controls = `${tag('Owner')}<button class="button subtle" type="button" data-step-down="${id}">Step down</button>`;
       else if (!changeable) controls = tag(title(role));
-      else controls = `${role === 'owner' ? `<button class="button subtle" type="button" data-make-primary="${id}" data-member-name="${name}">Make primary owner</button>` : ''}<select data-member-role="${id}" data-member-name="${name}" aria-label="Role for ${name}">${roles.map((value) => `<option value="${value}" ${role === value ? 'selected' : ''}>${title(value)}</option>`).join('')}</select><button class="icon-button" type="button" data-remove-member="${id}" aria-label="Remove ${name}">×</button>`;
+      else controls = `<select data-member-role="${id}" data-member-name="${name}" aria-label="Role for ${name}">${roles.map((value) => `<option value="${value}" ${role === value ? 'selected' : ''}>${title(value)}</option>`).join('')}</select><button class="icon-button" type="button" data-remove-member="${id}" aria-label="Remove ${name}">×</button>`;
       return `<div class="member-row"><div><strong>${name}</strong><span>@${escapeHtml(member.username)}${member.email ? ` · ${escapeHtml(member.email)}` : ''}</span></div><div class="member-controls">${controls}</div></div>`;
     });
     const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.email)}</strong><span>Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span>${!needsOwner(invite.role) || can(projectId, 'owners') ? `<button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button>` : ''}</div></div>`);
@@ -645,6 +677,7 @@ import { leaveSystem, renderSystem } from './system.js';
       }
       return openDialog(target.dataset.add);
     }
+    if (target.dataset.newProject) return openDialog('project', null, target.dataset.newProject);
     if (target.dataset.manageMembers) return openMembersDialog(target.dataset.manageMembers);
     if (target.dataset.editProject) return openDialog('project', data.projects.find((item) => item.id === target.dataset.editProject));
     if (target.dataset.editTask) return openDialog('task', data.tasks.find((item) => item.id === target.dataset.editTask));
@@ -711,11 +744,6 @@ import { leaveSystem, renderSystem } from './system.js';
       const projectId = $('#membersDialog').dataset.projectId;
       if (!confirm('Step down to manager? Another owner can make you an owner again.')) return;
       return memberAction(projectId, () => api.updateMember(projectId, target.dataset.stepDown, 'manager'), 'You are now a manager');
-    }
-    if (target.dataset.makePrimary) {
-      const projectId = $('#membersDialog').dataset.projectId;
-      if (!confirm(`Make ${target.dataset.memberName} the primary owner? You stay on as a co-owner.`)) return;
-      return memberAction(projectId, () => api.setPrimaryOwner(projectId, target.dataset.makePrimary), 'Primary owner changed');
     }
     if (target.dataset.removeMember) {
       const projectId = $('#membersDialog').dataset.projectId;
@@ -999,8 +1027,6 @@ import { leaveSystem, renderSystem } from './system.js';
   const showAccount = () => {
     refreshTelegram();
     $('#accountName').textContent = currentUser.name || currentUser.username;
-    $('#newProjectButton').hidden = $('#addProjectNav').hidden = $('#adminNav').hidden = !canCreateProjects();
-    $('#systemNav').hidden = currentUser.platformRole !== 'superadmin';
   };
   $('#refreshButton').addEventListener('click', async () => {
     try { membersByProject.clear(); refreshMyInvitations(); await refreshWorkspace('Workspace refreshed'); }

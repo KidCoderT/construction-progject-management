@@ -16,8 +16,9 @@ import (
 
 const svgType = "image/svg+xml"
 
-// uploadFile streams one multipart file to disk. The permission check runs
-// before any bytes are read; the type comes from the content, not the client.
+// uploadFile streams one multipart file to disk. The permission and storage
+// checks run before any bytes are read; the type comes from the content, not
+// the client.
 func (s *server) uploadFile(parentType string) userHandler {
 	return func(w http.ResponseWriter, r *http.Request, u *store.User) error {
 		parentID, err := pathID(r, "id")

@@ -140,7 +140,40 @@ func (s *server) systemDeleteProject(w http.ResponseWriter, r *http.Request, u *
 	return remove(w, r, u, func(ctx context.Context, _, id string) error { return s.Store.DeleteProject(ctx, u, id) })
 }
 
-func (s *server) systemSetOwner(w http.ResponseWriter, r *http.Request, u *store.User) error {
+// --- workspaces and payments ------------------------------------------------------
+
+func (s *server) adminWorkspaces(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	list, err := s.Store.AdminWorkspaces(r.Context(), u)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"workspaces": list})
+}
+
+func (s *server) systemWorkspaces(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	list, err := s.Store.SystemWorkspaces(r.Context(), u)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"workspaces": list})
+}
+
+func (s *server) systemCreateWorkspace(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	in, err := decode[struct {
+		Name  string `json:"name"`
+		Owner string `json:"owner"` // username or email of an existing account
+	}](w, r)
+	if err != nil {
+		return err
+	}
+	ws, err := s.Store.CreateWorkspace(r.Context(), u, in.Name, in.Owner)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 201, ws)
+}
+
+func (s *server) systemSetWorkspaceOwner(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	id, err := pathID(r, "id")
 	if err != nil {
 		return err
@@ -151,8 +184,36 @@ func (s *server) systemSetOwner(w http.ResponseWriter, r *http.Request, u *store
 	if err != nil {
 		return err
 	}
-	if _, _, err := s.Store.RecoverOwner(r.Context(), u, id, in.User); err != nil {
+	if _, _, err := s.Store.SetWorkspaceOwner(r.Context(), u, id, in.User); err != nil {
 		return err
 	}
 	return noContent(w)
+}
+
+func (s *server) systemPayments(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	payments, err := s.Store.Payments(r.Context(), u, id)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"payments": payments})
+}
+
+func (s *server) systemRecordPayment(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	in, err := decode[store.PaymentInput](w, r)
+	if err != nil {
+		return err
+	}
+	p, err := s.Store.RecordPayment(r.Context(), u, id, in)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 201, p)
 }

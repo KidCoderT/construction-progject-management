@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"fieldline/internal/db"
@@ -12,12 +13,13 @@ import (
 // --- projects -------------------------------------------------------------------
 
 type ProjectInput struct {
-	Name      string `json:"name"`
-	Location  string `json:"location"`
-	LeadEmail string `json:"leadEmail"`
-	Start     string `json:"start"`
-	End       string `json:"end"`
-	Stage     string `json:"stage"`
+	WorkspaceID string `json:"workspaceId"` // required only of someone who owns several
+	Name        string `json:"name"`
+	Location    string `json:"location"`
+	LeadEmail   string `json:"leadEmail"`
+	Start       string `json:"start"`
+	End         string `json:"end"`
+	Stage       string `json:"stage"`
 }
 
 type ProjectPatch struct {
@@ -57,10 +59,9 @@ func leadEmail(s string) (string, error) {
 	return normalizeEmail(s)
 }
 
+// CreateProject takes a paid slot in a workspace the user owns, and makes
+// them the project's primary owner.
 func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*Project, error) {
-	if !u.CanCreateProjects() {
-		return nil, fail(403, "Only admins can create projects")
-	}
 	lead, err := leadEmail(in.LeadEmail)
 	if err != nil {
 		return nil, err
@@ -72,8 +73,12 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		return nil, err
 	}
 	err = s.db.Tx(ctx, func(tx db.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO projects (id, name, location, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Name, p.Location, p.Start, p.End, p.Stage, u.ID, u.ID, now, now)
+		workspaceID, err := useSlot(ctx, tx, u.ID, in.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO projects (id, workspace_id, name, location, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, workspaceID, p.Name, p.Location, p.Start, p.End, p.Stage, u.ID, u.ID, now, now)
 		if err != nil {
 			return err
 		}
@@ -181,6 +186,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		if p, err = getProject(ctx, tx, id); err != nil {
 			return err
 		}
+		before := *p
 		p.Name, p.Location = or(in.Name, p.Name), or(in.Location, p.Location)
 		p.Start, p.End, p.Stage = or(in.Start, p.Start), or(in.End, p.End), or(in.Stage, p.Stage)
 		if err := checkProject(p); err != nil {
@@ -207,6 +213,9 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		if err != nil {
 			return err
 		}
+		if err := auditRename(ctx, tx, userID, &before, p); err != nil {
+			return err
+		}
 		if p, err = getProject(ctx, tx, id); err != nil {
 			return err
 		}
@@ -218,6 +227,23 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		s.emit(notices)
 	}
 	return p, err
+}
+
+// auditRename records a new name or location, so a paid project reused for
+// another job shows in the audit log.
+func auditRename(ctx context.Context, tx db.Tx, userID string, before, after *Project) error {
+	var changes []string
+	if after.Name != before.Name {
+		changes = append(changes, fmt.Sprintf("renamed project %q to %q", before.Name, after.Name))
+	}
+	if after.Location != before.Location {
+		changes = append(changes, fmt.Sprintf("moved %q from %q to %q", after.Name, before.Location, after.Location))
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	summary := strings.Join(changes, " and ")
+	return audit(ctx, tx, userID, after.ID, "project.update", "%s", strings.ToUpper(summary[:1])+summary[1:])
 }
 
 // DeleteProject deletes an archived project and everything in it. Only a
@@ -517,83 +543,6 @@ func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID s
 		}
 		return audit(ctx, tx, userID, projectID, "member.role", "Made %s %s on %s", describe(ctx, tx, memberID), role, projectName(ctx, tx, projectID))
 	})
-}
-
-// SetPrimaryOwner hands the primary owner's title to a co-owner. The old
-// primary owner stays on as a co-owner.
-func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID string) error {
-	return s.db.Tx(ctx, func(tx db.Tx) error {
-		if _, err := projectRole(ctx, tx, projectID, userID); err != nil {
-			return err
-		}
-		if err := requireActive(ctx, tx, projectID); err != nil {
-			return err
-		}
-		primary, err := primaryOwner(ctx, tx, projectID)
-		if err != nil {
-			return err
-		}
-		if primary != userID {
-			return fail(403, "Only the primary owner can hand over the title")
-		}
-		if role, err := projectRole(ctx, tx, projectID, memberID); memberID == userID || role != Owner {
-			if err != nil && !isNotFound(err) {
-				return err
-			}
-			return invalid("Make them a co-owner first")
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE projects SET primary_owner_id = ? WHERE id = ?`, memberID, projectID); err != nil {
-			return err
-		}
-		return audit(ctx, tx, userID, projectID, "project.owner", "Made %s primary owner of %s", describe(ctx, tx, memberID), projectName(ctx, tx, projectID))
-	})
-}
-
-// RecoverOwner makes an account the primary owner of a project, named by
-// id or by its exact name, adding them as an owner if needed. It is the way
-// out when the primary owner has left: a superadmin's, or the command
-// line's when actor is nil.
-func (s *Store) RecoverOwner(ctx context.Context, actor *User, project, identifier string) (*Project, *User, error) {
-	actorID, via := "", " from the command line"
-	if actor != nil {
-		if err := requireSuperadmin(actor); err != nil {
-			return nil, nil, err
-		}
-		actorID, via = actor.ID, ""
-	}
-	identifier = strings.ToLower(strings.TrimSpace(identifier))
-	var p *Project
-	var u *User
-	err := s.db.Tx(ctx, func(tx db.Tx) error {
-		ids, err := list(ctx, tx, scanString, `SELECT id FROM projects WHERE id = ? OR name = ?`, project, project)
-		switch {
-		case err != nil:
-			return err
-		case len(ids) == 0:
-			return fail(404, "No project with that id or name")
-		case len(ids) > 1:
-			return invalid("Several projects are named %q; use the project id", project)
-		}
-		if p, err = getProject(ctx, tx, ids[0]); err != nil {
-			return err
-		}
-		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM users u WHERE u.username = ? OR u.email = ?`, identifier, identifier)
-		if u, err = scanUser(row.Scan); err != nil {
-			return notFoundIf(err, "No account with that username or email")
-		}
-		if err := joinProject(ctx, tx, p.ID, u.Email, u.ID, Owner); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, Owner, p.ID, u.ID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE projects SET primary_owner_id = ? WHERE id = ?`, u.ID, p.ID); err != nil {
-			return err
-		}
-		p.PrimaryOwnerID = u.ID
-		return audit(ctx, tx, actorID, p.ID, "project.owner", "Made %s primary owner of %q%s", describe(ctx, tx, u.ID), p.Name, via)
-	})
-	return p, u, err
 }
 
 // RemoveMember also drops the member's task assignments and subtask ownership.

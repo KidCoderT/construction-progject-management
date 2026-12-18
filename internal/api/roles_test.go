@@ -40,7 +40,7 @@ func TestRoles(t *testing.T) {
 	ctx := context.Background()
 	n := 0
 	newPerson := h.newPerson
-	primary := newPerson(store.Admin)
+	primary := h.newClient()
 	p := str(h.expect(201, "POST", "/projects", J{"name": "Roles", "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body, "id")
 	// join adds a new account to the project with role, as the primary owner would.
 	join := func(role store.Role) person {
@@ -211,7 +211,7 @@ func TestRoles(t *testing.T) {
 		}, [5]int{204, 204, 403, 403, 403}},
 		{"hand over the primary title", func(w person) resp {
 			return h.request("POST", "/projects/"+p+"/primary-owner", J{"userId": join(store.Owner).ID}, w.cookie)
-		}, [5]int{skip, 403, 403, 403, 403}}, // the primary owner's handover is below
+		}, [5]int{404, 404, 404, 404, 404}}, // gone: the workspace owner is the primary owner
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -309,20 +309,10 @@ func TestRoles(t *testing.T) {
 		h.expect(403, "PATCH", "/projects/"+p+"/members/"+w.ID, J{"role": "editor"}, w.cookie)
 	})
 
-	t.Run("the primary owner hands the title to a co-owner", func(t *testing.T) {
-		h.expect(400, "POST", "/projects/"+p+"/primary-owner", J{"userId": editor.ID}, primary.cookie)
-		h.expect(400, "POST", "/projects/"+p+"/primary-owner", J{"userId": primary.ID}, primary.cookie)
-		h.expect(400, "POST", "/projects/"+p+"/primary-owner", J{"userId": outsider.ID}, primary.cookie)
-		h.expect(204, "POST", "/projects/"+p+"/primary-owner", J{"userId": coOwner.ID}, primary.cookie)
+	t.Run("the primary owner can't hand the title to a co-owner", func(t *testing.T) {
+		h.expect(404, "POST", "/projects/"+p+"/primary-owner", J{"userId": coOwner.ID}, primary.cookie)
 		project := find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", p)
-		check(t, str(project, "primaryOwnerId") == coOwner.ID && str(project, "role") == "owner", "after handover: %v", project)
-		// The old primary owner is now a co-owner, so the new one can demote them, not the other way round.
-		h.expect(409, "PATCH", "/projects/"+p+"/members/"+coOwner.ID, J{"role": "manager"}, primary.cookie)
-		h.expect(403, "POST", "/projects/"+p+"/primary-owner", J{"userId": coOwner.ID}, primary.cookie)
-		h.expect(204, "POST", "/projects/"+p+"/primary-owner", J{"userId": primary.ID}, coOwner.cookie)
-		var audited int
-		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.owner'`).Scan(&audited)
-		check(t, audited == 2, "handovers audited: %d", audited)
+		check(t, str(project, "primaryOwnerId") == primary.ID, "still the workspace owner: %v", project)
 	})
 
 	t.Run("the project lead is a person who becomes a co-owner after accepting", func(t *testing.T) {
@@ -388,36 +378,35 @@ func TestRoles(t *testing.T) {
 		check(t, audited == 6, "lead changes audited: %d", audited)
 	})
 
-	t.Run("fieldline project set-owner recovers a project", func(t *testing.T) {
+	t.Run("fieldline workspace set-owner hands every project to someone", func(t *testing.T) {
 		create := func(name string) string {
 			return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body, "id")
 		}
 		id := create("Orphan")
 		h.storeJoin(primary.User, id, viewer.User, store.Viewer)
-		// The primary owner's account is gone.
-		h.sql(`DELETE FROM project_memberships WHERE project_id = ? AND user_id = ?`, id, primary.ID)
-		h.sql(`UPDATE projects SET primary_owner_id = NULL WHERE id = ?`, id)
+		workspace := primary.Username + " builders"
 
-		p, u, err := h.store.RecoverOwner(ctx, nil, "Orphan", viewer.Username)
-		check(t, err == nil && u.ID == viewer.ID && p.ID == id, "by name: %v", err)
+		w, u, err := h.store.SetWorkspaceOwner(ctx, nil, workspace, viewer.Username)
+		check(t, err == nil && u.ID == viewer.ID && w.OwnerID == viewer.ID, "by name: %v", err)
 		project := find(h.expect(200, "GET", "/workspace", nil, viewer.cookie).body, "projects", "id", id)
-		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == viewer.ID, "viewer recovered the project: %v", project)
-		_, _, err = h.store.RecoverOwner(ctx, nil, id, outsider.Email)
+		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == viewer.ID, "viewer owns the project: %v", project)
+		check(t, roleOf(h, p, viewer.ID, viewer.cookie) == "owner", "and every other project in the workspace")
+		_, _, err = h.store.SetWorkspaceOwner(ctx, nil, w.ID, primary.Email)
 		check(t, err == nil, "by id and email: %v", err)
-		project = find(h.expect(200, "GET", "/workspace", nil, outsider.cookie).body, "projects", "id", id)
-		check(t, str(project, "role") == "owner" && str(project, "primaryOwnerId") == outsider.ID, "an outsider joins as primary owner: %v", project)
-		check(t, roleOf(h, id, viewer.ID, outsider.cookie) == "owner", "the previous primary owner stays a co-owner")
+		project = find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", id)
+		check(t, str(project, "primaryOwnerId") == primary.ID, "handed back: %v", project)
+		check(t, roleOf(h, id, viewer.ID, primary.cookie) == "owner", "the previous owner stays a co-owner")
 		var audited int
-		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.owner' AND actor_user_id IS NULL`).Scan(&audited)
-		check(t, audited == 2, "recoveries audited: %d", audited)
+		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'workspace.owner' AND actor_user_id IS NULL AND workspace_id = ?`, w.ID).Scan(&audited)
+		check(t, audited == 2, "owner changes audited: %d", audited)
 
-		create("Twin")
-		create("Twin")
-		_, _, err = h.store.RecoverOwner(ctx, nil, "Twin", viewer.Username)
+		h.workspace(outsider.Email, "Twin", 0, 0)
+		h.workspace(outsider.Email, "Twin", 0, 0)
+		_, _, err = h.store.SetWorkspaceOwner(ctx, nil, "Twin", viewer.Username)
 		check(t, isStatus(err, 400), "ambiguous name: %v", err)
-		_, _, err = h.store.RecoverOwner(ctx, nil, "Nowhere", viewer.Username)
-		check(t, isStatus(err, 404), "unknown project: %v", err)
-		_, _, err = h.store.RecoverOwner(ctx, nil, id, "nobody")
+		_, _, err = h.store.SetWorkspaceOwner(ctx, nil, "Nowhere", viewer.Username)
+		check(t, isStatus(err, 404), "unknown workspace: %v", err)
+		_, _, err = h.store.SetWorkspaceOwner(ctx, nil, w.ID, "nobody")
 		check(t, isStatus(err, 404), "unknown account: %v", err)
 	})
 }

@@ -82,7 +82,7 @@ func (s *server) requestPasswordReset(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if s.Mailer == nil || !s.Mailer.Enabled() {
-			return &store.Error{Status: 503, Msg: "Password reset email isn't set up here. Ask an admin to reset your password."}
+			return &store.Error{Status: 503, Msg: "Password reset email isn't set up here. Ask us to reset your password."}
 		}
 		id := strings.ToLower(strings.TrimSpace(in.Identifier))
 		if !s.resetsByIP.Allow(s.clientIP(r)) || !s.resetsByName.Allow(id) {
@@ -282,23 +282,6 @@ func (s *server) removeMember(w http.ResponseWriter, r *http.Request, u *store.U
 	return noContent(w)
 }
 
-func (s *server) setPrimaryOwner(w http.ResponseWriter, r *http.Request, u *store.User) error {
-	projectID, err := pathID(r, "id")
-	if err != nil {
-		return err
-	}
-	in, err := decode[struct {
-		UserID string `json:"userId"`
-	}](w, r)
-	if err != nil {
-		return err
-	}
-	if err := s.Store.SetPrimaryOwner(r.Context(), u.ID, projectID, in.UserID); err != nil {
-		return err
-	}
-	return noContent(w)
-}
-
 func (s *server) contacts(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	contacts, err := s.Store.Contacts(r.Context(), u.ID, r.URL.Query().Get("project"))
 	if err != nil {
@@ -323,7 +306,7 @@ func (s *server) checkEmail(ctx context.Context, address string) error {
 	return nil
 }
 
-var errNoMail = &store.Error{Status: 503, Msg: "Invitations go out by email, which isn't set up here. Ask an admin to set up email."}
+var errNoMail = &store.Error{Status: 503, Msg: "Invitations go out by email, which isn't set up here. Ask us to set up email."}
 
 func (s *server) mailOn() bool { return s.Mailer != nil && s.Mailer.Enabled() }
 

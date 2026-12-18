@@ -28,16 +28,22 @@ The browser only talks to the same-origin server under `/projects/api/`.
   `.env.example`.
 - `go run ./cmd/fieldline migrate`. The server refuses to start while
   migrations are pending.
-- `go run ./cmd/fieldline admin create [--superadmin] [--name N] <username> <email>`.
+- `go run ./cmd/fieldline user create [--superadmin] [--name N] <username> <email>`
+  makes a member, or a superadmin with `--superadmin`.
   - The first account is always a superadmin.
   - It prompts for the password, or reads it from stdin when piped.
 - `go run ./cmd/fieldline user reset-password <username|email>`.
-- `go run ./cmd/fieldline project set-owner <project> <username|email>` makes
-  someone the primary owner of a project (by id or exact name), adding them as
-  an owner if needed. It is the recovery path when the primary owner leaves;
-  superadmins also have it as `POST /system/projects/{id}/owner {user}`.
+- `go run ./cmd/fieldline workspace create <name> <username|email>`,
+  `workspace set-owner <workspace> <username|email>` and
+  `workspace pay <workspace> --slots N --storage-gb N [--amount A] [--currency C]
+  [--method M] [--reference R] [--note N] [--received YYYY-MM-DD]` do from the
+  command line what the System page does (workspace by id or exact name;
+  `--amount` in major units, `--method` defaults to `comp`).
+  `workspace set-owner` is the recovery path when a client's owner leaves.
 - `go run ./cmd/fieldline seed` loads demo data. It is re-runnable and replaces
-  only the demo-named projects.
+  only the demo projects in the "Demo workspace" that the first superadmin
+  owns (never another account's workspace of that name), creating it on the
+  first run. `comp` payments keep its paid slots at least `slots_used`.
 - `go run ./cmd/fieldline mail test <address>` sends one email to check the
   Gmail credentials.
 - `go run ./cmd/fieldline telegram connect-ops` links the developer's chat to
@@ -82,34 +88,67 @@ The browser only talks to the same-origin server under `/projects/api/`.
 
 ## Rules that matter
 
-- **Platform roles** are `superadmin`, `admin` and `member`.
-  - Only admins and superadmins create projects; the UI hides the button for
-    everyone else.
+- **Platform roles** are `superadmin` and `member`. There is no platform admin.
+- **Workspaces** (`internal/store/workspaces.go`). Each client owns a workspace;
+  every project belongs to one (`projects.workspace_id`).
+  - Only superadmins create workspaces (for an existing, enabled account; a
+    disabled one is 400 here and as a new owner), change a
+    workspace's owner and record payments: `GET|POST /system/workspaces`,
+    `POST /system/workspaces/{id}/owner {user}`,
+    `GET|POST /system/workspaces/{id}/payments`.
+  - **Payments** are append-only; no route changes or deletes one. A mistake is
+    fixed with a correcting row, which may carry negative `slots` or
+    `storage_bytes` but never leaves fewer slots than `slots_used` or less
+    storage than the workspace stores (400, checked in the inserting
+    transaction). Bounds, in the API and the CLI: `amountMinor` within ±10^13
+    (negative is a refund), `slots` within ±10000, `storageBytes` within ±2^50;
+    anything else, NaN or infinite is 400. Manual methods are
+    `bank`, `upi`, `cheque`, `cash` and `comp`; `gateway`, `provider` and
+    `provider_ref` are reserved for a payment gateway. No price is in the code.
+  - **Slots.** A workspace's slots are `sum(payments.slots)`. `CreateProject`
+    needs a workspace the caller owns (`workspaceId`, or their only one) and
+    takes a slot with one `UPDATE … WHERE slots_used < sum(slots)` (`useSlot`):
+    no row changed is **402**; owning no workspace is **403** "Contact us to get
+    your own workspace". Archive and delete never return a slot.
+  - The workspace owner is the primary owner of every project in it. Changing
+    the owner (`SetWorkspaceOwner`) makes the new person an owner member and
+    primary owner of every project, archived ones too; the old owner stays a
+    co-owner.
+  - `GET /workspace` lists `workspaces` (those the caller owns or holds a
+    project in, each with `owned`) and tags each project with `workspaceId`.
+    Only the owner gets `slotsBought`, `slotsUsed`, `storageBytes` and
+    `storageUsed`.
   - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
-    `web/src/admin.js`, read-only) returns 404 to members. An admin sees only the
-    projects they own (`ownedBy`), the people in them (without when their
-    account was created or last seen: that is app-wide activity, which only
-    `/system/users` shows), and those projects' audit entries (`GET /admin/audit?project=&user=&before=&limit=`); a
+    `web/src/admin.js`, read-only) is the workspace owner's view: the projects
+    in the workspaces they own (`ownedBy`), the people in them (without when
+    their account was created or last seen: that is app-wide activity, which
+    only `/system/users` shows), those workspaces' audit entries
+    (`GET /admin/audit?project=&user=&before=&limit=`; an entry a superadmin
+    made shows no actor, and `user` doesn't match superadmins, to anyone but a
+    superadmin) and `GET /admin/workspaces` (usage and payments, without the
+    internal note or who recorded them).
+    It is 404 to anyone who owns no workspace, co-owners included; a
     superadmin sees everything.
   - Account actions (create, disable, set a password, change the platform
-    role, so also making someone an admin) live under `/system/users` and are
-    for superadmins only; everyone else gets 404 on every `/system/*` route.
-    Nobody changes their own account there. Admins manage people per
-    project, through the People routes. The System portal
-    (`web/src/system.js`, shown only to superadmins) also has
+    role) live under `/system/users` and are for superadmins only; everyone
+    else gets 404 on every `/system/*` route. Nobody changes their own account
+    there. Owners manage people per project, through the People routes. The
+    System portal (`web/src/system.js`, shown only to superadmins) also has
     `GET /system/status`, `GET /system/audit` (everything),
-    `GET /system/projects` (every project, archived ones first) and owner
-    recovery.
+    `GET /system/projects` (every project, archived ones first) and the
+    workspace routes above.
   - Owners archive projects; only a superadmin deletes one, and only once it
     is archived (`DELETE /system/projects/{id}`, 409 otherwise).
-- **Audit log.** Account changes, project create/delete/archive, member role
-  changes and removals, invitations (sent, revoked, accepted, declined), note
-  and file deletes and restores, and
-  task, subtask and milestone deletes call `audit()` inside the same
-  transaction. Summaries are written as text at the time, so they survive
-  deletions. Each entry records its project (`audit_log.project_id`, kept
-  after the project is deleted); account-level actions pass `""` and have
-  none.
+- **Audit log.** Account changes, workspace creation and owner changes,
+  payments, project create/delete/archive, a project's rename or new location
+  (`project.update`, so reuse of a paid project shows), member role changes
+  and removals, invitations (sent, revoked, accepted, declined), note and file
+  deletes and restores, and task, subtask and milestone deletes call `audit()`
+  (or `auditWorkspace()`) inside the same transaction. Summaries are written
+  as text at the time, so they survive deletions. Each entry records its
+  project (`audit_log.project_id`) and workspace (`audit_log.workspace_id`,
+  taken from the project), both kept after deletes; account-level actions
+  have neither.
   - A task, subtask or milestone delete names every file and note lost with
     it (`auditDelete`). `GET /tasks|subtasks|milestones/{id}/delete-preview`
     gives the confirm their counts (`{files, notes}`).
@@ -122,10 +161,10 @@ The browser only talks to the same-origin server under `/projects/api/`.
     (`can(projectId, perm)`), never role names.
   - Every store method re-checks membership.
   - Non-members get **404**; a member without the permission gets **403**.
-  - `projects.primary_owner_id` is one of the owners. Nobody can demote or
-    remove the primary owner; they hand the title to a co-owner
-    (`POST /projects/{id}/primary-owner`). Only the primary owner changes
-    co-owners, and a co-owner may step down or leave (`memberChange`).
+  - `projects.primary_owner_id` is one of the owners: the workspace owner.
+    Nobody can demote or remove the primary owner, and clients can't hand the
+    title over; only a workspace owner change moves it. Only the primary owner
+    changes co-owners, and a co-owner may step down or leave (`memberChange`).
   - Viewers see every milestone but only the tasks assigned to them or holding
     a subtask they own.
   - A viewer works on a task assigned to them or holding a subtask they own,
@@ -135,8 +174,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - **Archived projects** (`projects.archived_at`) are read-only. Owners archive
   and unarchive (`PermArchive`, `POST /projects/{id}/archive|unarchive`).
   - `requirePerm` answers every change with **409** "Project is archived";
-    writes that skip it (`requireWork`, `requireAuthorOr`, `SetPrimaryOwner`)
-    call `requireActive`. Reads and unarchiving use `requireRole`.
+    writes that skip it (`requireWork`, `requireAuthorOr`) call
+    `requireActive`. A workspace owner change reaches archived projects too. Reads and unarchiving use `requireRole`.
   - `GET /workspace` leaves archived projects out unless `?archived=1`
     (`memberOf`). Reminders, `/today` and `/done` leave them out too.
   - Invitations to an archived project stay open but can't be accepted or
@@ -172,7 +211,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     response or screen ever carries it. An existing account gets a notice
     instead (Telegram when linked, and email) naming the inviter, the project
     and the role.
-  - `GET /contacts?project=` suggests the people from every project where you
+  - `GET /contacts?project=` suggests the people from the projects in that
+    project's workspace (without `project`: the workspaces you own) where you
     are an owner or manager, minus yourself and that project's members. With
     `project`, it's empty unless you are an owner or manager there.
   - Accepting the link creates the account (name, username, password), signs
@@ -213,6 +253,15 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Allowed types are jpeg, png, gif, webp, svg and pdf.
   - SVG is always served as an attachment, with a sandbox CSP.
   - The size cap is `FILES_MAX_BYTES`.
+  - **Storage.** A workspace's allowance is `sum(payments.storage_bytes)`; its
+    use is `sum(attachments.size_bytes)` over its projects, soft-deleted files
+    included until purged. An upload past it is **402** "Storage is full":
+    before any bytes are read, `UploadTarget` refuses only a workspace that is
+    already full (stored >= allowance); it never compares a declared size (body
+    length, Telegram's `file_size`), which would reveal the free storage to
+    anyone who can upload. `AddAttachment` checks the real size inside the
+    write, after the type was accepted, holding the workspace row. A refused
+    upload leaves no file. Everything else keeps working.
 - **Deleted notes and files** are soft-deleted (`deleted_at`,
   `deleted_by_user_id`) and audited. Authors delete their own; `PermDelete`
   deletes anyone's, lists them (`GET /projects/{id}/deleted`, the last

@@ -307,11 +307,16 @@ func requireWork(ctx context.Context, q querier, userID, parentType, parentID st
 // --- attachments ------------------------------------------------------------------
 
 // UploadTarget checks, before any bytes are read, that the user may attach a
-// file to the task or milestone, and returns its project.
+// file to the task or milestone and that its workspace isn't already full.
+// It returns the project. AddAttachment checks the real size. A declared
+// size is never used here: comparing it with the room left would tell anyone
+// who can upload exactly how much is free.
 func (s *Store) UploadTarget(ctx context.Context, userID, parentType, parentID string) (projectID string, err error) {
 	err = s.db.Read(ctx, func(tx db.Tx) error {
-		projectID, _, err = requireWork(ctx, tx, userID, parentType, parentID)
-		return err
+		if projectID, _, err = requireWork(ctx, tx, userID, parentType, parentID); err != nil {
+			return err
+		}
+		return roomFor(ctx, tx, projectID, 1, false) // refuses only when stored >= allowance
 	})
 	return projectID, err
 }
@@ -413,6 +418,9 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment,
 		// Re-check inside the write: the parent or the grant may have gone
 		// while the upload streamed.
 		if _, _, err := requireWork(ctx, tx, userID, a.ParentType, a.ParentID); err != nil {
+			return err
+		}
+		if err := roomFor(ctx, tx, a.ProjectID, a.SizeBytes, true); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, uploaded_user_id, created_at)

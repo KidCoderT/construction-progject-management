@@ -21,7 +21,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	h := newHarness(t)
-	f := &fixture{h: h, owner: h.newPerson(store.Admin), editor: h.newPerson(store.Member), viewer: h.newPerson(store.Member)}
+	f := &fixture{h: h, owner: h.newClient(), editor: h.newPerson(store.Member), viewer: h.newPerson(store.Member)}
 	f.project = str(h.expect(201, "POST", "/projects", J{"name": "Trash", "start": "2026-01-01", "end": "2026-12-31"}, f.owner.cookie).body, "id")
 	for _, w := range []struct {
 		person

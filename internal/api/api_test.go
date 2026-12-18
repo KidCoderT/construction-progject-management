@@ -387,10 +387,11 @@ func check(t *testing.T, ok bool, format string, args ...any) {
 func TestAPI(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	owner, err := h.store.CreateUser(ctx, store.NewUser{Email: "owner@example.test", Username: "siteowner", Name: "Site Owner", Password: password, Role: store.Admin})
+	owner, err := h.store.CreateUser(ctx, store.NewUser{Email: "owner@example.test", Username: "siteowner", Name: "Site Owner", Password: password})
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.clients(owner.Email)
 	outsider, err := h.store.CreateUser(ctx, store.NewUser{Email: "outside@example.test", Username: "outsider", Name: "Outsider", Password: password})
 	if err != nil {
 		t.Fatal(err)
@@ -417,12 +418,12 @@ func TestAPI(t *testing.T) {
 	outsiderCookie := h.signIn(outsider.Username)
 	session := h.expect(200, "GET", "/session", nil, ownerCookie)
 	check(t, str(field(session.body, "user"), "username") == owner.Username, "session user: %v", session.body)
-	check(t, str(field(session.body, "user"), "platformRole") == "admin", "platform role: %v", session.body)
+	check(t, str(field(session.body, "user"), "platformRole") == "member", "platform role: %v", session.body)
 
 	projectInput := func(name string) J {
 		return J{"name": name, "location": "Site", "leadEmail": "", "start": "2026-01-01", "end": "2026-12-31", "stage": "Planning"}
 	}
-	t.Run("only platform admins create projects", func(t *testing.T) {
+	t.Run("only workspace owners create projects", func(t *testing.T) {
 		h.expect(403, "POST", "/projects", projectInput("Nope"), outsiderCookie)
 		h.expect(400, "POST", "/projects", J{"name": "Bad", "start": "2026-02-01", "end": "2026-01-01"}, ownerCookie)
 		h.expect(400, "POST", "/projects", J{"name": "Bad", "start": "2026-01-01", "end": "2026-02-01", "extra": 1}, ownerCookie)
@@ -740,8 +741,8 @@ func TestContacts(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	for _, u := range []store.NewUser{
-		{Email: "boss@example.test", Username: "boss", Name: "Boss", Password: password, Role: store.Admin},
-		{Email: "other@example.test", Username: "other", Name: "Other", Password: password, Role: store.Admin},
+		{Email: "boss@example.test", Username: "boss", Name: "Boss", Password: password},
+		{Email: "other@example.test", Username: "other", Name: "Other", Password: password},
 		{Email: "alice@example.test", Username: "alice", Name: "Alice", Password: password},
 		{Email: "bob@example.test", Username: "bob", Name: "Bob", Password: password},
 		{Email: "carol@example.test", Username: "carol", Name: "Carol", Password: password},
@@ -751,6 +752,7 @@ func TestContacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	h.clients("boss@example.test", "other@example.test")
 	boss, other, alice := h.signIn("boss"), h.signIn("other"), h.signIn("alice")
 	project := func(owner, name string, members map[string]string) string {
 		id := str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-06-01"}, owner).body, "id")

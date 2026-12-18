@@ -9,18 +9,24 @@ Data access is online only.
 
 ## Access rules
 
-- **Platform roles.** A *superadmin* or *admin* can create projects. Everyone
-  else is a *member* and works only in projects they were added to. The first
-  account is created from the command line and is always a superadmin.
-- **Admin panel.** Admins and superadmins see an *Admin* entry in the sidebar;
-  for everyone else it doesn't exist (the server answers 404).
-  - It lists every account with its platform role, projects and last activity,
-    plus an activity log of account and project-access changes.
-  - You manage only accounts ranked below you: admins manage members, and a
-    superadmin manages everyone else. Nobody changes their own account there.
-  - Managing means: create an account with a temporary password, disable or
-    re-enable it (disabling signs the person out at once), or reset its
-    password. Only a superadmin changes platform roles.
+- **Platform roles.** A *superadmin* runs the platform; everyone else is a
+  *member*. The first account is created from the command line and is always
+  a superadmin.
+- **Workspaces and payments.** Each client owns a workspace. A superadmin
+  creates it for the client's account and records each payment by hand on the
+  System page; a payment grants project slots, storage, or both. The owner
+  creates a project only against a free slot (archive and delete never return
+  one) and is the primary owner of every project in the workspace. Uploads
+  stop with "Storage is full" when the storage bought is used up. Payments are
+  never edited: a correcting payment, which may be negative, fixes a mistake.
+  Someone who owns no workspace sees "Contact us to get your own workspace".
+- **Admin panel.** A workspace owner sees an *Admin* entry in the sidebar: the
+  projects left, storage, payments, the people in their projects and an
+  activity log, read-only. For everyone else it doesn't exist (404).
+- **System page.** Superadmins only: workspaces and payments, every account
+  (create with a temporary password, disable, reset a password, change the
+  platform role; nobody changes their own account), every project and the full
+  activity log.
 - **Adding people.** A project owner adds people by email, with an optional
   name and a role. If the email already has an account, that person joins
   immediately. Otherwise the owner gets a one-time sign-up link. The invitee
@@ -30,7 +36,7 @@ Data access is online only.
 - **Forgot password.** "Forgot password?" on the sign-in page emails a link
   from "Fieldline Support". It works once, expires in 1 hour, and signs the
   account out everywhere else. It needs email set up (see below); without it,
-  an admin resets the password from the admin panel.
+  a superadmin resets the password from the System page.
 - **Project roles.** Each person can have a different role in each project:
   - Owners manage the project, its people, and its milestones.
   - Editors can view and change every task.
@@ -69,7 +75,7 @@ Data access is online only.
 
 ```
 .
-├─ cmd/fieldline/        # The binary: serve, migrate, admin create, user reset-password, seed
+├─ cmd/fieldline/        # The binary: serve, migrate, user create, workspace, seed
 ├─ internal/
 │  ├─ api/               # HTTP handlers, routing, security headers, uploads, SPA serving + tests
 │  ├─ auth/              # Password hashing (argon2id), tokens, rate limits
@@ -98,7 +104,7 @@ createdb -U postgres fieldline_test
 cp .env.example .env   # DATABASE_URL points at the local fieldline database
 npm install            # Vite only
 go run ./cmd/fieldline migrate
-go run ./cmd/fieldline admin create your.username you@example.com   # prompts for a password
+go run ./cmd/fieldline user create your.username you@example.com   # prompts for a password
 go run ./cmd/fieldline                                                # API on :3000
 ```
 
@@ -152,9 +158,12 @@ monitor (UptimeRobot, Healthchecks.io) at the site; both can message Telegram.
 | --- | --- |
 | `fieldline` / `fieldline serve` | Run the server (`HOST`:`PORT`, default `127.0.0.1:3000`). |
 | `fieldline migrate` | Apply pending migrations (the server refuses to start until this is done). |
-| `fieldline admin create [--superadmin] [--name N] <username> <email>` | Create an admin. The first account is always a superadmin. Password is prompted, or read from stdin when piped. |
+| `fieldline user create [--superadmin] [--name N] <username> <email>` | Create a member, or a superadmin. The first account is always a superadmin. Password is prompted, or read from stdin when piped. |
+| `fieldline workspace create <name> <username or email>` | Give an account a workspace. It holds no slots or storage until a payment. |
+| `fieldline workspace set-owner <workspace> <username or email>` | Hand a workspace (by id or name) and all its projects to someone; they become primary owner of each. |
+| `fieldline workspace pay <workspace> --slots N --storage-gb N [--amount A] [--currency INR] [--method comp] [--reference R] [--note N] [--received YYYY-MM-DD]` | Record a payment. Negative slots or storage correct an earlier one. |
 | `fieldline user reset-password <username or email>` | Set a new password and sign that user out everywhere. |
-| `fieldline seed` | Demo data (development only). |
+| `fieldline seed` | Demo data in "Demo workspace" (development only). |
 | `fieldline mail test <address>` | Send one test email with the configured Gmail account. |
 | `fieldline telegram connect-ops` | Link your Telegram chat to the alerts bot (prints a link, waits for Start). |
 | `npm run dev:web` | Vite dev server on 5173. |
@@ -197,7 +206,7 @@ On first start, run these once:
 
 ```sh
 ./fieldline migrate
-./fieldline admin create your.username you@example.com
+./fieldline user create your.username you@example.com
 ./fieldline serve
 ```
 

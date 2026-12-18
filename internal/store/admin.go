@@ -11,23 +11,18 @@ import (
 	"fieldline/internal/db"
 )
 
-// Admin panel rules. Admins and superadmins can open the panel. An admin
-// sees only the projects they own, the people in them and their audit
-// entries; a superadmin sees everything. One person can be in several
-// admins' projects, so account actions (create, disable, set a password,
-// change the platform role) are for superadmins only. Admins manage people
-// per project. Nobody changes their own account here, so the acting
-// superadmin always remains and the last one can't be removed.
+// Admin panel rules. The panel is the workspace owner's view: an owner sees
+// the projects in the workspaces they own, the people in them, their audit
+// entries and payments (see AdminWorkspaces); a superadmin sees everything,
+// and everyone else gets 404. One person can be in several clients'
+// projects, so account actions (create, disable, set a password, change the
+// platform role) are for superadmins only. Owners manage people per project.
+// Nobody changes their own account here, so the acting superadmin always
+// remains and the last one can't be removed.
 
-// ownedBy selects the ids of the projects a user owns; bind the user id.
-var ownedBy = `SELECT project_id FROM project_memberships WHERE user_id = ? AND role IN (` + rolesWith(PermOwners) + `)`
-
-func requireAdmin(u *User) error {
-	if !u.CanCreateProjects() {
-		return fail(404, "API route not found") // hidden from members
-	}
-	return nil
-}
+// ownedBy selects the ids of the projects in the workspaces a user owns;
+// bind the user id.
+const ownedBy = `SELECT op.id FROM projects op JOIN workspaces ow ON ow.id = op.workspace_id WHERE ow.owner_user_id = ?`
 
 func requireSuperadmin(u *User) error {
 	if u.PlatformRole != Superadmin {
@@ -37,10 +32,21 @@ func requireSuperadmin(u *User) error {
 }
 
 // audit records an action in the same transaction as the change. actorID ""
-// means the command line; projectID "" means an account-level action.
+// means the command line; projectID "" means an account-level action. The
+// entry takes the project's workspace.
 func audit(ctx context.Context, tx db.Tx, actorID, projectID, action, format string, args ...any) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, actor_user_id, project_id, action, summary) VALUES (?, NULLIF(?, ''), NULLIF(?, ''), ?, ?)`,
-		db.Now(), actorID, projectID, action, fmt.Sprintf(format, args...))
+	return auditIn(ctx, tx, actorID, projectID, "", action, format, args...)
+}
+
+// auditWorkspace records an action on a workspace as a whole.
+func auditWorkspace(ctx context.Context, tx db.Tx, actorID, workspaceID, action, format string, args ...any) error {
+	return auditIn(ctx, tx, actorID, "", workspaceID, action, format, args...)
+}
+
+func auditIn(ctx context.Context, tx db.Tx, actorID, projectID, workspaceID, action, format string, args ...any) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, actor_user_id, project_id, workspace_id, action, summary)
+		VALUES (?, NULLIF(?, ''), NULLIF(?, ''), coalesce(NULLIF(?, ''), (SELECT workspace_id FROM projects WHERE id = ?)), ?, ?)`,
+		db.Now(), actorID, projectID, workspaceID, projectID, action, fmt.Sprintf(format, args...))
 	return err
 }
 
@@ -75,7 +81,7 @@ type AdminUser struct {
 }
 
 func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, error) {
-	if err := requireAdmin(actor); err != nil {
+	if err := s.requireOwnerView(ctx, actor); err != nil {
 		return nil, err
 	}
 	userScope, projectScope, args := "", "", []any{}
@@ -156,7 +162,7 @@ func adminTarget(ctx context.Context, tx db.Tx, actor *User, userID string) (*Us
 
 func (s *Store) AdminUpdateUser(ctx context.Context, actor *User, userID string, in AdminUserPatch) error {
 	if in.PlatformRole != nil {
-		if err := oneOf("Role", string(*in.PlatformRole), string(Superadmin), string(Admin), string(Member)); err != nil {
+		if err := oneOf("Role", string(*in.PlatformRole), string(Superadmin), string(Member)); err != nil {
 			return err
 		}
 	}
@@ -211,7 +217,7 @@ func (s *Store) AdminSetPassword(ctx context.Context, actor *User, userID, passw
 type AuditEntry struct {
 	ID        int64   `json:"id"`
 	At        string  `json:"at"`
-	Actor     *string `json:"actor"`     // nil: the command line
+	Actor     *string `json:"actor"`     // nil: the command line, or a superadmin hidden from the viewer
 	ProjectID *string `json:"projectId"` // nil: an account-level action
 	Action    string  `json:"action"`
 	Summary   string  `json:"summary"`
@@ -225,10 +231,11 @@ type AuditQuery struct {
 	Limit     int64
 }
 
-// AuditLog returns entries newest first. An admin sees only the entries of
-// projects they own; account-level entries are for superadmins.
+// AuditLog returns entries newest first. A workspace owner sees only the
+// entries of the workspaces they own, those of deleted projects too;
+// account-level entries are for superadmins.
 func (s *Store) AuditLog(ctx context.Context, actor *User, q AuditQuery) ([]AuditEntry, error) {
-	if err := requireAdmin(actor); err != nil {
+	if err := s.requireOwnerView(ctx, actor); err != nil {
 		return nil, err
 	}
 	if q.Limit < 1 || q.Limit > 500 {
@@ -239,21 +246,25 @@ func (s *Store) AuditLog(ctx context.Context, actor *User, q AuditQuery) ([]Audi
 	}
 	where, args := []string{"1 = 1"}, []any{}
 	if actor.PlatformRole != Superadmin {
-		where, args = append(where, "a.project_id IN ("+ownedBy+")"), append(args, actor.ID)
+		where, args = append(where, "a.workspace_id IN (SELECT id FROM workspaces WHERE owner_user_id = ?)"), append(args, actor.ID)
 	}
 	if q.ProjectID != "" {
 		where, args = append(where, "a.project_id = ?"), append(args, q.ProjectID)
 	}
+	// Only superadmins see, or filter by, which superadmin acted, as
+	// /admin/users hides superadmins from owners.
+	super := actor.PlatformRole == Superadmin
 	if q.ActorID != "" {
-		where, args = append(where, "a.actor_user_id = ?"), append(args, q.ActorID)
+		where, args = append(where, "a.actor_user_id = ? AND (? OR u.platform_role <> 'superadmin')"), append(args, q.ActorID, super)
 	}
 	if q.Before > 0 {
 		where, args = append(where, "a.id < ?"), append(args, q.Before)
 	}
 	return list(ctx, s.db, func(r scanner) (e AuditEntry, err error) {
 		return e, r.Scan(&e.ID, &e.At, &e.Actor, &e.ProjectID, &e.Action, &e.Summary)
-	}, `SELECT a.id, a.at, u.name, a.project_id, a.action, a.summary FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
-		WHERE `+strings.Join(where, " AND ")+` ORDER BY a.id DESC LIMIT ?`, append(args, q.Limit)...)
+	}, `SELECT a.id, a.at, CASE WHEN ? OR u.platform_role <> 'superadmin' THEN u.name END, a.project_id, a.action, a.summary
+		FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
+		WHERE `+strings.Join(where, " AND ")+` ORDER BY a.id DESC LIMIT ?`, append(append([]any{super}, args...), q.Limit)...)
 }
 
 // Status is the System portal's view of the deployment.
@@ -295,6 +306,7 @@ func (s *Store) Status(ctx context.Context, actor *User) (*Status, error) {
 type SystemProject struct {
 	ID           string  `json:"id"`
 	Name         string  `json:"name"`
+	Workspace    string  `json:"workspace"`
 	Stage        string  `json:"stage"`
 	ArchivedAt   *string `json:"archivedAt"`
 	PrimaryOwner string  `json:"primaryOwner"`
@@ -308,8 +320,8 @@ func (s *Store) SystemProjects(ctx context.Context, actor *User) ([]SystemProjec
 		return nil, err
 	}
 	return list(ctx, s.db, func(r scanner) (p SystemProject, err error) {
-		return p, r.Scan(&p.ID, &p.Name, &p.Stage, &p.ArchivedAt, &p.PrimaryOwner, &p.Members, &p.Files)
-	}, `SELECT p.id, p.name, p.stage, p.archived_at,
+		return p, r.Scan(&p.ID, &p.Name, &p.Workspace, &p.Stage, &p.ArchivedAt, &p.PrimaryOwner, &p.Members, &p.Files)
+	}, `SELECT p.id, p.name, (SELECT w.name FROM workspaces w WHERE w.id = p.workspace_id), p.stage, p.archived_at,
 		coalesce((SELECT coalesce(nullif(u.name, ''), u.username) FROM users u WHERE u.id = p.primary_owner_id), ''),
 		(SELECT count(*) FROM project_memberships m WHERE m.project_id = p.id),
 		(SELECT count(*) FROM attachments a WHERE a.project_id = p.id AND a.deleted_at IS NULL)
