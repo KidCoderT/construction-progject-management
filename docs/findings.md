@@ -45,6 +45,26 @@ slots produced exactly 3 projects.
 Held up: eight concurrent accepts of one invitation made one membership, and
 an address in upper case with spaces bound to the right account.
 
+## Step 3 review: seven verified findings
+
+All fixed in step 3.
+
+| # | Finding |
+| --- | --- |
+| 10 | A correcting payment could leave a workspace with fewer paid slots or bytes than it already used. |
+| 11 | Posting a junk file with a chosen length showed any uploader the workspace's free storage to the byte, without storing anything. |
+| 12 | `seed` used any workspace named "Demo workspace", including a client's, and deleted that client's project of the same name. |
+| 13 | Renaming a demo project and seeding again left five projects on four paid slots. |
+| 14 | A payment amount had no bounds. `--amount 1e20` and `--amount NaN` were stored as the most negative 64-bit number. |
+| 15 | An amount between -0.99 and -0.01 was audited without its minus sign. |
+| 16 | The owner's audit view named the superadmin who recorded a payment. |
+
+Held up: 20 concurrent corrections against one slot, a chunked upload past
+the allowance, a Telegram photo that understated its size, restoring a file
+when storage is full, moving a task into another workspace's project, and
+every `/admin` and `/system` route as another workspace's owner or a former
+owner.
+
 Tests for each finding:
 
 - 1: `TestAdvInviteLinkTakeover`, `TestAdvEmailSquatting`,

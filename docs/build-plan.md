@@ -40,8 +40,8 @@ data.
 | --- | --- | --- |
 | 1 | PostgreSQL | done |
 | 2 | Safe invitations | done |
-| 3 | Workspaces, payments, slots, storage | next |
-| 4 | Members, switches, milestone assignment, task history | |
+| 3 | Workspaces, payments, slots, storage | done |
+| 4 | Members, switches, milestone assignment, task history | next |
 | 5 | Phone layout and installable app (alongside 2 to 4) | |
 | 6 | Demo on Railway with Postgres (December 2026), done by Tejas | |
 | 7 | Reports | |
@@ -159,33 +159,49 @@ uploads cannot both squeeze through. Telegram photo uploads get the same
 answer as a reply.
 
 Nothing about price is in the code. The superadmin types the amount, the slots
-and the storage on each payment. The form prefills storage from one setting,
-`settings.default_storage_bytes_per_slot`, editable in the System page.
+and the storage on each payment.
 
-- [ ] Migration `0002` with the tables above.
-- [ ] `internal/store/workspaces.go`: create workspace, change owner, record
+- [x] Migration `0002` with the tables above.
+- [x] `internal/store/workspaces.go`: create workspace, change owner, record
       payment, list payments, usage (`slots`, `storage`).
-- [ ] `/system/workspaces`, `/system/workspaces/{id}/payments` for superadmins.
-- [ ] `CreateProject` takes `workspaceId`, uses a slot, sets the workspace
+- [x] `/system/workspaces`, `/system/workspaces/{id}/payments` for superadmins.
+- [x] `CreateProject` takes `workspaceId`, uses a slot, sets the workspace
       owner as primary owner. `SetPrimaryOwner` is removed for clients and
       kept for superadmins as a workspace owner change.
-- [ ] Storage check in `AddAttachment`, `UploadTarget` and the Telegram photo
+- [x] Storage check in `AddAttachment`, `UploadTarget` and the Telegram photo
       path.
-- [ ] `users.platform_role` loses `admin`. `CanCreateProjects` becomes "owns a
+- [x] `users.platform_role` loses `admin`. `CanCreateProjects` becomes "owns a
       workspace with a free slot".
-- [ ] `GET /workspace` groups projects by workspace. A workspace is listed for
+- [x] `GET /workspace` groups projects by workspace. A workspace is listed for
       its owner and for anyone in one of its projects.
-- [ ] `GET /contacts` limited to the same workspace.
-- [ ] `/admin/*` becomes the workspace owner's view: projects, people, audit,
+- [x] `GET /contacts` limited to the same workspace.
+- [x] `/admin/*` becomes the workspace owner's view: projects, people, audit,
       payments, slots left, storage used.
-- [ ] Audit `project.update` when the name or location changes.
-- [ ] `web/src`: workspace home, "Contact us for your own workspace" message,
+- [x] Audit `project.update` when the name or location changes.
+- [x] `web/src`: workspace home, "Contact us for your own workspace" message,
       storage bar, "Storage is full" message, System page forms.
 
 **Check.** Tests: no slot gives 402; 40 concurrent creates against 3 slots give
 3 projects; a person in two workspaces sees both with only their projects;
 an upload past the allowance gives 402 and the same upload passes after a
 storage payment; a correcting payment lowers the allowance.
+
+**Review.** An independent review proved seven faults, all fixed with tests
+in `internal/api/workspaces_test.go`:
+
+- [x] A correcting payment could take paid slots or storage below what the
+      workspace already uses. It is a 400 now.
+- [x] The check before an upload's bytes are read revealed the exact free
+      storage to anyone who could upload. It now refuses only when the
+      workspace is already full; the exact check runs when the file is recorded.
+- [x] `seed` could take over another person's workspace named "Demo
+      workspace", and a re-run could leave more projects than paid slots.
+- [x] Payment amounts, slots and storage had no bounds, and a huge or NaN
+      amount on the command line became a large negative number.
+- [x] A small negative amount lost its sign in the audit summary.
+- [x] The owner's audit view named the superadmin who recorded a payment.
+      Superadmin actors are hidden from owners now.
+- [x] A disabled account could be made a workspace owner.
 
 ## Step 4: Members, switches, milestone assignment, task history
 
@@ -327,8 +343,16 @@ WhatsApp, a report builder, cost reports, per-user time zones, other languages.
 
 - A lead invitation that expires keeps its email in `projects.lead` as a
   label until an owner changes the lead. It grants nothing.
+- Migration `0002` deletes every project, because the data was test data.
+  The deleted projects' files stay in `FILES_DIR`; clear that folder when
+  the database is recreated.
+- `seed` adds every other account to the demo projects, so accounts in a
+  seeded database can see each other. It is a development tool only.
+- The API tests take about a minute, because each test migrates its own
+  schema. Cloning a migrated template schema would bring that down.
+- Anyone who can upload can still learn roughly how much storage is free by
+  uploading files until one is refused. That is inherent to a hard limit.
 - A signed-in person who opens a sign-up link lands on the sign-up screen
   with no shortcut to sign in.
 - What the December demo must show.
-- The default storage granted with a project slot.
 - Whether crews need a language other than English.
