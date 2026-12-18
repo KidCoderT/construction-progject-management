@@ -3,9 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 
 	"fieldline/internal/db"
@@ -120,39 +118,41 @@ func getProject(ctx context.Context, q querier, id string) (*Project, error) {
 	return p, notFoundIf(err, "Project not found")
 }
 
-// setLead makes email the project's lead in p, without saving p. A lead
-// other than the actor becomes a co-owner: at once if they have an account,
-// otherwise when they accept the owner invitation this returns. A lead with
-// an account is told by notice and email.
+// setLead makes email the project's lead in p, without saving p. The actor
+// is lead at once. Anyone else gets an owner invitation, whether or not they
+// have an account, and is lead and co-owner once they accept it; until then
+// p.Lead holds the email.
 func (s *Store) setLead(ctx context.Context, tx db.Tx, actorID string, p *Project, email string) (*InviteResult, []Notice, error) {
 	p.Lead, p.LeadUserID = "", nil
+	// A lead change withdraws the earlier lead's open invitation, as revoking would.
+	withdrawn, err := list(ctx, tx, func(r scanner) (e string, err error) { return e, r.Scan(&e) },
+		`UPDATE invitations SET revoked_at = ? WHERE project_id = ? AND role = 'owner' AND email <> ?
+		AND accepted_at IS NULL AND revoked_at IS NULL RETURNING email`, db.Now(), p.ID, email)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, e := range withdrawn {
+		if err := dropPending(ctx, tx, p.ID, e); err != nil {
+			return nil, nil, err
+		}
+	}
 	if email == "" {
 		return nil, nil, audit(ctx, tx, actorID, p.ID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
 	}
-	var userID string
+	var actorEmail string
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = ?`, actorID).Scan(&actorEmail); err != nil {
+		return nil, nil, err
+	}
 	var invite *InviteResult
 	var notices []Notice
-	err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE email = ?`, email).Scan(&userID)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	if email == actorEmail {
+		p.LeadUserID = &actorID
+	} else {
 		p.Lead = email
-		invite = &InviteResult{Email: email, Role: Owner, ProjectName: p.Name}
-		if err := s.newInvitation(ctx, tx, actorID, p.ID, invite); err != nil {
+		invite = &InviteResult{Email: email, Role: Owner}
+		var err error
+		if notices, err = s.newInvitation(ctx, tx, actorID, p.ID, invite); err != nil {
 			return nil, nil, err
-		}
-	case err != nil:
-		return nil, nil, err
-	default:
-		p.LeadUserID = &userID
-		if userID != actorID {
-			if err := joinProject(ctx, tx, p.ID, email, userID, Owner); err != nil {
-				return nil, nil, err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, Owner, p.ID, userID); err != nil {
-				return nil, nil, err
-			}
-			notices = append(notices, Notice{UserIDs: []string{userID}, Email: true, Subject: "You're the lead of " + p.Name,
-				Text: fmt.Sprintf("📋 %s made you lead and co-owner of %s\n%s/projects/", displayName(ctx, tx, actorID), p.Name, s.origin)})
 		}
 	}
 	return invite, notices, audit(ctx, tx, actorID, p.ID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))

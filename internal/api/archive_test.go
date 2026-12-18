@@ -26,7 +26,7 @@ func TestArchive(t *testing.T) {
 	// An invitee to this project and another one.
 	token, _ := h.invite(p, "late@example.test", "editor", owner.cookie)
 	other := str(h.expect(201, "POST", "/projects", J{"name": "Other", "start": "2026-01-01", "end": "2026-12-31"}, owner.cookie).body, "id")
-	h.invite(other, "late@example.test", "editor", owner.cookie)
+	otherToken, _ := h.invite(other, "late@example.test", "editor", owner.cookie)
 	// The viewer's chat is linked, and their task is due tomorrow.
 	code, err := h.store.NewTelegramCode(ctx, viewer.ID)
 	if err == nil {
@@ -110,14 +110,19 @@ func TestArchive(t *testing.T) {
 		check(t, !strings.Contains(reply("/today"), "Walls"), "/today: %q", reply("/today"))
 	})
 
-	t.Run("accepting an invitation skips archived projects", func(t *testing.T) {
+	t.Run("an archived project's invitation stays open and can't be accepted", func(t *testing.T) {
 		r := h.accept(token, "Late", "late")
-		check(t, r.status == 200, "accept: %v", r.body)
+		check(t, r.status == 409 && r.cookie == "", "the archived project's link: %d %v", r.status, r.body)
+		r = h.accept(otherToken, "Late", "late")
+		check(t, r.status == 200, "the other project's link: %v", r.body)
 		ws := h.expect(200, "GET", "/workspace?archived=1", nil, r.cookie).body
 		check(t, sameSet(idsOf(ws, "projects"), []string{other}), "joined only the other project: %v", idsOf(ws, "projects"))
-		var open int
-		h.db.R.QueryRow(`SELECT count(*) FROM invitations WHERE email = 'late@example.test' AND project_id = ? AND accepted_at IS NULL`, p).Scan(&open)
-		check(t, open == 1, "the archived project's invitation stays open")
+		check(t, len(list(h.expect(200, "GET", "/invitations/mine", nil, r.cookie).body, "invitations")) == 0, "an archived project's invitation isn't offered")
+		var id string
+		h.db.R.QueryRow(`SELECT id FROM invitations WHERE email = 'late@example.test' AND project_id = ? AND accepted_at IS NULL AND revoked_at IS NULL`, p).Scan(&id)
+		check(t, id != "", "the archived project's invitation stays open")
+		h.expect(409, "POST", "/invitations/"+id+"/accept", nil, r.cookie)
+		h.expect(409, "POST", "/invitations/"+id+"/decline", nil, r.cookie)
 	})
 
 	t.Run("only owners unarchive, and then writes work again", func(t *testing.T) {

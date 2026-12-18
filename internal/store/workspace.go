@@ -25,7 +25,7 @@ type Project struct {
 	LeadName       string  `json:"leadName"`
 	LeadEmail      string  `json:"leadEmail"`
 
-	LeadInvite *InviteResult `json:"leadInvite,omitempty"` // set when this change invited the lead
+	LeadInvite *InviteResult `json:"-"` // set when this change invited the lead; the API mails its link
 }
 
 // as sets the caller's role on p and what it lets them do, so the UI never

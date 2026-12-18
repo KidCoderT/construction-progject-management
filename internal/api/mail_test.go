@@ -27,30 +27,23 @@ func TestInvitationEmail(t *testing.T) {
 	}
 	raj := h.signIn("raj")
 	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
-	for len(h.mail) > 0 {
-		<-h.mail
-	}
 
-	res := h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "new@example.test", "role": "editor"}, raj).body
-	select {
-	case m := <-h.mail:
-		check(t, m.To == "new@example.test", "to: %q", m.To)
-		check(t, m.From == "Raj via Fieldline", "from: %q", m.From)
-		check(t, strings.Contains(m.Subject, "Tower B"), "subject: %q", m.Subject)
-		check(t, strings.Contains(m.Text, str(res, "inviteUrl")), "body lacks the link: %q", m.Text)
-		check(t, res.(J)["emailed"] == true, "response should say the link was emailed: %v", res)
-		check(t, strings.Contains(m.Text, time.Now().AddDate(0, 0, 7).UTC().Format("2 January 2006")), "body lacks the expiry date: %q", m.Text)
-	case <-time.After(2 * time.Second):
-		t.Fatal("no invitation email sent")
-	}
+	// A new address gets the sign-up link, from the inviter.
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": "new@example.test", "role": "editor"}, raj)
+	m := h.mailTo("new@example.test", "?invite=")
+	check(t, m.From == "Raj via Fieldline", "from: %q", m.From)
+	check(t, strings.Contains(m.Subject, "Tower B"), "subject: %q", m.Subject)
+	check(t, strings.Contains(m.Text, "editor"), "body lacks the role: %q", m.Text)
+	check(t, strings.Contains(m.Text, time.Now().AddDate(0, 0, 7).UTC().Format("2 January 2006")), "body lacks the expiry date: %q", m.Text)
 
-	// An existing account is added directly, so no email goes out.
-	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "known@example.test", "role": "viewer"}, raj)
-	select {
-	case m := <-h.mail:
-		t.Fatalf("unexpected email to %q", m.To)
-	case <-time.After(200 * time.Millisecond):
+	// An existing account gets a notice naming the inviter, project and role,
+	// and no sign-up link.
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": "known@example.test", "role": "viewer"}, raj)
+	m = h.mailTo("known@example.test", "invited you")
+	for _, want := range []string{"Raj", "Tower B", "viewer", h.origin + "/projects/"} {
+		check(t, strings.Contains(m.Text, want), "notice lacks %q: %q", want, m.Text)
 	}
+	check(t, !strings.Contains(m.Text, "invite="), "an existing account was sent a sign-up link: %q", m.Text)
 }
 
 func TestInviteMailDomain(t *testing.T) {
@@ -73,12 +66,13 @@ func TestInviteMailDomain(t *testing.T) {
 	members := h.expect(200, "GET", "/projects/"+projectID+"/members", nil, raj).body
 	check(t, len(field(members, "invitations").([]any)) == 0, "a refused invite was stored: %v", members)
 
-	// An existing account on that domain joins without a lookup.
-	added := h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "typo@gmail.con", "role": "viewer"}, raj).body
-	check(t, added.(J)["added"] == true, "existing account not added: %v", added)
-	check(t, len(h.domains) == 0, "looked up the domain of an existing account")
+	// An existing account on that domain gets the same check and answer, so
+	// the answer doesn't tell whether the account exists.
+	known := h.expect(400, "POST", "/projects/"+projectID+"/invitations", J{"email": "typo@gmail.con", "role": "viewer"}, raj).body
+	check(t, str(known, "message") == str(r, "message"), "different answer for an existing account: %v", known)
+	check(t, len(h.domains) == 1 && <-h.domains == "gmail.con", "the existing account's domain was not checked")
 
-	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "new@example.test", "role": "editor"}, raj)
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": "new@example.test", "role": "editor"}, raj)
 	check(t, len(h.domains) == 1 && <-h.domains == "example.test", "example.test not checked")
 }
 
@@ -136,10 +130,9 @@ func TestAssignmentEmail(t *testing.T) {
 	}
 	raj := h.signIn("raj")
 	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
-	for _, email := range []string{"ed@example.test", "vee@example.test", "new@example.test"} {
-		h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": "editor"}, raj)
-	}
-	<-h.mail // new@'s invitation
+	h.join(projectID, "ed@example.test", "editor", raj, h.signIn("eddie"))
+	h.join(projectID, "vee@example.test", "editor", raj, h.signIn("vee"))
+	h.invite(projectID, "new@example.test", "editor", raj)
 	sum := sha256.Sum256([]byte("new@example.test"))
 	pending := "pending:" + base64.RawURLEncoding.EncodeToString(sum[:])
 	milestoneID := str(h.expect(201, "POST", "/milestones", J{"projectId": projectID, "name": "Foundation", "due": "2026-06-01", "status": "Upcoming"}, raj).body, "id")

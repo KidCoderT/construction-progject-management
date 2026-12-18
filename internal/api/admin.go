@@ -16,7 +16,21 @@ import (
 
 var started = time.Now()
 
+// adminUsers is the admin panel's people list. It leaves out when each
+// account was created and last seen: that is activity across the whole app,
+// not in the admin's projects. The System portal keeps them.
 func (s *server) adminUsers(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	users, err := s.Store.AdminUsers(r.Context(), u)
+	if err != nil {
+		return err
+	}
+	for _, a := range users {
+		a.CreatedAt, a.LastSeenAt = "", nil
+	}
+	return writeJSON(w, 200, map[string]any{"users": users})
+}
+
+func (s *server) systemUsers(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	users, err := s.Store.AdminUsers(r.Context(), u)
 	if err != nil {
 		return err

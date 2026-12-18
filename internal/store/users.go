@@ -61,20 +61,6 @@ func normalizeEmail(s string) (string, error) {
 	return s, nil
 }
 
-// HasAccount reports whether email belongs to an account. An invalid address
-// is a 400.
-func (s *Store) HasAccount(ctx context.Context, email string) (bool, error) {
-	email, err := normalizeEmail(email)
-	if err != nil {
-		return false, err
-	}
-	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM users WHERE email = ?`, email).Scan(new(int))
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 type NewUser struct {
 	Email    string
 	Username string
@@ -106,8 +92,8 @@ func (in *NewUser) normalize() (hash string, err error) {
 	return hash, nil
 }
 
-// CreateUser is the trusted path used by the CLI and the demo seed.
-// Any open invitations for the email are accepted in the same transaction.
+// CreateUser is the trusted path used by the CLI and the demo seed. Open
+// invitations for the email wait for the person to accept them.
 func (s *Store) CreateUser(ctx context.Context, in NewUser) (*User, error) {
 	hash, err := in.normalize()
 	if err != nil {
@@ -117,9 +103,6 @@ func (s *Store) CreateUser(ctx context.Context, in NewUser) (*User, error) {
 	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		u, err = createUser(ctx, tx, in, hash)
 		if err != nil {
-			return err
-		}
-		if _, err = acceptOpenInvitations(ctx, tx, u); err != nil {
 			return err
 		}
 		return audit(ctx, tx, "", "", "user.create", "Created %s as %s", describe(ctx, tx, u.ID), u.PlatformRole)

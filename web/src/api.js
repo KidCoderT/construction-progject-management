@@ -61,6 +61,8 @@ export const api = {
   contacts: (projectId) => request(`/contacts${projectId ? `?project=${segment(projectId)}` : ''}`),
   invitation: (token) => request(`/invitations/${segment(token)}`),
   acceptInvitation: (values) => request('/invitations/accept', { method: 'POST', body: values }),
+  myInvitations: () => request('/invitations/mine'),
+  answerInvitation: (invitationId, accept) => request(`/invitations/${segment(invitationId)}/${accept ? 'accept' : 'decline'}`, { method: 'POST' }),
   addTaskNote: (taskId, body) => request(`/tasks/${segment(taskId)}/notes`, { method: 'POST', body: { body } }),
   addSubtaskNote: (subtaskId, body) => request(`/subtasks/${segment(subtaskId)}/notes`, { method: 'POST', body: { body } }),
   deleteNote: (noteId) => request(`/notes/${segment(noteId)}`, { method: 'DELETE' }),

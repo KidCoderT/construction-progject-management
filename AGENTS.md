@@ -87,8 +87,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     everyone else.
   - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
     `web/src/admin.js`, read-only) returns 404 to members. An admin sees only the
-    projects they own (`ownedBy`), the people in them, and those projects'
-    audit entries (`GET /admin/audit?project=&user=&before=&limit=`); a
+    projects they own (`ownedBy`), the people in them (without when their
+    account was created or last seen: that is app-wide activity, which only
+    `/system/users` shows), and those projects' audit entries (`GET /admin/audit?project=&user=&before=&limit=`); a
     superadmin sees everything.
   - Account actions (create, disable, set a password, change the platform
     role, so also making someone an admin) live under `/system/users` and are
@@ -102,7 +103,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - Owners archive projects; only a superadmin deletes one, and only once it
     is archived (`DELETE /system/projects/{id}`, 409 otherwise).
 - **Audit log.** Account changes, project create/delete/archive, member role
-  changes and removals, invitations, note and file deletes and restores, and
+  changes and removals, invitations (sent, revoked, accepted, declined), note
+  and file deletes and restores, and
   task, subtask and milestone deletes call `audit()` inside the same
   transaction. Summaries are written as text at the time, so they survive
   deletions. Each entry records its project (`audit_log.project_id`, kept
@@ -137,8 +139,8 @@ The browser only talks to the same-origin server under `/projects/api/`.
     call `requireActive`. Reads and unarchiving use `requireRole`.
   - `GET /workspace` leaves archived projects out unless `?archived=1`
     (`memberOf`). Reminders, `/today` and `/done` leave them out too.
-  - Accepting an invitation skips archived projects; their invitations stay
-    open.
+  - Invitations to an archived project stay open but can't be accepted or
+    declined (409), and `GET /invitations/mine` leaves them out.
 - **Optimistic concurrency.** Mutations run `WHERE id = ? AND version = ?`, and
   a conflict returns **409**.
 - **Completion stamp.** `tasks.completed_at` is set only on the transition into
@@ -158,26 +160,49 @@ The browser only talks to the same-origin server under `/projects/api/`.
   enter their own name when they sign up (`invitations.name` stays empty).
   Only owners invite managers; nobody invites an owner. Everyone who can
   assign work sees pending invitations' emails.
-  - An existing account joins immediately (`added: true`).
-  - Otherwise the inviter gets a one-time link, unless the domain can't receive
-    mail (null MX, or no MX and no address records): that's a 400. The DNS
-    check (`api.Options.CheckMailDomain`, 2 s) runs before the transaction, and
-    a failed lookup lets the invite through.
+  - Nobody joins a project without accepting. Inviting always creates an open
+    invitation and answers **204** with no body, whether or not the email has
+    an account, so it can't be used to look up accounts. Both cases get the
+    same checks: a domain that can't receive mail (null MX, or no MX and no
+    address records) is a 400. The DNS check (`api.Options.CheckMailDomain`,
+    2 s) runs before the transaction, and a failed lookup lets the invite
+    through.
+  - Inviting needs a configured mailer: **503** without one. The one-time
+    sign-up link (`?invite=`) goes only to the invited mailbox; no API
+    response or screen ever carries it. An existing account gets a notice
+    instead (Telegram when linked, and email) naming the inviter, the project
+    and the role.
   - `GET /contacts?project=` suggests the people from every project where you
     are an owner or manager, minus yourself and that project's members. With
     `project`, it's empty unless you are an owner or manager there.
   - Accepting the link creates the account (name, username, password), signs
-    the person in, and accepts **all** open invitations for that email in one
-    transaction.
-  - Work assigned before sign-up uses `pending:` + base64url(sha256(email)).
-  - Revoking an invitation clears that pending work; an invitation that expires
-    keeps it.
+    the person in, and joins **only that link's project**. A link for an email
+    that already has an account creates nothing: 409, sign in and accept there.
+  - A signed-in person lists their own open invitations
+    (`GET /invitations/mine`: id, project name, inviter name, role, expiry)
+    and accepts or declines one (`POST /invitations/{id}/accept|decline`,
+    204). Only an invitation whose email is the account's email; anyone else
+    gets 404. Both are audited. The decline entry has no actor, so the
+    inviter's audit view never names the declining account. The UI shows them
+    above every page.
+  - Accounts made from the command line or the System portal join nothing;
+    their open invitations wait in that list.
+  - Work assigned while an invitation is pending uses `pending:` +
+    base64url(sha256(email)); accepting moves that project's pending work to
+    the person.
+  - Revoking or declining an invitation clears that pending work; an
+    invitation that expires keeps it.
 - **Project lead** is a person, chosen by email (`leadEmail`). Only owners
-  change it. A lead other than the actor becomes a co-owner: at once with an
-  account, otherwise through an `owner` invitation (the only kind), whose
-  email `projects.lead` holds until it is accepted. Then `lead_user_id` is set.
-  A lead with an account gets a notice and an email. The email goes through
-  the same domain check as invitations.
+  change it. Naming yourself makes you lead at once. Anyone else, with or
+  without an account, gets an `owner` invitation (the only kind) and becomes
+  lead and co-owner only by accepting it; until then `projects.lead` holds the
+  email, then `lead_user_id` is set. Naming someone else needs a mailer (503
+  otherwise) and goes through the same domain check as invitations.
+  - Only accepting the `owner` invitation sets `lead_user_id`; accepting any
+    other invitation never does.
+  - Revoking or declining the lead's invitation clears `projects.lead`
+    (`dropPending`). Changing or clearing the lead revokes the earlier lead's
+    open invitation (`setLead`).
 - **Password reset.** `POST /auth/password-reset` always answers 204, so it
   never reveals whether an account exists (503 when mail isn't configured).
   Links live in `password_resets` (token SHA-256 only, 1 hour). `setPassword`
@@ -204,9 +229,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
 
 - Invitation email goes through Gmail SMTP (`internal/mail`) when
   `GMAIL_ACCOUNT` and `APP_PASSWORD` are set. It is sent in a goroutine after
-  the response and is best effort. Without credentials, copy the link from the
-  "Share the creation link" dialog.
-- Notices marked `Email` (only "you were assigned") are also mailed to each
+  the response and is best effort. Without credentials, inviting answers 503.
+- Notices marked `Email` ("you were assigned" and an invitation to an existing
+  account) are also mailed to each
   recipient by `api.Notices`, the dispatcher `cmd/fieldline` wires to
   `Store.OnNotice`, the same best-effort way. It runs with or without a
   Telegram bot. Pending assignees get no mail; their invitation covers them.

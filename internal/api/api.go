@@ -81,6 +81,9 @@ func New(o Options) http.Handler {
 	route("POST /auth/password-reset/confirm", s.confirmPasswordReset)
 	route("GET /invitations/{token}", s.invitation)
 	route("POST /invitations/accept", s.acceptInvitation)
+	route("GET /invitations/mine", s.authed(s.myInvitations))
+	route("POST /invitations/{id}/accept", s.authed(s.acceptMyInvitation))
+	route("POST /invitations/{id}/decline", s.authed(s.declineInvitation))
 
 	route("GET /workspace", s.authed(s.workspace))
 	route("GET /contacts", s.authed(s.contacts))
@@ -123,7 +126,7 @@ func New(o Options) http.Handler {
 	route("GET /system/projects", s.authed(system(s.systemProjects)))
 	route("POST /system/projects/{id}/owner", s.authed(system(s.systemSetOwner)))
 	route("DELETE /system/projects/{id}", s.authed(system(s.systemDeleteProject)))
-	route("GET /system/users", s.authed(system(s.adminUsers)))
+	route("GET /system/users", s.authed(system(s.systemUsers)))
 	route("POST /system/users", s.authed(system(s.adminCreateUser)))
 	route("PATCH /system/users/{id}", s.authed(system(s.adminUpdateUser)))
 	route("POST /system/users/{id}/password", s.authed(system(s.adminSetPassword)))

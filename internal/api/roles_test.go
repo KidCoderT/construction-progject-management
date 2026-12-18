@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"fieldline/internal/db"
 	"fieldline/internal/store"
@@ -52,9 +50,7 @@ func TestRoles(t *testing.T) {
 		if role == store.Owner {
 			first = store.Manager
 		}
-		if _, err := h.store.Invite(ctx, primary.User, p, store.InviteInput{Email: w.Email, Role: first}); err != nil {
-			t.Fatal(err)
-		}
+		h.storeJoin(primary.User, p, w.User, first)
 		if role == store.Owner {
 			if _, err := h.store.SetMemberRole(ctx, primary.ID, p, w.ID, store.Owner); err != nil {
 				t.Fatal(err)
@@ -182,7 +178,7 @@ func TestRoles(t *testing.T) {
 		{"list members", func(w person) resp { return h.request("GET", "/projects/"+p+"/members", nil, w.cookie) }, [5]int{200, 200, 200, 200, 403}},
 		{"invite an editor", func(w person) resp {
 			return h.request("POST", "/projects/"+p+"/invitations", J{"email": email(), "role": "editor"}, w.cookie)
-		}, [5]int{201, 201, 201, 403, 403}},
+		}, [5]int{204, 204, 204, 403, 403}},
 		{"cancel a viewer's invitation", func(w person) resp {
 			return h.request("DELETE", "/projects/"+p+"/invitations/"+invitation(store.Viewer), nil, w.cookie)
 		}, [5]int{204, 204, 204, 403, 403}},
@@ -190,7 +186,7 @@ func TestRoles(t *testing.T) {
 		{"remove a viewer", func(w person) resp { return remove(join(store.Viewer), w) }, [5]int{204, 204, 204, 403, 403}},
 		{"invite a manager", func(w person) resp {
 			return h.request("POST", "/projects/"+p+"/invitations", J{"email": email(), "role": "manager"}, w.cookie)
-		}, [5]int{201, 201, 403, 403, 403}},
+		}, [5]int{204, 204, 403, 403, 403}},
 		{"cancel a manager's invitation", func(w person) resp {
 			return h.request("DELETE", "/projects/"+p+"/invitations/"+invitation(store.Manager), nil, w.cookie)
 		}, [5]int{204, 204, 403, 403, 403}},
@@ -329,7 +325,7 @@ func TestRoles(t *testing.T) {
 		check(t, audited == 2, "handovers audited: %d", audited)
 	})
 
-	t.Run("the project lead is a person who becomes a co-owner", func(t *testing.T) {
+	t.Run("the project lead is a person who becomes a co-owner after accepting", func(t *testing.T) {
 		create := func(lead string) any {
 			return h.expect(201, "POST", "/projects", J{"name": "Lead " + lead, "start": "2026-01-01", "end": "2026-12-31", "leadEmail": lead}, primary.cookie).body
 		}
@@ -339,55 +335,53 @@ func TestRoles(t *testing.T) {
 		self := create(primary.Email)
 		check(t, str(self, "leadUserId") == primary.ID && str(self, "leadName") == primary.Name && field(self, "leadInvite") == nil, "creator as lead: %v", self)
 
+		// An account named as lead is told, and is a co-owner only once they accept.
 		lead := newPerson(store.Member)
 		for len(h.notices) > 0 {
 			<-h.notices
 		}
 		withAccount := create(lead.Email)
 		n := <-h.notices
-		check(t, slices.Equal(n.UserIDs, []string{lead.ID}) && n.Email && strings.Contains(n.Text, "made you lead and co-owner of Lead "+lead.Email), "lead notice: %+v", n)
-		check(t, str(withAccount, "leadEmail") == lead.Email, "leadEmail: %v", withAccount)
+		check(t, slices.Equal(n.UserIDs, []string{lead.ID}) && n.Email && strings.Contains(n.Text, primary.Name) && strings.Contains(n.Text, "Lead "+lead.Email) && strings.Contains(n.Text, "owner"), "lead notice: %+v", n)
+		check(t, str(withAccount, "lead") == lead.Email && field(withAccount, "leadUserId") == nil && str(withAccount, "leadName") == "" && str(withAccount, "leadEmail") == lead.Email, "lead waits: %v", withAccount)
+		check(t, roleIn(str(withAccount, "id"), lead.ID) == "", "not a member before accepting")
 		h.expect(400, "POST", "/projects", J{"name": "Typo lead", "start": "2026-01-01", "end": "2026-12-31", "leadEmail": "site@gmail.con"}, primary.cookie)
-		check(t, str(withAccount, "leadUserId") == lead.ID && str(withAccount, "leadName") == lead.Name && str(withAccount, "primaryOwnerId") == primary.ID, "account as lead: %v", withAccount)
+		h.acceptMine(lead.cookie)
+		accepted := find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", str(withAccount, "id"))
+		check(t, str(accepted, "leadUserId") == lead.ID && str(accepted, "leadName") == lead.Name && str(accepted, "lead") == "" && str(accepted, "primaryOwnerId") == primary.ID, "account as lead: %v", accepted)
 		check(t, roleIn(str(withAccount, "id"), lead.ID) == "owner", "the lead is a co-owner")
 
-		for len(h.mail) > 0 {
-			<-h.mail
-		}
+		// A lead without an account gets the sign-up link by email.
 		pending := create("site.lead@example.test")
-		invite := field(pending, "leadInvite")
-		check(t, str(pending, "lead") == "site.lead@example.test" && field(pending, "leadUserId") == nil && str(invite, "role") == "owner", "pending lead: %v", pending)
-		select {
-		case m := <-h.mail:
-			check(t, m.To == "site.lead@example.test" && field(invite, "emailed") == true, "lead invitation mailed to %s", m.To)
-		case <-time.After(2 * time.Second):
-			t.Fatal("the lead's invitation wasn't mailed")
-		}
-		link, _ := url.Parse(str(invite, "inviteUrl"))
-		check(t, h.accept(link.Query().Get("invite"), "Site Lead", "sitelead").status == 200, "lead accepts")
-		accepted := find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", str(pending, "id"))
+		check(t, str(pending, "lead") == "site.lead@example.test" && field(pending, "leadUserId") == nil && field(pending, "leadInvite") == nil, "pending lead: %v", pending)
+		check(t, h.accept(h.inviteToken("site.lead@example.test"), "Site Lead", "sitelead").status == 200, "lead accepts")
+		accepted = find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", str(pending, "id"))
 		check(t, str(accepted, "leadName") == "Site Lead" && str(accepted, "lead") == "", "lead after signup: %v", accepted)
 		check(t, roleIn(str(pending, "id"), str(accepted, "leadUserId")) == "owner", "the new account is a co-owner")
 		h.expect(400, "POST", "/projects", J{"name": "Bad lead", "start": "2026-01-01", "end": "2026-12-31", "leadEmail": "not-an-email"}, primary.cookie)
 
+		// Members named as lead accept too, and then become owners.
 		id := str(self, "id")
 		for _, w := range []struct {
 			person
 			role store.Role
 		}{{manager, store.Manager}, {editor, store.Editor}} {
-			if _, err := h.store.Invite(ctx, primary.User, id, store.InviteInput{Email: w.Email, Role: w.role}); err != nil {
-				t.Fatal(err)
-			}
+			h.storeJoin(primary.User, id, w.User, w.role)
 		}
 		v := num(self, "version")
 		h.expect(200, "PATCH", "/projects/"+id, J{"version": v, "location": "North", "leadEmail": primary.Email}, manager.cookie)
 		h.expect(403, "PATCH", "/projects/"+id, J{"version": v + 1, "leadEmail": editor.Email}, manager.cookie)
 		h.expect(400, "PATCH", "/projects/"+id, J{"version": v + 1, "leadEmail": "not-an-email"}, primary.cookie)
 		changed := h.expect(200, "PATCH", "/projects/"+id, J{"version": v + 1, "leadEmail": editor.Email}, primary.cookie).body
+		check(t, field(changed, "leadUserId") == nil && roleIn(id, editor.ID) == "editor", "the editor is asked first: %v", changed)
+		h.acceptMine(editor.cookie)
+		changed = find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", id)
 		check(t, str(changed, "leadUserId") == editor.ID && roleIn(id, editor.ID) == "owner", "editor became lead and co-owner: %v", changed)
-		changed = h.expect(200, "PATCH", "/projects/"+id, J{"version": v + 2, "leadEmail": manager.Email}, primary.cookie).body
+		changed = h.expect(200, "PATCH", "/projects/"+id, J{"version": num(changed, "version"), "leadEmail": manager.Email}, primary.cookie).body
+		h.acceptMine(manager.cookie)
+		changed = find(h.expect(200, "GET", "/workspace", nil, primary.cookie).body, "projects", "id", id)
 		check(t, str(changed, "leadUserId") == manager.ID && roleIn(id, manager.ID) == "owner" && roleIn(id, editor.ID) == "owner", "the previous lead stays a co-owner: %v", changed)
-		cleared := h.expect(200, "PATCH", "/projects/"+id, J{"version": v + 3, "leadEmail": ""}, primary.cookie).body
+		cleared := h.expect(200, "PATCH", "/projects/"+id, J{"version": num(changed, "version"), "leadEmail": ""}, primary.cookie).body
 		check(t, field(cleared, "leadUserId") == nil && str(cleared, "leadName") == "", "lead removed: %v", cleared)
 		var audited int
 		h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.lead'`).Scan(&audited)
@@ -399,9 +393,7 @@ func TestRoles(t *testing.T) {
 			return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, primary.cookie).body, "id")
 		}
 		id := create("Orphan")
-		if _, err := h.store.Invite(ctx, primary.User, id, store.InviteInput{Email: viewer.Email, Role: store.Viewer}); err != nil {
-			t.Fatal(err)
-		}
+		h.storeJoin(primary.User, id, viewer.User, store.Viewer)
 		// The primary owner's account is gone.
 		h.sql(`DELETE FROM project_memberships WHERE project_id = ? AND user_id = ?`, id, primary.ID)
 		h.sql(`UPDATE projects SET primary_owner_id = NULL WHERE id = ?`, id)

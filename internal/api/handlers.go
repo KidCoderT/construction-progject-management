@@ -146,7 +146,24 @@ func (s *server) invitation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, info)
 }
 
-// acceptInvitation creates the account and signs it in.
+// myInvitations lists the signed-in person's open invitations.
+func (s *server) myInvitations(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	mine, err := s.Store.MyInvitations(r.Context(), u)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"invitations": mine})
+}
+
+func (s *server) acceptMyInvitation(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, func(ctx context.Context, _, id string) error { return s.Store.AcceptMyInvitation(ctx, u, id) })
+}
+
+func (s *server) declineInvitation(w http.ResponseWriter, r *http.Request, u *store.User) error {
+	return remove(w, r, u, func(ctx context.Context, _, id string) error { return s.Store.DeclineInvitation(ctx, u, id) })
+}
+
+// acceptInvitation creates the account from a sign-up link and signs it in.
 func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 	err := func() error {
 		if !s.invites.Allow(s.clientIP(r)) {
@@ -182,7 +199,7 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 	if err != nil {
 		return err
 	}
-	if err := s.checkEmail(r.Context(), in.LeadEmail); err != nil {
+	if err := s.checkLead(r.Context(), u, in.LeadEmail); err != nil {
 		return err
 	}
 	p, err := s.Store.CreateProject(r.Context(), u, in)
@@ -196,7 +213,7 @@ func (s *server) createProject(w http.ResponseWriter, r *http.Request, u *store.
 func (s *server) updateProject(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	return patch(w, r, u, func(ctx context.Context, userID, id string, in store.ProjectPatch) (*store.Project, error) {
 		if in.LeadEmail != nil {
-			if err := s.checkEmail(ctx, *in.LeadEmail); err != nil {
+			if err := s.checkLead(ctx, u, *in.LeadEmail); err != nil {
 				return nil, err
 			}
 		}
@@ -290,18 +307,15 @@ func (s *server) contacts(w http.ResponseWriter, r *http.Request, u *store.User)
 	return writeJSON(w, 200, map[string]any{"contacts": contacts})
 }
 
-// checkEmail refuses an address with no account whose domain can't receive
-// mail. It runs before the store transaction, so a slow DNS answer never holds
-// the writer. An empty address is left to the store.
+// checkEmail refuses an address whose domain can't receive mail, whether or
+// not it has an account, so the answer doesn't tell the two apart. It runs
+// before the store transaction, so a slow DNS answer never holds the writer.
+// An empty address is left to the store.
 func (s *server) checkEmail(ctx context.Context, address string) error {
-	if s.CheckMailDomain == nil || strings.TrimSpace(address) == "" {
+	email := strings.ToLower(strings.TrimSpace(address))
+	if s.CheckMailDomain == nil || email == "" {
 		return nil
 	}
-	known, err := s.Store.HasAccount(ctx, address)
-	if err != nil || known {
-		return err
-	}
-	email := strings.ToLower(strings.TrimSpace(address))
 	domain := email[strings.LastIndex(email, "@")+1:]
 	if s.CheckMailDomain(ctx, domain) != nil {
 		return &store.Error{Status: 400, Msg: domain + " can't receive email. Check the spelling."}
@@ -309,6 +323,23 @@ func (s *server) checkEmail(ctx context.Context, address string) error {
 	return nil
 }
 
+var errNoMail = &store.Error{Status: 503, Msg: "Invitations go out by email, which isn't set up here. Ask an admin to set up email."}
+
+func (s *server) mailOn() bool { return s.Mailer != nil && s.Mailer.Enabled() }
+
+// checkLead checks a lead email like an invitation's: naming anyone but
+// yourself invites them, so it needs mail.
+func (s *server) checkLead(ctx context.Context, u *store.User, address string) error {
+	email := strings.ToLower(strings.TrimSpace(address))
+	if email != "" && email != u.Email && !s.mailOn() {
+		return errNoMail
+	}
+	return s.checkEmail(ctx, address)
+}
+
+// invite answers 204 with no body whether or not the email has an account,
+// so it can't be used to find accounts. The sign-up link goes only to the
+// mailbox.
 func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) error {
 	projectID, err := pathID(r, "id")
 	if err != nil {
@@ -318,6 +349,9 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 	if err != nil {
 		return err
 	}
+	if !s.mailOn() {
+		return errNoMail
+	}
 	if err := s.checkEmail(r.Context(), in.Email); err != nil {
 		return err
 	}
@@ -326,15 +360,14 @@ func (s *server) invite(w http.ResponseWriter, r *http.Request, u *store.User) e
 		return err
 	}
 	s.mailInvite(u, res)
-	return writeJSON(w, 201, res)
+	return noContent(w)
 }
 
-// mailInvite sends a new email invite by mail, in the background so a slow
-// SMTP server never delays the response. Delivery is best effort: the
-// invite exists and its link is in the response either way.
+// mailInvite sends a sign-up link by mail, in the background so a slow SMTP
+// server never delays the response. Delivery is best effort. An existing
+// account has no link; the store's notice tells them instead.
 func (s *server) mailInvite(inviter *store.User, res *store.InviteResult) {
-	if res != nil && !res.Added && s.Mailer != nil && s.Mailer.Enabled() {
-		res.Emailed = true
+	if res != nil && res.Link != "" && s.mailOn() {
 		go s.sendInvite(inviter, *res)
 	}
 }
@@ -342,9 +375,13 @@ func (s *server) mailInvite(inviter *store.User, res *store.InviteResult) {
 // sendInvite mails the one-time link under "<inviter> via Fieldline".
 func (s *server) sendInvite(inviter *store.User, res store.InviteResult) {
 	name := cmp.Or(inviter.Name, inviter.Username)
+	role := string(res.Role)
+	if res.Role == store.Owner {
+		role = "lead and co-owner"
+	}
 	subject := fmt.Sprintf("%s invited you to %s on Fieldline", name, res.ProjectName)
-	text := fmt.Sprintf("%s added you to %q as %s.\n\nOpen this link to set your name, username and password:\n\n%s\n\nThis link expires on %s. If you were not expecting this, ignore this email.\n",
-		name, res.ProjectName, res.Role, res.InviteURL, expiryDate(res.ExpiresAt))
+	text := fmt.Sprintf("%s invited you to join %q as %s.\n\nOpen this link to set your name, username and password:\n\n%s\n\nThis link expires on %s. If you were not expecting this, ignore this email.\n",
+		name, res.ProjectName, role, res.Link, expiryDate(res.ExpiresAt))
 	if err := s.Mailer.Send(mail.Message{
 		To:      res.Email,
 		From:    mail.ViaName(name),

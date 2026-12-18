@@ -27,9 +27,7 @@ func newFixture(t *testing.T) *fixture {
 		person
 		role store.Role
 	}{{f.editor, store.Editor}, {f.viewer, store.Viewer}} {
-		if _, err := h.store.Invite(context.Background(), f.owner.User, f.project, store.InviteInput{Email: w.Email, Role: w.role}); err != nil {
-			t.Fatal(err)
-		}
+		h.storeJoin(f.owner.User, f.project, w.User, w.role)
 	}
 	f.milestone = str(h.expect(201, "POST", "/milestones", J{"projectId": f.project, "name": "Frame", "due": "2026-06-01"}, f.owner.cookie).body, "id")
 	f.task = f.newTask()

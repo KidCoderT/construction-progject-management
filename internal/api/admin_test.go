@@ -120,7 +120,7 @@ func TestAdminScope(t *testing.T) {
 		return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, cookie).body, "id")
 	}
 	add := func(p, email, role, cookie string) {
-		h.expect(201, "POST", "/projects/"+p+"/invitations", J{"email": email, "role": role}, cookie)
+		h.join(p, email, role, cookie, h.signIn(email))
 	}
 	annP, bobP := project("Ann's", ann), project("Bob's", bob)
 	add(annP, "crew@example.test", "editor", ann)

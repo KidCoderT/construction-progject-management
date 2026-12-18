@@ -31,8 +31,8 @@ func TestTelegram(t *testing.T) {
 	}
 	raj, ed, vee := h.signIn("raj"), h.signIn("eddie"), h.signIn("vee")
 	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
-	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "ed@example.test", "role": "editor"}, raj)
-	h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": "vee@example.test", "role": "viewer"}, raj)
+	h.join(projectID, "ed@example.test", "editor", raj, ed)
+	h.join(projectID, "vee@example.test", "viewer", raj, vee)
 	milestone := h.expect(201, "POST", "/milestones", J{"projectId": projectID, "name": "Foundation", "due": "2026-06-01", "status": "Upcoming"}, raj).body
 	task := h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": "Pour footings", "due": "2026-05-01", "assigneeUserIds": []string{}}, raj).body
 

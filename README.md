@@ -115,11 +115,13 @@ Notes on the dev setup:
 projects. It is re-runnable and only replaces projects whose names are in the
 demo list.
 
-**Invitations.** With `GMAIL_ACCOUNT` and `APP_PASSWORD` (a Gmail app
-password) set, adding someone who has no account emails them the link from
-"<your name> via Fieldline". Sending is best effort and failures are logged;
-the "Share the creation link" dialog always shows the link too. Check the
-credentials with `fieldline mail test <address>`. The link uses `APP_ORIGIN`,
+**Invitations.** Inviting needs `GMAIL_ACCOUNT` and `APP_PASSWORD` (a Gmail
+app password); without them it answers 503. Someone with no account gets the
+sign-up link by email from "<your name> via Fieldline"; the link is never
+shown in the app. Someone with an account is told by email (and Telegram, if
+linked) and accepts or declines after signing in. Sending is best effort and
+failures are logged. Check the credentials with
+`fieldline mail test <address>`. The link uses `APP_ORIGIN`,
 so set it to the public address before inviting real people.
 
 **Telegram.** Two separate bots, both optional, both use long polling (no

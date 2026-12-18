@@ -109,6 +109,8 @@ import { leaveSystem, renderSystem } from './system.js';
     portal = null;
     leaveAdmin();
     leaveSystem();
+    $('#myInvitations').hidden = true;
+    $('#myInvitations').innerHTML = '';
     document.querySelectorAll('dialog').forEach((dialog) => {
       if (dialog.open) dialog.close();
       dialog.querySelectorAll('form').forEach((form) => form.reset());
@@ -593,7 +595,7 @@ import { leaveSystem, renderSystem } from './system.js';
   const showInviteHint = () => {
     const email = $('#inviteForm').elements.email.value.trim().toLowerCase();
     const contact = contacts.find((item) => item.email === email);
-    $('#inviteHint').textContent = contact ? `${contact.name} · joins right away` : '';
+    $('#inviteHint').textContent = contact ? `${contact.name} · joins after accepting` : '';
   };
 
   async function openMembersDialog(projectId) {
@@ -923,28 +925,29 @@ import { leaveSystem, renderSystem } from './system.js';
       renderMembers(projectId, response);
       event.target.reset();
       showInviteHint();
-      if (invite.added) await refreshWorkspace(`${invite.name || invite.email} added to the project`);
-      else showInviteLink(invite);
+      toast(`Invitation sent to ${values.email.trim()}`);
     } catch (error) { showFormError(event.target, error.message); }
     finally { button.disabled = false; }
   });
 
-  function showInviteLink(invite) {
-    $('#inviteLinkIntro').textContent = invite.emailed
-      ? `We emailed this link to ${invite.email}. You can also copy it and send it yourself.`
-      : 'Send this link to the person so they can create their account and join the project.';
-    $('#inviteLinkField').value = invite.inviteUrl;
-    $('#inviteLinkDialog').showModal();
+  // Open invitations for the signed-in person, above every page until answered.
+  async function refreshMyInvitations() {
+    let invitations = [];
+    try { invitations = (await api.myInvitations()).invitations; } catch { /* the banner is optional */ }
+    const banner = $('#myInvitations');
+    banner.hidden = !invitations.length;
+    banner.innerHTML = invitations.map((invite) => `<div class="my-invitation"><div><strong>${escapeHtml(invite.inviterName || 'Someone')} invited you to ${escapeHtml(invite.projectName)} as ${escapeHtml(invite.role === 'owner' ? 'lead and co-owner' : invite.role)}</strong><span>Open until ${escapeHtml(formatDate(invite.expiresAt.slice(0, 10)))}</span></div><div class="member-controls"><button class="button subtle" type="button" data-answer-invitation="${escapeHtml(invite.id)}" data-accept="0">Decline</button><button class="button primary" type="button" data-answer-invitation="${escapeHtml(invite.id)}" data-accept="1">Accept</button></div></div>`).join('');
   }
-
-  $('#copyInviteLinkButton').addEventListener('click', async () => {
+  $('#myInvitations').addEventListener('click', async (event) => {
+    const button = event.target.closest('button[data-answer-invitation]');
+    if (!button) return;
+    const accept = button.dataset.accept === '1';
+    button.disabled = true;
     try {
-      await navigator.clipboard.writeText($('#inviteLinkField').value);
-      toast('Creation link copied');
-    } catch {
-      try { $('#inviteLinkField').select(); } catch { /* noop */ }
-      toast('Select the link, then copy it');
-    }
+      await api.answerInvitation(button.dataset.answerInvitation, accept);
+      await refreshWorkspace(accept ? 'Invitation accepted' : 'Invitation declined');
+    } catch (error) { toast(error.message); }
+    finally { await refreshMyInvitations(); }
   });
 
   $('#overviewNav').addEventListener('click', () => { selectedProjectId = null; portal = null; render(); });
@@ -1000,7 +1003,7 @@ import { leaveSystem, renderSystem } from './system.js';
     $('#systemNav').hidden = currentUser.platformRole !== 'superadmin';
   };
   $('#refreshButton').addEventListener('click', async () => {
-    try { membersByProject.clear(); await refreshWorkspace('Workspace refreshed'); }
+    try { membersByProject.clear(); refreshMyInvitations(); await refreshWorkspace('Workspace refreshed'); }
     catch (error) { toast(error.message); }
   });
   function downloadJson(contents, filename) {
@@ -1036,6 +1039,7 @@ import { leaveSystem, renderSystem } from './system.js';
       await refreshWorkspace();
       if (generation !== connectionGeneration) return;
       showAccount();
+      refreshMyInvitations();
       hideAuthScreen();
     } catch (error) {
       if (generation !== connectionGeneration) return;

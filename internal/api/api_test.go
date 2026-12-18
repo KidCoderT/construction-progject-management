@@ -4,7 +4,7 @@ package api_test
 // the real server over HTTP. It still does, against an in-process server and
 // a throwaway database. Differences from the Node test follow the agreed
 // sign-in design (docs/go-rewrite-plan.md §6): one sign-in endpoint, invites
-// by email, the invitee picks a username, existing accounts are added directly.
+// by email, the invitee picks a username, existing accounts accept in the app.
 
 import (
 	"bytes"
@@ -126,7 +126,9 @@ func testDatabase(t *testing.T) *db.DB {
 	return d
 }
 
-func newHarness(t *testing.T) *harness {
+// newHarness starts a server on a fresh database. Options can change what
+// api.New gets, e.g. to run without a mailer.
+func newHarness(t *testing.T, options ...func(*api.Options)) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	d := testDatabase(t)
@@ -135,7 +137,7 @@ func newHarness(t *testing.T) *harness {
 	srv := httptest.NewUnstartedServer(nil)
 	origin := "http://" + srv.Listener.Addr().String()
 	st := store.New(d, files, origin)
-	sent := make(chan mail.Message, 16)
+	sent := make(chan mail.Message, 256)
 	notices := make(chan store.Notice, 64)
 	st.OnNotice(api.Notices(st, fakeMailer(sent), func(n store.Notice) {
 		select {
@@ -155,8 +157,12 @@ func newHarness(t *testing.T) *harness {
 		}
 		return nil
 	}
-	srv.Config.Handler = api.New(api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent),
-		TelegramBot: "fieldline_test_bot", CheckMailDomain: checkDomain})
+	o := api.Options{Store: st, Origin: origin, FilesMaxBytes: 2048, Web: os.DirFS(dir), Mailer: fakeMailer(sent),
+		TelegramBot: "fieldline_test_bot", CheckMailDomain: checkDomain}
+	for _, option := range options {
+		option(&o)
+	}
+	srv.Config.Handler = api.New(o)
 	srv.Start()
 	t.Cleanup(srv.Close)
 	return &harness{t: t, origin: origin, db: testDB{d, testConn{d}, testConn{d}}, store: st, mail: sent, notices: notices, domains: domains}
@@ -193,6 +199,10 @@ func (h *harness) send(req *http.Request) resp {
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(res.Body)
+	// A sign-up link goes only to the invited mailbox, never into a response.
+	if bytes.Contains(raw, []byte("invite=")) {
+		h.t.Errorf("%s %s: response carries an invitation link: %s", req.Method, req.URL.Path, raw)
+	}
 	var body any
 	if json.Unmarshal(raw, &body) != nil {
 		body = string(raw)
@@ -238,15 +248,74 @@ func (h *harness) signIn(identifier string) string {
 	return r.cookie
 }
 
-// invite issues an invitation and returns its token and id.
+// mailTo waits for the next email to `to` whose text contains `contains`,
+// skipping any other mail.
+func (h *harness) mailTo(to, contains string) mail.Message {
+	h.t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case m := <-h.mail:
+			if m.To == to && strings.Contains(m.Text, contains) {
+				return m
+			}
+		case <-deadline:
+			h.t.Fatalf("no email to %s containing %q", to, contains)
+		}
+	}
+}
+
+// invite invites an email that has no account. It returns the sign-up token
+// from the email the server sent and the invitation id from the people list.
 func (h *harness) invite(projectID, email, role, cookie string) (token, id string) {
 	h.t.Helper()
-	r := h.expect(201, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": role}, cookie)
-	u, err := url.Parse(str(r.body, "inviteUrl"))
-	if err != nil || u.Query().Get("invite") == "" {
-		h.t.Fatalf("no creation link returned: %v", r.body)
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": role}, cookie)
+	return h.inviteToken(email), str(find(h.expect(200, "GET", "/projects/"+projectID+"/members", nil, cookie).body, "invitations", "email", email), "id")
+}
+
+// inviteToken reads the sign-up token from the email sent to email.
+func (h *harness) inviteToken(email string) string {
+	h.t.Helper()
+	_, rest, _ := strings.Cut(h.mailTo(email, "?invite=").Text, "?invite=")
+	token, err := url.QueryUnescape(strings.Fields(rest)[0])
+	if err != nil {
+		h.t.Fatal(err)
 	}
-	return u.Query().Get("invite"), str(r.body, "id")
+	return token
+}
+
+// join invites an existing account and accepts the invitation as them. The
+// invitation's email and notices are read, so tests start from a quiet state.
+func (h *harness) join(projectID, email, role, inviterCookie, cookie string) {
+	h.t.Helper()
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": role}, inviterCookie)
+	h.mailTo(email, "invited you")
+	h.acceptMine(cookie)
+	for len(h.notices) > 0 {
+		<-h.notices
+	}
+}
+
+// acceptMine accepts every open invitation of the signed-in person.
+func (h *harness) acceptMine(cookie string) {
+	h.t.Helper()
+	for _, inv := range list(h.expect(200, "GET", "/invitations/mine", nil, cookie).body, "invitations") {
+		h.expect(204, "POST", "/invitations/"+str(inv, "id")+"/accept", nil, cookie)
+	}
+}
+
+// storeJoin adds w to a project through the store: an invitation from
+// inviter, accepted by w.
+func (h *harness) storeJoin(inviter *store.User, projectID string, w *store.User, role store.Role) {
+	h.t.Helper()
+	ctx := context.Background()
+	res, err := h.store.Invite(ctx, inviter, projectID, store.InviteInput{Email: w.Email, Role: role})
+	if err == nil {
+		err = h.store.AcceptMyInvitation(ctx, w, res.ID)
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func (h *harness) accept(token, name, username string) resp {
@@ -585,9 +654,11 @@ func TestAPI(t *testing.T) {
 		h.expect(404, "GET", "/projects/"+pA+"/members", nil, outsiderCookie)
 	})
 
-	t.Run("inviting an existing account adds it immediately", func(t *testing.T) {
-		added := h.expect(201, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie).body
-		check(t, field(added, "added") == true && str(added, "inviteUrl") == "", "added: %v", added)
+	t.Run("inviting an existing account waits for them to accept", func(t *testing.T) {
+		h.expect(204, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
+		check(t, len(idsOf(h.expect(200, "GET", "/workspace", nil, outsiderCookie).body, "projects")) == 0, "joined without accepting")
+		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
+		h.acceptMine(outsiderCookie)
 		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
 		ws := h.expect(200, "GET", "/workspace", nil, outsiderCookie).body
 		check(t, slices.Equal(idsOf(ws, "projects"), []string{pB}) && len(list(ws, "tasks")) == 0 && slices.Equal(idsOf(ws, "milestones"), []string{milestoneB}), "outsider joined B: %v", ws)
@@ -620,11 +691,19 @@ func TestAPI(t *testing.T) {
 		check(t, left == 0, "pending rows cleared")
 	})
 
-	t.Run("one signup joins every project the email was invited to", func(t *testing.T) {
+	t.Run("a sign-up link joins only its own project", func(t *testing.T) {
 		tokenA, _ := h.invite(pA, "multi@example.test", "viewer", ownerCookie)
-		h.invite(pB, "multi@example.test", "editor", ownerCookie)
+		tokenB, _ := h.invite(pB, "multi@example.test", "editor", ownerCookie)
 		check(t, h.accept(tokenA, "Multi", "multi").status == 200, "accept")
-		ws := h.expect(200, "GET", "/workspace", nil, h.signIn("multi")).body
+		cookie := h.signIn("multi")
+		ws := h.expect(200, "GET", "/workspace", nil, cookie).body
+		check(t, slices.Equal(idsOf(ws, "projects"), []string{pA}), "joined only A: %v", idsOf(ws, "projects"))
+		mine := list(h.expect(200, "GET", "/invitations/mine", nil, cookie).body, "invitations")
+		check(t, len(mine) == 1 && str(mine[0], "projectName") == "Beta" && str(mine[0], "role") == "editor", "B waits in the list: %v", mine)
+		r := h.accept(tokenB, "Multi", "multi2")
+		check(t, r.status == 409 && r.cookie == "", "the other link no longer creates anything: %v", r)
+		h.acceptMine(cookie)
+		ws = h.expect(200, "GET", "/workspace", nil, cookie).body
 		check(t, sameSet(idsOf(ws, "projects"), []string{pA, pB}), "joined both: %v", idsOf(ws, "projects"))
 	})
 
@@ -676,7 +755,7 @@ func TestContacts(t *testing.T) {
 	project := func(owner, name string, members map[string]string) string {
 		id := str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-06-01"}, owner).body, "id")
 		for email, role := range members {
-			h.expect(201, "POST", "/projects/"+id+"/invitations", J{"email": email, "role": role}, owner)
+			h.join(id, email, role, owner, h.signIn(email))
 		}
 		return id
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"time"
 
@@ -18,21 +19,20 @@ type InviteInput struct {
 	Role  Role   `json:"role"`
 }
 
-// InviteResult is either a new invitation (with its one-time link) or, when
-// the email already has an account, Added = true and the person is a member now.
+// InviteResult is a new invitation. Link is set only when the email has no
+// account: the API mails it, and it never goes into a response. An existing
+// account is told by a notice instead.
 type InviteResult struct {
-	Added       bool   `json:"added"`
-	ID          string `json:"id,omitempty"`
-	UserID      string `json:"userId,omitempty"`
-	Email       string `json:"email"`
-	Name        string `json:"name"`
-	Role        Role   `json:"role"`
-	ProjectName string `json:"projectName,omitempty"`
-	ExpiresAt   string `json:"expiresAt,omitempty"`
-	InviteURL   string `json:"inviteUrl,omitempty"`
-	Emailed     bool   `json:"emailed,omitempty"` // set by the API when it mails the link
+	ID          string
+	Email       string
+	Role        Role
+	ProjectName string
+	ExpiresAt   string
+	Link        string `json:"-"` // never serialised: the link goes only to the mailbox
 }
 
+// Invite creates an invitation, whether or not the email has an account, so
+// the inviter can't tell the two apart. Nobody joins until they accept.
 func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in InviteInput) (*InviteResult, error) {
 	email, err := normalizeEmail(in.Email)
 	if err != nil {
@@ -42,61 +42,78 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 		return nil, err
 	}
 	res := &InviteResult{Email: email, Role: in.Role}
+	var notices []Notice
 	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		if err := requireInviter(ctx, tx, projectID, inviter.ID, in.Role); err != nil {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, projectID).Scan(&res.ProjectName); err != nil {
+		// The inviter can see the members anyway, so this tells them nothing new.
+		var member int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM project_memberships m JOIN users u ON u.id = m.user_id
+			WHERE m.project_id = ? AND u.email = ?`, projectID, email).Scan(&member); err != nil {
 			return err
 		}
-		var userID, existingName string
-		err := tx.QueryRowContext(ctx, `SELECT id, name FROM users WHERE email = ?`, email).Scan(&userID, &existingName)
-		if err == nil {
-			if _, err := projectRole(ctx, tx, projectID, userID); err == nil {
-				return fail(409, "This person already has project access")
-			}
-			res.Added, res.UserID, res.Name = true, userID, existingName
-			if err := audit(ctx, tx, inviter.ID, projectID, "member.add", "Added %s to %s as %s", describe(ctx, tx, userID), projectName(ctx, tx, projectID), in.Role); err != nil {
-				return err
-			}
-			return joinProject(ctx, tx, projectID, email, userID, in.Role)
+		if member > 0 {
+			return fail(409, "This person already has project access")
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-
-		return s.newInvitation(ctx, tx, inviter.ID, projectID, res)
+		notices, err = s.newInvitation(ctx, tx, inviter.ID, projectID, res)
+		return err
 	})
+	if err == nil {
+		s.emit(notices)
+	}
 	return res, err
 }
 
-// newInvitation creates a one-time link for res.Email, which has no account
-// yet, filling in res.
-func (s *Store) newInvitation(ctx context.Context, tx db.Tx, inviterID, projectID string, res *InviteResult) error {
+// newInvitation creates an invitation for res.Email and fills in res. With no
+// account for the email, res.Link is the one-time sign-up link; with one, the
+// returned notice tells the person, who accepts in the app.
+func (s *Store) newInvitation(ctx context.Context, tx db.Tx, inviterID, projectID string, res *InviteResult) ([]Notice, error) {
 	now := time.Now()
 	// An expired invite keeps its row for audit but frees the slot, so it
 	// can be reissued. Work pre-assigned to the email carries over.
 	if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE project_id = ? AND email = ?
 		AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at <= ?`, db.Time(now), projectID, res.Email, db.Time(now)); err != nil {
-		return err
+		return nil, err
 	}
 	var open int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM invitations WHERE project_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
 		projectID, res.Email).Scan(&open); err != nil {
-		return err
+		return nil, err
 	}
 	if open > 0 {
-		return fail(409, "An invitation is already pending for this email")
+		return nil, fail(409, "An invitation is already pending for this email")
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, projectID).Scan(&res.ProjectName); err != nil {
+		return nil, err
 	}
 	token := auth.NewToken()
 	res.ID, res.ExpiresAt = db.NewID(), db.Time(now.Add(invitationLifetime))
-	res.InviteURL = s.origin + "/projects/?invite=" + url.QueryEscape(token)
 	_, err := tx.ExecContext(ctx, `INSERT INTO invitations (id, project_id, email, name, role, token_hash, invited_by_user_id, expires_at, created_at)
 		VALUES (?, ?, ?, '', ?, ?, ?, ?, ?)`, res.ID, projectID, res.Email, res.Role, auth.HashToken(token), inviterID, res.ExpiresAt, db.Time(now))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return audit(ctx, tx, inviterID, projectID, "invite.create", "Invited <%s> to %s as %s", res.Email, projectName(ctx, tx, projectID), res.Role)
+	if err := audit(ctx, tx, inviterID, projectID, "invite.create", "Invited <%s> to %s as %s", res.Email, projectName(ctx, tx, projectID), res.Role); err != nil {
+		return nil, err
+	}
+	var userID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM users WHERE email = ?`, res.Email).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		res.Link = s.origin + "/projects/?invite=" + url.QueryEscape(token)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	inviter := displayName(ctx, tx, inviterID)
+	what := "as " + string(res.Role)
+	if res.Role == Owner {
+		what = "as lead and co-owner"
+	}
+	return []Notice{{UserIDs: []string{userID}, Email: true, Subject: fmt.Sprintf("%s invited you to %s", inviter, res.ProjectName),
+		Text: fmt.Sprintf("📋 %s invited you to join %s %s. Sign in to accept or decline before %s:\n%s/projects/",
+			inviter, res.ProjectName, what, res.ExpiresAt[:10], s.origin)}}, nil
 }
 
 // requireInviter checks that userID may invite people as role, or revoke
@@ -130,12 +147,21 @@ func (s *Store) RevokeInvitation(ctx context.Context, userID, projectID, invitat
 		if err := audit(ctx, tx, userID, projectID, "invite.revoke", "Revoked the invitation for <%s> to %s", email, projectName(ctx, tx, projectID)); err != nil {
 			return err
 		}
-		// Revocation, unlike expiry, drops the work held for this email.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_task_assignments WHERE project_id = ? AND email = ?`, projectID, email); err != nil {
-			return err
-		}
-		return clearSubtaskOwner(ctx, tx, projectID, pendingAssigneeID(email))
+		return dropPending(ctx, tx, projectID, email)
 	})
+}
+
+// dropPending removes what a project held for an invited email: its work,
+// and the lead's seat if the email was named lead. Revoking and declining do
+// this; expiry doesn't.
+func dropPending(ctx context.Context, tx db.Tx, projectID, email string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_task_assignments WHERE project_id = ? AND email = ?`, projectID, email); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE projects SET lead = '' WHERE id = ? AND lead = ? AND lead_user_id IS NULL`, projectID, email); err != nil {
+		return err
+	}
+	return clearSubtaskOwner(ctx, tx, projectID, pendingAssigneeID(email))
 }
 
 type InvitationInfo struct {
@@ -165,12 +191,30 @@ func openInvitation(ctx context.Context, q querier, token string) (*openInvite, 
 	return &inv, err
 }
 
+var errHasAccount = fail(409, "An account already exists for this email. Sign in and accept the invitation there.")
+
+// Invitation describes a sign-up link. A link for an email that has an
+// account is 409: the person signs in and accepts in the app instead.
 func (s *Store) Invitation(ctx context.Context, token string) (*InvitationInfo, error) {
 	inv, err := openInvitation(ctx, s.db, token)
 	if err != nil {
 		return nil, err
 	}
+	if err := noAccount(ctx, s.db, inv.Email); err != nil {
+		return nil, err
+	}
 	return &inv.InvitationInfo, nil
+}
+
+func noAccount(ctx context.Context, q querier, email string) error {
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM users WHERE email = ?`, email).Scan(new(int))
+	switch {
+	case err == nil:
+		return errHasAccount
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	}
+	return err
 }
 
 type AcceptInput struct {
@@ -180,9 +224,9 @@ type AcceptInput struct {
 	Password string `json:"password"`
 }
 
-// AcceptInvitation creates the invitee's account. The new account joins this
-// project and every other project with an open invitation for the same email,
-// all in one transaction.
+// AcceptInvitation creates the invitee's account from a sign-up link, which
+// only the invited mailbox received, and joins the link's project only.
+// Other invitations for the email wait in the app for the person to accept.
 func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, error) {
 	inv, err := openInvitation(ctx, s.db, in.Token)
 	if err != nil {
@@ -198,36 +242,102 @@ func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, er
 		if _, err := openInvitation(ctx, tx, in.Token); err != nil {
 			return err
 		}
+		if err := noAccount(ctx, tx, inv.Email); err != nil {
+			return err
+		}
+		if err := requireActive(ctx, tx, inv.projectID); err != nil {
+			return err
+		}
 		if u, err = createUser(ctx, tx, nu, hash); err != nil {
 			return err
 		}
-		if _, err = acceptOpenInvitations(ctx, tx, u); err != nil {
+		if err := audit(ctx, tx, u.ID, "", "user.create", "Created an account from an invitation as @%s", u.Username); err != nil {
 			return err
 		}
-		return audit(ctx, tx, u.ID, "", "invite.accept", "Created an account from an invitation as @%s", u.Username)
+		return acceptInvitation(ctx, tx, u, inv.id)
 	})
 	return u, err
 }
 
-// acceptOpenInvitations turns every open invitation for u's email into a
-// membership. Invitations to archived projects stay open.
-func acceptOpenInvitations(ctx context.Context, tx db.Tx, u *User) (int, error) {
-	now := db.Now()
-	open, err := list(ctx, tx, func(r scanner) (inv [3]string, err error) { return inv, r.Scan(&inv[0], &inv[1], &inv[2]) },
-		`SELECT i.id, i.project_id, i.role FROM invitations i JOIN projects p ON p.id = i.project_id AND p.archived_at IS NULL
-		WHERE i.email = ? AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ?`, u.Email, now)
+// MyInvitation is an open invitation for the signed-in person.
+type MyInvitation struct {
+	ID          string `json:"id"`
+	ProjectName string `json:"projectName"`
+	InviterName string `json:"inviterName"`
+	Role        Role   `json:"role"`
+	ExpiresAt   string `json:"expiresAt"`
+}
+
+// MyInvitations lists u's open, unexpired invitations. Archived projects'
+// invitations stay open but are left out, since they can't be accepted.
+func (s *Store) MyInvitations(ctx context.Context, u *User) ([]MyInvitation, error) {
+	return list(ctx, s.db, func(r scanner) (m MyInvitation, err error) {
+		return m, r.Scan(&m.ID, &m.ProjectName, &m.InviterName, &m.Role, &m.ExpiresAt)
+	}, `SELECT i.id, p.name, coalesce(nullif(iu.name, ''), iu.username, ''), i.role, i.expires_at
+		FROM invitations i JOIN projects p ON p.id = i.project_id AND p.archived_at IS NULL LEFT JOIN users iu ON iu.id = i.invited_by_user_id
+		WHERE i.email = ? AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ? ORDER BY i.created_at`, u.Email, db.Now())
+}
+
+// myInvitation loads an open invitation addressed to u's email; any other is 404.
+func myInvitation(ctx context.Context, tx db.Tx, u *User, id string) (projectID string, role Role, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT project_id, role FROM invitations WHERE id = ? AND email = ?
+		AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?`, id, u.Email, db.Now()).Scan(&projectID, &role)
 	if err != nil {
-		return 0, err
+		return "", "", notFoundIf(err, "Invitation not found or expired")
 	}
-	for _, inv := range open {
-		if _, err := tx.ExecContext(ctx, `UPDATE invitations SET accepted_at = ?, accepted_by_user_id = ? WHERE id = ?`, now, u.ID, inv[0]); err != nil {
-			return 0, err
+	return projectID, role, requireActive(ctx, tx, projectID)
+}
+
+// AcceptMyInvitation joins u to the project of their invitation id.
+func (s *Store) AcceptMyInvitation(ctx context.Context, u *User, id string) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
+		if _, _, err := myInvitation(ctx, tx, u, id); err != nil {
+			return err
 		}
-		if err := joinProject(ctx, tx, inv[1], u.Email, u.ID, Role(inv[2])); err != nil {
-			return 0, err
+		return acceptInvitation(ctx, tx, u, id)
+	})
+}
+
+// DeclineInvitation closes u's invitation id and drops the work held for it,
+// as revoking does.
+func (s *Store) DeclineInvitation(ctx context.Context, u *User, id string) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
+		projectID, role, err := myInvitation(ctx, tx, u, id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ? WHERE id = ?`, db.Now(), id); err != nil {
+			return err
+		}
+		// The inviter sees this entry, so it has no actor: only the email they already know.
+		if err := audit(ctx, tx, "", projectID, "invite.decline", "<%s> declined the invitation to %s as %s", u.Email, projectName(ctx, tx, projectID), role); err != nil {
+			return err
+		}
+		return dropPending(ctx, tx, projectID, u.Email)
+	})
+}
+
+// acceptInvitation turns open invitation id, already checked to be u's, into
+// a membership. An owner invitation (the lead's) makes them an owner even if
+// they were already a member.
+func acceptInvitation(ctx context.Context, tx db.Tx, u *User, id string) error {
+	var projectID string
+	var role Role
+	if err := tx.QueryRowContext(ctx, `SELECT project_id, role FROM invitations WHERE id = ?`, id).Scan(&projectID, &role); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE invitations SET accepted_at = ?, accepted_by_user_id = ? WHERE id = ?`, db.Now(), u.ID, id); err != nil {
+		return err
+	}
+	if err := joinProject(ctx, tx, projectID, u.Email, u.ID, role); err != nil {
+		return err
+	}
+	if role == Owner {
+		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, Owner, projectID, u.ID); err != nil {
+			return err
 		}
 	}
-	return len(open), nil
+	return audit(ctx, tx, u.ID, projectID, "invite.accept", "%s accepted the invitation to %s as %s", describe(ctx, tx, u.ID), projectName(ctx, tx, projectID), role)
 }
 
 // joinProject adds the membership and hands over work that was assigned to
@@ -246,9 +356,9 @@ func joinProject(ctx context.Context, tx db.Tx, projectID, email, userID string,
 		{`DELETE FROM pending_task_assignments WHERE project_id = ? AND email = ?`, []any{projectID, email}},
 		{`UPDATE subtasks SET owner_assignee_id = ?, version = version + 1, updated_at = ? WHERE project_id = ? AND owner_assignee_id = ?`,
 			[]any{userID, now, projectID, pendingAssigneeID(email)}},
-		// A lead who was invited by email becomes the lead.
-		{`UPDATE projects SET lead_user_id = ?, lead = '' WHERE id = ? AND lead = ? AND lead_user_id IS NULL`,
-			[]any{userID, projectID, email}},
+		// Accepting the lead's invitation, the only owner kind, makes them the lead.
+		{`UPDATE projects SET lead_user_id = ?, lead = '' WHERE id = ? AND lead = ? AND lead_user_id IS NULL AND ? = 'owner'`,
+			[]any{userID, projectID, email, role}},
 		// An owner adding an existing account settles any open invite for it.
 		{`UPDATE invitations SET accepted_at = ?, accepted_by_user_id = ? WHERE project_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
 			[]any{now, userID, projectID, email}},

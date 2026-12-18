@@ -68,8 +68,8 @@ type AdminProject struct {
 type AdminUser struct {
 	User
 	Disabled   bool           `json:"disabled"`
-	CreatedAt  string         `json:"createdAt"`
-	LastSeenAt *string        `json:"lastSeenAt"`
+	CreatedAt  string         `json:"createdAt,omitempty"`  // System portal only
+	LastSeenAt *string        `json:"lastSeenAt,omitempty"` // System portal only
 	Projects   []AdminProject `json:"projects"`
 	CanManage  bool           `json:"canManage"`
 }
@@ -114,7 +114,7 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 }
 
 // AdminCreateUser creates an account with a password the superadmin shares.
-// Open project invitations for the email are accepted at the same time.
+// Open project invitations for the email wait for the person to accept them.
 func (s *Store) AdminCreateUser(ctx context.Context, actor *User, in NewUser) (*User, error) {
 	if err := requireSuperadmin(actor); err != nil {
 		return nil, err
@@ -126,9 +126,6 @@ func (s *Store) AdminCreateUser(ctx context.Context, actor *User, in NewUser) (*
 	var u *User
 	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		if u, err = createUser(ctx, tx, in, hash); err != nil {
-			return err
-		}
-		if _, err = acceptOpenInvitations(ctx, tx, u); err != nil {
 			return err
 		}
 		return audit(ctx, tx, actor.ID, "", "user.create", "Created %s as %s", describe(ctx, tx, u.ID), u.PlatformRole)
