@@ -1,0 +1,26 @@
+// From the step 2 review. Deferred to step 4: see docs/build-plan.md.
+
+// A viewer sees a pending subtask owner's id, an unsalted hash of the
+// invitee's email, and can confirm a guessed address offline.
+func TestZZReviewPendingIDRevealsEmailToViewer(t *testing.T) {
+	h := newHarness(t)
+	owner, viewer := h.newPerson(store.Admin), h.newPerson(store.Member)
+	p := h.project(owner, "Hash", nil)
+	m := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "M", "due": "2026-06-01"}, owner.cookie).body, "id")
+	h.join(p, viewer.Email, "viewer", owner.cookie, viewer.cookie)
+	const secret = "rival.bidder@competitor.test"
+	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": secret, "role": "editor"}, owner.cookie)
+	pid := str(find(h.expect(200, "GET", "/projects/"+p+"/members", nil, owner.cookie).body, "invitations", "email", secret), "assigneeId")
+	task := str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "T", "due": "2026-05-01", "assigneeUserIds": []string{viewer.ID}}, owner.cookie).body, "id")
+	h.expect(201, "POST", "/subtasks", J{"taskId": task, "name": "S", "due": "2026-05-01", "ownerAssigneeId": pid}, owner.cookie)
+	h.expect(403, "GET", "/projects/"+p+"/members", nil, viewer.cookie) // viewers can't list invitations
+	ws := h.expect(200, "GET", "/workspace", nil, viewer.cookie).body
+	seen := ""
+	for _, s := range list(ws, "subtasks") {
+		seen = str(s, "ownerAssigneeId")
+	}
+	sum := sha256.Sum256([]byte(secret))
+	guess := "pending:" + base64.RawURLEncoding.EncodeToString(sum[:])
+	t.Logf("viewer sees ownerAssigneeId=%q; sha256 guess of %q = %q", seen, secret, guess)
+	check(t, seen != guess, "the viewer confirms the invited address %q from the subtask owner id", secret)
+}

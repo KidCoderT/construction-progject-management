@@ -1,0 +1,187 @@
+package db
+
+// Adversary prototypes for design-v0, run on a migrated copy of the schema
+// through the real writer connection and the real Tx (what Migrate uses).
+//
+//	go test ./internal/db -run TestAdv -v
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func advDB(t *testing.T) *DB {
+	t.Helper()
+	d, err := Open(filepath.Join(t.TempDir(), "adv.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	if _, err := d.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func advSeed(t *testing.T, d *DB) {
+	t.Helper()
+	now := Now()
+	for _, q := range []string{
+		`INSERT INTO users (id, email, username, name, password_hash, platform_role, created_at, updated_at) VALUES ('ann', 'ann@x.test', 'ann', 'Ann', '', 'admin', '` + now + `', '` + now + `'), ('dev', 'dev@x.test', 'dev', 'Dev', '', 'member', '` + now + `', '` + now + `')`,
+		`INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES ('h', 'ann', '` + now + `', '` + now + `', '` + now + `')`,
+		`INSERT INTO projects (id, name, start_date, end_date, created_by_user_id, primary_owner_id, created_at, updated_at) VALUES ('p1', 'Tower', '2026-01-01', '2026-12-31', 'ann', 'ann', '` + now + `', '` + now + `')`,
+		`INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES ('p1', 'ann', 'owner', '` + now + `'), ('p1', 'dev', 'editor', '` + now + `')`,
+		`INSERT INTO milestones (id, project_id, name, due, created_at, updated_at) VALUES ('m1', 'p1', 'Frame', '2026-06-01', '` + now + `', '` + now + `')`,
+		`INSERT INTO tasks (id, project_id, milestone_id, name, due, created_at, updated_at) VALUES ('t1', 'p1', 'm1', 'Walls', '2026-05-01', '` + now + `', '` + now + `')`,
+		`INSERT INTO task_assignments (project_id, task_id, user_id, created_at) VALUES ('p1', 't1', 'dev', '` + now + `')`,
+		`INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES ('n1', 'p1', 'task', 't1', 'site note', 'dev', '` + now + `')`,
+		`INSERT INTO attachments (id, project_id, parent_type, parent_id, original_name, mime_type, size_bytes, created_at) VALUES ('f1', 'p1', 'task', 't1', 'a.png', 'image/png', 1, '` + now + `')`,
+	} {
+		if _, err := d.W.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func advCounts(t *testing.T, d *DB, label string) map[string]int {
+	out := map[string]int{}
+	for _, table := range []string{"users", "sessions", "projects", "project_memberships", "milestones", "tasks", "task_assignments", "notes", "attachments"} {
+		var n int
+		d.W.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n)
+		out[table] = n
+	}
+	var primary sql.NullString
+	d.W.QueryRow(`SELECT primary_owner_id FROM projects WHERE id = 'p1'`).Scan(&primary)
+	t.Logf("%-28s %v  projects.primary_owner_id=%q", label, out, primary.String)
+	return out
+}
+
+// Finding 2, intent (f). `projects.workspace_id NOT NULL` can't be an ALTER
+// in SQLite, and `users.platform_role` can't lose 'admin' without a rebuild.
+// The rebuild is the pattern migration 0005 already uses ("Nothing references
+// either table"). Both tables ARE referenced, with ON DELETE CASCADE, and the
+// runner holds foreign_keys on inside its transaction, so the rebuild commits
+// cleanly and takes every membership, task, note and file row with it.
+func TestAdvSchemaChangeRebuildWipesData(t *testing.T) {
+	ctx := context.Background()
+	const workspaces = `CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_user_id TEXT NOT NULL REFERENCES users(id), slots_used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+		INSERT INTO workspaces (id, name, owner_user_id, created_at) SELECT 'w-' || primary_owner_id, 'Workspace', primary_owner_id, '2026-01-01T00:00:00Z' FROM projects GROUP BY primary_owner_id;`
+
+	t.Run("alter", func(t *testing.T) {
+		d := advDB(t)
+		advSeed(t, d)
+		for _, q := range []string{
+			`ALTER TABLE projects ADD COLUMN workspace_id TEXT NOT NULL REFERENCES workspaces(id)`,
+			`ALTER TABLE projects ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '' REFERENCES workspaces(id)`,
+		} {
+			err := d.Tx(ctx, func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, workspaces+q); return err })
+			t.Logf("%s\n        -> %v", q, err)
+		}
+	})
+
+	t.Run("rebuild projects", func(t *testing.T) {
+		d := advDB(t)
+		advSeed(t, d)
+		before := advCounts(t, d, "before")
+		err := d.Tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, workspaces+`
+				PRAGMA foreign_keys = OFF; -- a no-op inside a transaction
+				CREATE TABLE projects_new (
+				  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id), name TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', lead TEXT NOT NULL DEFAULT '',
+				  start_date TEXT NOT NULL, end_date TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'Planning', created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+				  version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, primary_owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+				  lead_user_id TEXT REFERENCES users(id) ON DELETE SET NULL, archived_at TEXT);
+				INSERT INTO projects_new SELECT id, 'w-' || primary_owner_id, name, location, lead, start_date, end_date, stage, created_by_user_id, version, created_at, updated_at, primary_owner_id, lead_user_id, archived_at FROM projects;
+				DROP TABLE projects;
+				ALTER TABLE projects_new RENAME TO projects;`)
+			return err
+		})
+		t.Logf("migration error: %v", err)
+		after := advCounts(t, d, "after rebuilding projects")
+		var violations int
+		d.W.QueryRow(`SELECT count(*) FROM pragma_foreign_key_check`).Scan(&violations)
+		t.Logf("foreign key violations reported afterwards: %d", violations)
+		if err == nil && after["tasks"] < before["tasks"] {
+			t.Errorf("DATA LOSS: migration committed without error; memberships %d->%d, milestones %d->%d, tasks %d->%d, notes %d->%d, attachments %d->%d",
+				before["project_memberships"], after["project_memberships"], before["milestones"], after["milestones"], before["tasks"], after["tasks"], before["notes"], after["notes"], before["attachments"], after["attachments"])
+		}
+	})
+
+	t.Run("rebuild users", func(t *testing.T) {
+		d := advDB(t)
+		advSeed(t, d)
+		before := advCounts(t, d, "before")
+		err := d.Tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `
+				CREATE TABLE users_new (
+				  id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, username TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password_hash TEXT NOT NULL,
+				  platform_role TEXT NOT NULL DEFAULT 'member' CHECK (platform_role IN ('superadmin', 'member')),
+				  disabled_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_seen_at TEXT);
+				INSERT INTO users_new SELECT id, email, username, name, password_hash, CASE platform_role WHEN 'admin' THEN 'member' ELSE platform_role END, disabled_at, created_at, updated_at, last_seen_at FROM users;
+				DROP TABLE users;
+				ALTER TABLE users_new RENAME TO users;`)
+			return err
+		})
+		t.Logf("migration error: %v", err)
+		after := advCounts(t, d, "after rebuilding users")
+		if err == nil && after["project_memberships"] < before["project_memberships"] {
+			t.Errorf("ACCESS LOSS: migration committed without error; memberships %d->%d, task assignments %d->%d, sessions %d->%d, and the project has no primary owner",
+				before["project_memberships"], after["project_memberships"], before["task_assignments"], after["task_assignments"], before["sessions"], after["sessions"])
+		}
+	})
+}
+
+// Held up: the slot statement never oversells under concurrent creates, on
+// the real writer connection. It does refuse a paying client if migration
+// counts the existing projects into slots_used without backfilling payments.
+func TestAdvSlotStatement(t *testing.T) {
+	ctx := context.Background()
+	d := advDB(t)
+	advSeed(t, d)
+	const slot = `UPDATE workspaces SET slots_used = slots_used + 1 WHERE id = ? AND slots_used <
+		(SELECT coalesce(sum(slots), 0) FROM payments WHERE workspace_id = ?)`
+	for _, q := range []string{
+		`CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_user_id TEXT NOT NULL, slots_used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
+		`CREATE TABLE payments (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id), amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, method TEXT NOT NULL, reference TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', slots INTEGER NOT NULL, received_on TEXT NOT NULL, recorded_by_user_id TEXT, created_at TEXT NOT NULL)`,
+		`INSERT INTO workspaces (id, name, owner_user_id, created_at) VALUES ('w', 'A', 'ann', 'now'), ('migrated', 'Old client', 'ann', 'now')`,
+		`INSERT INTO payments (id, workspace_id, amount_minor, currency, method, slots, received_on, created_at) VALUES ('pay1', 'w', 300000, 'INR', 'upi', 3, '2026-12-01', 'now')`,
+	} {
+		if _, err := d.W.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var won atomic.Int32
+	var wg sync.WaitGroup
+	for range 40 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.Tx(ctx, func(tx *sql.Tx) error {
+				res, err := tx.ExecContext(ctx, slot, "w", "w")
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n == 1 {
+					won.Add(1)
+				}
+				return nil
+			})
+		}()
+	}
+	wg.Wait()
+	t.Logf("3 slots paid, 40 concurrent creates: %d succeeded", won.Load())
+	if won.Load() != 3 {
+		t.Errorf("oversold: %d", won.Load())
+	}
+
+	// Migration variant: the client already has 3 projects, counted as used, then pays for one more.
+	d.W.Exec(`UPDATE workspaces SET slots_used = 3 WHERE id = 'migrated'`)
+	d.W.Exec(`INSERT INTO payments (id, workspace_id, amount_minor, currency, method, slots, received_on, created_at) VALUES ('pay2', 'migrated', 100000, 'INR', 'upi', 1, '2026-12-18', 'now')`)
+	res, _ := d.W.Exec(slot, "migrated", "migrated")
+	n, _ := res.RowsAffected()
+	t.Logf("migrated workspace, slots_used=3 for its 3 old projects, pays for 1 more: rows changed = %d (1 = project allowed)", n)
+}

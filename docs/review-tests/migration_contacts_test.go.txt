@@ -1,0 +1,346 @@
+package api_test
+
+// Probes of design-v0 (workspaces and pay-per-project) against the current
+// code. Each test asserts what the owners' intent requires and fails, with
+// the observed output, where the current code or a prototype of a design rule
+// gives something else. Run: go test ./internal/api -run Probe -v
+
+import (
+	"context"
+	"database/sql"
+	"slices"
+	"testing"
+
+	"fieldline/internal/store"
+)
+
+// probeProject creates a project as owner and returns its id.
+func probeProject(h *harness, cookie, name string, extra J) string {
+	h.t.Helper()
+	body := J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}
+	for k, v := range extra {
+		body[k] = v
+	}
+	return str(h.expect(201, "POST", "/projects", body, cookie).body, "id")
+}
+
+func probeAdd(h *harness, primary person, projectID string, w person, role store.Role) {
+	h.t.Helper()
+	first := role
+	if role == store.Owner {
+		first = store.Manager
+	}
+	if _, err := h.store.Invite(context.Background(), primary.User, projectID, store.InviteInput{Email: w.Email, Role: first}); err != nil {
+		h.t.Fatal(err)
+	}
+	if role == store.Owner {
+		if _, err := h.store.SetMemberRole(context.Background(), primary.ID, projectID, w.ID, store.Owner); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+func probeRole(h *harness, projectID, userID string) string {
+	var r string
+	if err := h.db.R.QueryRow(`SELECT role FROM project_memberships WHERE project_id = ? AND user_id = ?`, projectID, userID).Scan(&r); err != nil && err != sql.ErrNoRows {
+		h.t.Fatal(err)
+	}
+	return r
+}
+
+func probeVersion(h *harness, projectID string) int {
+	var v int
+	h.db.R.QueryRow(`SELECT version FROM projects WHERE id = ?`, projectID).Scan(&v)
+	return v
+}
+
+// (e) B is A's co-owner and owns his own workspace. Contacts stay "as today"
+// in the design, so B's invite form in his own workspace lists A's crew.
+func TestProbeContactsCrossWorkspace(t *testing.T) {
+	h := newHarness(t)
+	a, b := h.newPerson(store.Admin), h.newPerson(store.Admin)
+	c, e := h.newPerson(store.Member), h.newPerson(store.Member)
+	pa := probeProject(h, a.cookie, "A house", nil)
+	probeAdd(h, a, pa, b, store.Owner)
+	probeAdd(h, a, pa, c, store.Editor)
+	probeAdd(h, a, pa, e, store.Editor)
+	pb := probeProject(h, b.cookie, "B shop", nil) // stands for B's own workspace
+
+	r := h.expect(200, "GET", "/contacts?project="+pb, nil, b.cookie)
+	var got []string
+	for _, x := range list(r.body, "contacts") {
+		got = append(got, str(x, "email"))
+	}
+	t.Logf("GET /contacts?project=<B's project> as B -> %v", got)
+	t.Logf("A=%s C=%s E=%s", a.Email, c.Email, e.Email)
+	for _, leaked := range []string{a.Email, c.Email, e.Email} {
+		if slices.Contains(got, leaked) {
+			t.Errorf("A's workspace person %s suggested in B's workspace (intent e: one client's data never reaches another)", leaked)
+		}
+	}
+}
+
+// (f) manager -> owner gains archive and the lead switch, which mints
+// co-owners. (c) Any co-owner already mints co-owners through the lead.
+func TestProbeManagerToOwnerGains(t *testing.T) {
+	h := newHarness(t)
+	a, m, x, y, b := h.newPerson(store.Admin), h.newPerson(store.Member), h.newPerson(store.Member), h.newPerson(store.Member), h.newPerson(store.Member)
+	p := probeProject(h, a.cookie, "A house", nil)
+	probeAdd(h, a, p, m, store.Manager)
+	probeAdd(h, a, p, b, store.Owner)
+
+	before := h.request("PATCH", "/projects/"+p, J{"version": probeVersion(h, p), "leadEmail": x.Email}, m.cookie).status
+	arch := h.request("POST", "/projects/"+p+"/archive", nil, m.cookie).status
+	t.Logf("as manager today: PATCH leadEmail=%d, archive=%d", before, arch)
+
+	// Design migration: manager -> owner.
+	h.sql(`UPDATE project_memberships SET role = 'owner' WHERE role = 'manager'`)
+	after := h.request("PATCH", "/projects/"+p, J{"version": probeVersion(h, p), "leadEmail": x.Email}, m.cookie).status
+	t.Logf("after manager->owner: PATCH leadEmail=%d, X's role now %q", after, probeRole(h, p, x.ID))
+	if before == 403 && probeRole(h, p, x.ID) == "owner" {
+		t.Errorf("former manager gained the power to make %s a co-owner (intent f: nobody gains access)", x.Email)
+	}
+	arch2 := h.request("POST", "/projects/"+p+"/archive", nil, m.cookie).status
+	t.Logf("after manager->owner: archive=%d", arch2)
+	if arch == 403 && arch2 == 204 {
+		t.Errorf("former manager gained archive (intent f)")
+	}
+	h.request("POST", "/projects/"+p+"/unarchive", nil, a.cookie)
+
+	// Context only: a non-primary co-owner can already make co-owners today,
+	// both through the lead and through the member role switch.
+	r := h.request("PATCH", "/projects/"+p, J{"version": probeVersion(h, p), "leadEmail": y.Email}, b.cookie)
+	t.Logf("context: co-owner B PATCH leadEmail=Y -> %d, Y's role %q", r.status, probeRole(h, p, y.ID))
+	z := h.newPerson(store.Member)
+	probeAdd(h, a, p, z, store.Editor)
+	r = h.request("PATCH", "/projects/"+p+"/members/"+z.ID, J{"role": "owner"}, b.cookie)
+	t.Logf("context: co-owner B PATCH members/Z role=owner -> %d, Z's role %q", r.status, probeRole(h, p, z.ID))
+}
+
+// designCanEdit is the design's member edit rule as SQL over today's tables:
+// assigned to them, under a milestone assigned to them (none exist right after
+// migration), or holding a subtask they own.
+func designCanEdit(h *harness, taskID, userID string) bool {
+	var ok bool
+	if err := h.db.R.QueryRow(`SELECT EXISTS (SELECT 1 FROM task_assignments WHERE task_id = ? AND user_id = ?)
+		OR EXISTS (SELECT 1 FROM subtasks WHERE task_id = ? AND owner_assignee_id = ?)`, taskID, userID, taskID, userID).Scan(&ok); err != nil {
+		h.t.Fatal(err)
+	}
+	return ok
+}
+
+// (f) editor -> member(sees_all=1, can_add_tasks=1) loses editing of
+// everyone else's tasks.
+func TestProbeEditorMigrationLosesEdits(t *testing.T) {
+	h := newHarness(t)
+	a, ed, o := h.newPerson(store.Admin), h.newPerson(store.Member), h.newPerson(store.Member)
+	p := probeProject(h, a.cookie, "A house", nil)
+	probeAdd(h, a, p, ed, store.Editor)
+	probeAdd(h, a, p, o, store.Editor)
+	m := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, a.cookie).body, "id")
+	task := str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "Roof", "due": "2026-05-01",
+		"assigneeUserIds": []string{o.ID}}, a.cookie).body, "id")
+
+	today := h.request("PATCH", "/tasks/"+task, J{"version": 1, "name": "Roof v2"}, ed.cookie).status
+	design := designCanEdit(h, task, ed.ID)
+	t.Logf("editor edits a colleague's task today: %d; design rule after migration allows: %v", today, design)
+	if today == 200 && !design {
+		t.Errorf("migrated editor loses edit on tasks they edit today (intent f: nobody loses access)")
+	}
+}
+
+// (f) viewer -> member(sees_all=0, can_add_tasks=0): loses milestones they see
+// today, gains editing of every field of their own task.
+func TestProbeViewerMigration(t *testing.T) {
+	h := newHarness(t)
+	a, v := h.newPerson(store.Admin), h.newPerson(store.Member)
+	p := probeProject(h, a.cookie, "A house", nil)
+	probeAdd(h, a, p, v, store.Viewer)
+	m1 := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, a.cookie).body, "id")
+	m2 := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Handover", "due": "2026-09-01"}, a.cookie).body, "id")
+	task := str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m1, "name": "Walls", "due": "2026-05-01",
+		"assigneeUserIds": []string{v.ID}}, a.cookie).body, "id")
+
+	seen := idsOf(h.expect(200, "GET", "/workspace", nil, v.cookie).body, "milestones")
+	// Design "only their part": milestones assigned to them (none after
+	// migration) or holding a task of theirs.
+	var design []string
+	rows, err := h.db.R.Query(`SELECT DISTINCT t.milestone_id FROM tasks t WHERE t.project_id = ? AND (
+		EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = ?)
+		OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = ?))`, p, v.ID, v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		design = append(design, id)
+	}
+	rows.Close()
+	t.Logf("viewer sees milestones today: %v; design 'only their part' shows: %v (m2=%s)", seen, design, m2)
+	if slices.Contains(seen, m2) && !slices.Contains(design, m2) {
+		t.Errorf("migrated viewer loses sight of milestone %s (intent f)", m2)
+	}
+
+	rename := h.request("PATCH", "/tasks/"+task, J{"version": 1, "name": "Walls v2", "due": "2026-07-01"}, v.cookie).status
+	t.Logf("viewer renames/re-dates own task today: %d; design 'member edits tasks assigned to them': %v", rename, designCanEdit(h, task, v.ID))
+	if rename == 403 && designCanEdit(h, task, v.ID) {
+		t.Errorf("migrated viewer gains editing of name and due date of their task (intent f: nobody gains access)")
+	}
+}
+
+// (a)(f) "Each existing project goes into a workspace created for its primary
+// owner." Today only admins create projects and the client is set as lead, so
+// the creator stays primary owner and the client becomes a co-owner.
+func TestProbeMigrationWorkspaceOwner(t *testing.T) {
+	h := newHarness(t)
+	op, clientA, clientX := h.newPerson(store.Admin), h.newPerson(store.Member), h.newPerson(store.Member)
+	pa := probeProject(h, op.cookie, "A house", J{"leadEmail": clientA.Email})
+	px := probeProject(h, op.cookie, "X villa", J{"leadEmail": clientX.Email})
+
+	type row struct{ owner, projects string }
+	var got []row
+	rows, err := h.db.R.Query(`SELECT primary_owner_id, group_concat(name, ' + ') FROM projects WHERE id IN (?, ?) GROUP BY primary_owner_id`, pa, px)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var r row
+		rows.Scan(&r.owner, &r.projects)
+		got = append(got, r)
+	}
+	rows.Close()
+	t.Logf("client A role in A house: %q; client X role in X villa: %q", probeRole(h, pa, clientA.ID), probeRole(h, px, clientX.ID))
+	for _, r := range got {
+		who := map[string]string{op.ID: "admin who created them", clientA.ID: "client A", clientX.ID: "client X"}[r.owner]
+		t.Logf("migrated workspace owner=%s holds: %s", who, r.projects)
+		if r.owner == op.ID {
+			t.Errorf("clients A and X own no workspace; their projects land in the creator's workspace %q (intent a: the client owns the workspace and pays)", r.projects)
+		}
+	}
+}
+
+// (f) The design maps membership roles only. Open invitations still carry
+// manager/editor/viewer, and joinProject copies the invitation's role.
+func TestProbeOpenInvitationsAfterRoleMigration(t *testing.T) {
+	h := newHarness(t)
+	a := h.newPerson(store.Admin)
+	p := probeProject(h, a.cookie, "A house", nil)
+	tokM, _ := h.invite(p, "newmanager@example.test", "manager", a.cookie)
+	tokE, _ := h.invite(p, "neweditor@example.test", "editor", a.cookie)
+
+	// Design migration on a copy of the schema: role becomes owner|member plus two switches.
+	for _, q := range []string{
+		`CREATE TABLE pm_new (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL CHECK (role IN ('owner', 'member')), sees_all INTEGER NOT NULL DEFAULT 0, can_add_tasks INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, PRIMARY KEY (project_id, user_id))`,
+		`INSERT INTO pm_new SELECT project_id, user_id, CASE role WHEN 'manager' THEN 'owner' WHEN 'owner' THEN 'owner' ELSE 'member' END,
+			role IN ('editor'), role IN ('editor'), created_at FROM project_memberships`,
+		`DROP TABLE project_memberships`,
+		`ALTER TABLE pm_new RENAME TO project_memberships`,
+	} {
+		h.sql(q)
+	}
+	for _, c := range []struct{ tok, email, user string }{{tokM, "newmanager@example.test", "newmgr"}, {tokE, "neweditor@example.test", "newed"}} {
+		r := h.accept(c.tok, "New", c.user)
+		t.Logf("accept open invitation for %s after migration -> %d %v", c.email, r.status, r.body)
+		if r.status != 201 && r.status != 200 {
+			t.Errorf("invitee %s can't join after the role migration (intent f: nobody loses access)", c.email)
+		}
+	}
+}
+
+// (f) Same, but the prototype also maps invitations.role. The invitations
+// table has no columns for the two switches, so an accepted invitation gets
+// one default pair whatever the original role was.
+func TestProbeOpenInvitationsMapped(t *testing.T) {
+	h := newHarness(t)
+	a := h.newPerson(store.Admin)
+	p := probeProject(h, a.cookie, "A house", nil)
+	tokM, _ := h.invite(p, "newmanager@example.test", "manager", a.cookie)
+	tokE, _ := h.invite(p, "neweditor@example.test", "editor", a.cookie)
+	tokV, _ := h.invite(p, "newviewer@example.test", "viewer", a.cookie)
+	for _, q := range []string{
+		`CREATE TABLE pm_new (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL CHECK (role IN ('owner', 'member')), sees_all INTEGER NOT NULL DEFAULT 0, can_add_tasks INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, PRIMARY KEY (project_id, user_id))`,
+		`INSERT INTO pm_new SELECT project_id, user_id, CASE role WHEN 'manager' THEN 'owner' WHEN 'owner' THEN 'owner' ELSE 'member' END,
+			role IN ('editor'), role IN ('editor'), created_at FROM project_memberships`,
+		`DROP TABLE project_memberships`,
+		`ALTER TABLE pm_new RENAME TO project_memberships`,
+		// invitations keeps its CHECK; map the values it may hold under the new model.
+		`PRAGMA ignore_check_constraints = ON`,
+		`UPDATE invitations SET role = CASE role WHEN 'manager' THEN 'owner' WHEN 'owner' THEN 'owner' ELSE 'member' END`,
+		`PRAGMA ignore_check_constraints = OFF`,
+	} {
+		h.sql(q)
+	}
+	want := map[string][3]any{ // role, sees_all, can_add_tasks per the design's mapping of the original role
+		"newmanager@example.test": {"owner", 0, 0},
+		"neweditor@example.test":  {"member", 1, 1},
+		"newviewer@example.test":  {"member", 0, 0},
+	}
+	for _, c := range []struct{ tok, email, user string }{{tokM, "newmanager@example.test", "newmgr"}, {tokE, "neweditor@example.test", "newed"}, {tokV, "newviewer@example.test", "newvw"}} {
+		r := h.accept(c.tok, "New", c.user)
+		var role string
+		var seesAll, canAdd int
+		h.db.R.QueryRow(`SELECT m.role, m.sees_all, m.can_add_tasks FROM project_memberships m JOIN users u ON u.id = m.user_id WHERE u.email = ?`, c.email).Scan(&role, &seesAll, &canAdd)
+		t.Logf("accept %s -> %d; joined as role=%q sees_all=%d can_add_tasks=%d; design mapping of its original role wants %v", c.email, r.status, role, seesAll, canAdd, want[c.email])
+		w := want[c.email]
+		if role != w[0] || (role == "member" && (seesAll != w[1] || canAdd != w[2])) {
+			t.Errorf("%s joined with the wrong access (intent f)", c.email)
+		}
+	}
+}
+
+// (f) A project whose primary owner is NULL (documented in 0005_roles.sql;
+// ON DELETE SET NULL) has no one to create a workspace for.
+func TestProbeMigrationNullPrimaryOwner(t *testing.T) {
+	h := newHarness(t)
+	a := h.newPerson(store.Admin)
+	p := probeProject(h, a.cookie, "Orphan", nil)
+	h.sql(`UPDATE projects SET primary_owner_id = NULL WHERE id = ?`, p)
+	h.sql(`CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT, owner_user_id TEXT NOT NULL, slots_used INTEGER NOT NULL DEFAULT 0, created_at TEXT)`)
+	// "Each existing project goes into a workspace created for its primary owner."
+	h.sql(`INSERT INTO workspaces (id, name, owner_user_id) SELECT 'ws-' || primary_owner_id, 'migrated', primary_owner_id FROM projects
+		WHERE primary_owner_id IS NOT NULL GROUP BY primary_owner_id`)
+	var ws sql.NullString
+	h.db.R.QueryRow(`SELECT w.id FROM projects p LEFT JOIN workspaces w ON w.owner_user_id = p.primary_owner_id WHERE p.id = ?`, p).Scan(&ws)
+	_, err := h.db.W.Exec(`INSERT INTO workspaces (id, name, owner_user_id) VALUES ('ws-null', 'migrated', (SELECT primary_owner_id FROM projects WHERE id = ?))`, p)
+	t.Logf("project with NULL primary owner -> workspace %v; creating one for its primary owner -> %v", ws, err)
+	if !ws.Valid {
+		t.Errorf("project has no workspace to go into, so projects.workspace_id NOT NULL can't be filled (intent f)")
+	}
+}
+
+// (a)(b) The slot statement, run on SQLite. A migrated workspace whose
+// existing projects count as used slots never gets the project it pays for.
+func TestProbeSlotStatement(t *testing.T) {
+	h := newHarness(t)
+	h.sql(`CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT, owner_user_id TEXT, slots_used INTEGER NOT NULL DEFAULT 0, created_at TEXT)`)
+	h.sql(`CREATE TABLE payments (id TEXT PRIMARY KEY, workspace_id TEXT, amount_minor INTEGER, currency TEXT, method TEXT, reference TEXT, note TEXT,
+		slots INTEGER, received_on TEXT, recorded_by_user_id TEXT, created_at TEXT)`)
+	slot := func(ws string) int64 {
+		res, err := h.db.W.Exec(`UPDATE workspaces SET slots_used = slots_used + 1 WHERE id = ? AND slots_used <
+			(SELECT coalesce(sum(slots), 0) FROM payments WHERE workspace_id = ?)`, ws, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := res.RowsAffected()
+		return n
+	}
+	// Control: a new workspace paying for one project gets exactly one.
+	h.sql(`INSERT INTO workspaces (id, name, slots_used) VALUES ('new', 'New client', 0)`)
+	h.sql(`INSERT INTO payments (id, workspace_id, slots, method) VALUES ('p1', 'new', 1, 'bank')`)
+	first, second := slot("new"), slot("new")
+	t.Logf("control: 1 paid slot -> creates %d then %d", first, second)
+
+	// Migrated: two legacy projects, recorded as used; the client pays for one more.
+	h.sql(`INSERT INTO workspaces (id, name, slots_used) VALUES ('legacy', 'Migrated client', 2)`)
+	h.sql(`INSERT INTO payments (id, workspace_id, slots, method) VALUES ('p2', 'legacy', 1, 'bank')`)
+	n := slot("legacy")
+	t.Logf("migrated workspace (2 legacy projects as used) pays 1 slot -> rows changed %d", n)
+	if n != 1 {
+		t.Errorf("client paid for one more project and can't create it (intent a/b)")
+	}
+}

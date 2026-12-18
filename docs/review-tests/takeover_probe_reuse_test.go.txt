@@ -1,0 +1,199 @@
+package api_test
+
+// Adversary repros for design-v0 (workspaces + pay per project). Each test
+// drives the current server and FAILS where the behaviour the design keeps
+// violates the owners' intent. Platform admins stand in for workspace owners
+// ("clients"): they are the only people who can create projects today.
+//
+//	go test ./internal/api -run TestAdv -v
+
+import (
+	"fmt"
+	"testing"
+
+	"fieldline/internal/store"
+)
+
+func (h *harness) advProject(owner person, name string, extra J) string {
+	h.t.Helper()
+	body := J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}
+	for k, v := range extra {
+		body[k] = v
+	}
+	return str(h.expect(201, "POST", "/projects", body, owner.cookie).body, "id")
+}
+
+// Finding 1, intent (e). The creation link goes to the INVITER, never proves
+// control of the mailbox, and accepts every open invitation for the email in
+// every client's project. Client A invites an address client B has already
+// invited, opens the link himself, and owns an account inside B's project.
+func TestAdvInviteLinkTakesOverOtherClientsInvitation(t *testing.T) {
+	h := newHarness(t)
+	clientA, clientB := h.newPerson(store.Admin), h.newPerson(store.Admin)
+	const target = "sub@firm.test" // B's new project lead; has no account yet
+
+	pb := h.advProject(clientB, "B: Hospital wing", J{"leadEmail": target})
+	mb := str(h.expect(201, "POST", "/milestones", J{"projectId": pb, "name": "B pricing", "due": "2026-06-01"}, clientB.cookie).body, "id")
+	h.expect(201, "POST", "/tasks", J{"projectId": pb, "milestoneId": mb, "name": "B confidential bid 4.2M", "due": "2026-05-01"}, clientB.cookie)
+
+	pa := h.advProject(clientA, "A: Decoy", nil)
+	token, _ := h.invite(pa, target, "viewer", clientA.cookie) // the API hands A the link
+	mallory := h.accept(token, "Not the sub", "mallory")       // A picks the name, username and password
+	t.Logf("A accepts his own link for %s: HTTP %d, session cookie issued: %v", target, mallory.status, mallory.cookie != "")
+
+	ws := h.expect(200, "GET", "/workspace", nil, mallory.cookie).body
+	for _, p := range list(ws, "projects") {
+		t.Logf("A's account sees project %q role=%s permissions=%v", str(p, "name"), str(p, "role"), field(p, "permissions"))
+	}
+	for _, task := range list(ws, "tasks") {
+		t.Logf("A's account reads task %q", str(task, "name"))
+	}
+	if p := find(ws, "projects", "id", pb); p != nil {
+		t.Errorf("LEAK: account created by client A is %s of client B's project %q", str(p, "role"), str(p, "name"))
+	}
+}
+
+// Finding 4, intent (e). Any owner can ask "does this email have an account"
+// for any address and get the person's name, id, sign-up date and last-seen
+// time, by adding them to a project. The person is never asked or told.
+func TestAdvInviteProbesAnotherClientsPeople(t *testing.T) {
+	h := newHarness(t)
+	clientA, clientB, worker := h.newPerson(store.Admin), h.newPerson(store.Admin), h.newPerson(store.Member)
+	pb := h.advProject(clientB, "B: Hospital wing", nil)
+	h.expect(201, "POST", "/projects/"+pb+"/invitations", J{"email": worker.Email, "role": "editor"}, clientB.cookie)
+	h.expect(200, "GET", "/workspace", nil, worker.cookie) // the worker is active in B's project only
+	for len(h.notices) > 0 {
+		<-h.notices
+	}
+
+	pa := h.advProject(clientA, "A: Decoy", nil)
+	hit := h.expect(201, "POST", "/projects/"+pa+"/invitations", J{"email": worker.Email, "role": "viewer"}, clientA.cookie).body
+	miss := h.expect(201, "POST", "/projects/"+pa+"/invitations", J{"email": "nobody@firm.test", "role": "viewer"}, clientA.cookie).body
+	t.Logf("A probes B's worker:   added=%v name=%q userId set=%v", field(hit, "added"), str(hit, "name"), str(hit, "userId") != "")
+	t.Logf("A probes unknown mail: added=%v name=%q", field(miss, "added"), str(miss, "name"))
+	row := find(J{"users": field(h.expect(200, "GET", "/admin/users", nil, clientA.cookie).body, "users")}, "users", "id", worker.ID)
+	t.Logf("A's admin panel on B's worker: username=%q createdAt=%v lastSeenAt=%v disabled=%v", str(row, "username"), field(row, "createdAt"), field(row, "lastSeenAt"), field(row, "disabled"))
+	h.expect(204, "DELETE", "/projects/"+pa+"/members/"+worker.ID, nil, clientA.cookie)
+	t.Logf("A removes the worker again: 204. Notices the worker received: %d", len(h.notices))
+	t.Logf("for contrast, password reset: known=%d unknown=%d",
+		h.request("POST", "/auth/password-reset", J{"identifier": worker.Email}, "").status,
+		h.request("POST", "/auth/password-reset", J{"identifier": "nobody@firm.test"}, "").status)
+	if field(hit, "added") == true && str(hit, "name") != "" {
+		t.Errorf("LEAK: client A learned that %s has an account, its name %q, its id and its last-seen time, without the person's consent or knowledge", worker.Email, str(hit, "name"))
+	}
+}
+
+// Finding 3, intent (f). The design's mapping (manager -> owner, editor ->
+// member(sees_all, can_add_tasks), viewer -> member(neither)) is run against
+// one project. "before" is the real API today. "after" is the real API with
+// the mapping applied where today's schema can hold it (manager -> owner),
+// and the design's own predicates in SQL elsewhere.
+func TestAdvMigrationMappingChangesAccess(t *testing.T) {
+	h := newHarness(t)
+	owner := h.newPerson(store.Admin)
+	p := h.advProject(owner, "Mapping", nil)
+	join := func(role string) person {
+		w := h.newPerson(store.Member)
+		h.expect(201, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": role}, owner.cookie)
+		return w
+	}
+	manager, editor, viewer := join("manager"), join("editor"), join("viewer")
+	ms := func(name string) string {
+		return str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": name, "due": "2026-06-01"}, owner.cookie).body, "id")
+	}
+	m1, m2, m3 := ms("Foundations"), ms("Frame"), ms("Roof")
+	task := func(m, name string, assignees ...string) string {
+		return str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": name, "due": "2026-05-01", "assigneeUserIds": assignees}, owner.cookie).body, "id")
+	}
+	tViewer := task(m1, "Dig", viewer.ID)
+	task(m1, "Pour", editor.ID)
+	tOther := task(m2, "Steel", owner.ID)
+	task(m2, "Unassigned bolts")
+	task(m3, "Tiles", manager.ID)
+	h.sql(`CREATE TABLE milestone_assignments (project_id TEXT, milestone_id TEXT, user_id TEXT)`) // the design's table; empty, nobody has one today
+
+	st := func(method, path string, body any, who person) int { return h.request(method, path, body, who.cookie).status }
+	editable := func(who person) (n int) {
+		// design: "A member edits: tasks assigned to them, every task under a milestone assigned to them, and subtasks they own"
+		h.db.R.QueryRow(`SELECT count(*) FROM tasks t WHERE t.project_id = ? AND (
+			EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = ?)
+			OR EXISTS (SELECT 1 FROM milestone_assignments ma WHERE ma.milestone_id = t.milestone_id AND ma.user_id = ?))`, p, who.ID, who.ID).Scan(&n)
+		return n
+	}
+	visibleMilestones := func(who person) (n int) {
+		// design: "milestones assigned to them or holding a task of theirs"
+		h.db.R.QueryRow(`SELECT count(*) FROM milestones m WHERE m.project_id = ? AND (
+			EXISTS (SELECT 1 FROM milestone_assignments ma WHERE ma.milestone_id = m.id AND ma.user_id = ?)
+			OR EXISTS (SELECT 1 FROM tasks t JOIN task_assignments a ON a.task_id = t.id WHERE t.milestone_id = m.id AND a.user_id = ?))`, p, who.ID, who.ID).Scan(&n)
+		return n
+	}
+	var report []string
+	row := func(who, what, before, after string) {
+		line := fmt.Sprintf("%-8s %-46s before: %-22s after: %s", who, what, before, after)
+		t.Log(line)
+		if before != after {
+			report = append(report, line)
+		}
+	}
+
+	// --- before: today's server ---
+	mgrArchive := st("POST", "/projects/"+p+"/archive", nil, manager)
+	mgrPromote := st("PATCH", "/projects/"+p+"/members/"+editor.ID, J{"role": "owner"}, manager)
+	edOther := st("PATCH", "/tasks/"+tOther, J{"priority": "High", "version": 1}, editor)
+	viewWS := h.expect(200, "GET", "/workspace", nil, viewer.cookie).body
+	viewRename := st("PATCH", "/tasks/"+tViewer, J{"name": "Dig deeper", "version": 1}, viewer)
+
+	// --- the mapping, as far as today's schema holds it ---
+	h.sql(`UPDATE project_memberships SET role = 'owner' WHERE role = 'manager'`)
+	mgrPromoteAfter := st("PATCH", "/projects/"+p+"/members/"+editor.ID, J{"role": "owner"}, manager)
+	h.sql(`UPDATE project_memberships SET role = 'editor' WHERE user_id = ?`, editor.ID) // undo the promotion for the rows below
+	mgrArchiveAfter := st("POST", "/projects/"+p+"/archive", nil, manager)
+
+	row("manager", "archive the client's project", fmt.Sprint("HTTP ", mgrArchive), fmt.Sprint("HTTP ", mgrArchiveAfter))
+	row("manager", "make another member a co-owner", fmt.Sprint("HTTP ", mgrPromote), fmt.Sprint("HTTP ", mgrPromoteAfter))
+	row("editor", "edit a task assigned to someone else", fmt.Sprint("HTTP ", edOther), "refused by design rule")
+	row("editor", "tasks they may edit", "5 of 5 (PermTasks)", fmt.Sprintf("%d of 5", editable(editor)))
+	row("viewer", "milestones they see", fmt.Sprintf("%d of 3", len(list(viewWS, "milestones"))), fmt.Sprintf("%d of 3", visibleMilestones(viewer)))
+	row("viewer", "rename/re-date a task assigned to them", fmt.Sprint("HTTP ", viewRename), "allowed by design rule (member edits own tasks)")
+	if len(report) > 0 {
+		t.Errorf("the mapping changes what %d of 6 checks allow; intent (f) requires none", len(report))
+	}
+}
+
+// Finding 5, intent (a). The fee is charged on INSERT into projects only.
+// Nothing ties a project to one job, so one paid slot serves every job the
+// client ever runs: wipe it and rename it, or keep two jobs side by side.
+func TestAdvOnePaidProjectServesEveryJob(t *testing.T) {
+	h := newHarness(t)
+	client := h.newPerson(store.Admin)
+	p := h.advProject(client, "Job 1: Villa, 12 Oak St", J{"location": "12 Oak St"})
+	m := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Villa handover", "due": "2026-06-01"}, client.cookie).body, "id")
+	task := str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "Villa snag list", "due": "2026-05-01"}, client.cookie).body, "id")
+	crew := h.newPerson(store.Member)
+	h.expect(201, "POST", "/projects/"+p+"/invitations", J{"email": crew.Email, "role": "editor"}, client.cookie)
+
+	steps := []struct {
+		what, method, path string
+		body               any
+	}{
+		{"delete job 1's task", "DELETE", "/tasks/" + task, nil},
+		{"delete job 1's milestone", "DELETE", "/milestones/" + m, nil},
+		{"remove job 1's crew", "DELETE", "/projects/" + p + "/members/" + crew.ID, nil},
+		{"rename + re-date + reset stage", "PATCH", "/projects/" + p, J{"name": "Job 2: Warehouse, 9 Dock Rd", "location": "9 Dock Rd", "start": "2027-01-01", "end": "2027-12-31", "stage": "Planning", "version": 1}},
+		{"job 3 alongside, as a milestone", "POST", "/milestones", J{"projectId": p, "name": "Job 3: School roof", "due": "2027-09-01"}},
+	}
+	ok := true
+	for _, s := range steps {
+		r := h.request(s.method, s.path, s.body, client.cookie)
+		t.Logf("%-34s HTTP %d", s.what, r.status)
+		ok = ok && r.status < 300
+	}
+	var projects, creates int
+	h.db.R.QueryRow(`SELECT count(*) FROM projects`).Scan(&projects)
+	h.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'project.create'`).Scan(&creates)
+	ws := h.expect(200, "GET", "/workspace", nil, client.cookie).body
+	t.Logf("projects rows: %d, project.create events (= slots the design would consume): %d, project now reads %q", projects, creates, str(list(ws, "projects")[0], "name"))
+	if ok && creates == 1 {
+		t.Errorf("BYPASS: three jobs ran on one project row; the slot statement fires once, so the client pays one fee for all of them")
+	}
+}

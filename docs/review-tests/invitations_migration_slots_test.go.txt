@@ -1,0 +1,265 @@
+package api_test
+
+// Adversary repros for design-v0 (workspaces + pay-per-project). Each test
+// asserts what the INTENT requires, so a failure is the finding.
+// Run: go test ./internal/api -run TestAdv -v
+
+import (
+	"sync"
+	"testing"
+
+	"fieldline/internal/store"
+)
+
+func (h *harness) advProject(name, cookie string) string {
+	h.t.Helper()
+	return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, cookie).body, "id")
+}
+
+func (h *harness) advMilestone(p, name, cookie string) string {
+	h.t.Helper()
+	return str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": name, "due": "2026-06-01"}, cookie).body, "id")
+}
+
+func (h *harness) advTask(p, m, name, cookie string, assignees ...string) string {
+	h.t.Helper()
+	return str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": name, "due": "2026-05-01",
+		"assigneeUserIds": append([]string{}, assignees...)}, cookie).body, "id")
+}
+
+func names(v any, key string) []string {
+	out := []string{}
+	for _, item := range list(v, key) {
+		out = append(out, str(item, "name"))
+	}
+	return out
+}
+
+// (e) Client A reads client B's project by accepting, himself, the invitation
+// link the server handed him for an email B has also invited. The design
+// keeps both halves: the inviter gets the link, and one acceptance "accepts
+// every open invitation for that email, in every workspace".
+func TestAdvInviteLinkTakeover(t *testing.T) {
+	h := newHarness(t)
+	clientA, clientB := h.newPerson(store.Admin), h.newPerson(store.Admin)
+
+	// Client B's workspace: a project whose lead (so co-owner) is Dee, who has no account yet.
+	pB := str(h.expect(201, "POST", "/projects", J{"name": "B: Secret Tower", "start": "2026-01-01", "end": "2026-12-31",
+		"leadEmail": "dee@example.test"}, clientB.cookie).body, "id")
+	mB := h.advMilestone(pB, "B milestone", clientB.cookie)
+	h.advTask(pB, mB, "B confidential task", clientB.cookie)
+
+	// Client A invites the same email to a throwaway project and keeps the link.
+	pA := h.advProject("A: bait", clientA.cookie)
+	token, _ := h.invite(pA, "dee@example.test", "viewer", clientA.cookie)
+	// Client A, not Dee, opens the link and picks the password.
+	stolen := h.expect(200, "POST", "/invitations/accept", J{"token": token, "name": "Dee", "username": "dee", "password": password}, "").cookie
+
+	ws := h.expect(200, "GET", "/workspace", nil, stolen).body
+	t.Logf("account created by client A sees projects=%v tasks=%v", names(ws, "projects"), names(ws, "tasks"))
+	if b := find(ws, "projects", "id", pB); b != nil {
+		t.Errorf("client A's self-made account is %q on client B's project %q with permissions %v", str(b, "role"), str(b, "name"), field(b, "permissions"))
+	}
+}
+
+// (e) The same hole without a pending invitation: client A registers an
+// email first; whenever any other client invites that email later, the
+// account A controls is added at once.
+func TestAdvEmailSquatting(t *testing.T) {
+	h := newHarness(t)
+	clientA, clientB := h.newPerson(store.Admin), h.newPerson(store.Admin)
+	pA := h.advProject("A: bait", clientA.cookie)
+	token, _ := h.invite(pA, "plumber@example.test", "viewer", clientA.cookie)
+	squat := h.accept(token, "E. Plumber", "plumber").cookie
+
+	pB := h.advProject("B: Secret Tower", clientB.cookie)
+	mB := h.advMilestone(pB, "B milestone", clientB.cookie)
+	h.advTask(pB, mB, "B confidential task", clientB.cookie)
+	added := h.expect(201, "POST", "/projects/"+pB+"/invitations", J{"email": "plumber@example.test", "role": "manager"}, clientB.cookie).body
+	t.Logf("client B's invite answered: added=%v name=%q", field(added, "added"), str(added, "name"))
+
+	ws := h.expect(200, "GET", "/workspace", nil, squat).body
+	t.Logf("account created by client A sees projects=%v tasks=%v", names(ws, "projects"), names(ws, "tasks"))
+	if b := find(ws, "projects", "id", pB); b != nil {
+		t.Errorf("client A's squatted account is %q on client B's project %q", str(b, "role"), str(b, "name"))
+	}
+}
+
+// (e) Inviting an email tells any client whether it has an account and under
+// what name, and joins the person without their consent; the admin panel
+// (the design's "workspace owner's view") then shows their global last-seen time.
+func TestAdvAccountOracle(t *testing.T) {
+	h := newHarness(t)
+	clientA, clientB := h.newPerson(store.Admin), h.newPerson(store.Admin)
+	crew := h.newPerson(store.Member) // works only for client B
+	pB := h.advProject("B: Tower", clientB.cookie)
+	h.expect(201, "POST", "/projects/"+pB+"/invitations", J{"email": crew.Email, "role": "editor"}, clientB.cookie)
+	h.expect(200, "GET", "/workspace", nil, crew.cookie) // activity that belongs to client B's work
+
+	pA := h.advProject("A: probe", clientA.cookie)
+	r := h.expect(201, "POST", "/projects/"+pA+"/invitations", J{"email": crew.Email, "role": "viewer"}, clientA.cookie).body
+	if field(r, "added") == true {
+		t.Errorf("client A learned that %s has an account named %q (userId %s) and joined them unasked", crew.Email, str(r, "name"), str(r, "userId"))
+	}
+	u := find(h.expect(200, "GET", "/admin/users", nil, clientA.cookie).body, "users", "id", crew.ID)
+	if u != nil && field(u, "lastSeenAt") != nil {
+		t.Errorf("client A's panel shows the person's platform-wide lastSeenAt=%v disabled=%v", field(u, "lastSeenAt"), field(u, "disabled"))
+	}
+}
+
+// (f) The migration mapping, run on a real database built through the API.
+// Current access is measured with real requests; access after the migration
+// is computed in SQL from the design's own rules.
+func TestAdvMigrationMapping(t *testing.T) {
+	h := newHarness(t)
+	owner := h.newPerson(store.Admin)
+	p := h.advProject("Existing job", owner.cookie)
+	join := func(role string) person {
+		w := h.newPerson(store.Member)
+		h.expect(201, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": role}, owner.cookie)
+		return w
+	}
+	manager, editor, viewer := join("manager"), join("editor"), join("viewer")
+	m1, m2 := h.advMilestone(p, "Frame", owner.cookie), h.advMilestone(p, "Roof", owner.cookie)
+	h.advTask(p, m1, "T1 editor's", owner.cookie, editor.ID)
+	t2 := h.advTask(p, m1, "T2 viewer's", owner.cookie, viewer.ID)
+	t3 := h.advTask(p, m2, "T3 unassigned", owner.cookie)
+	h.advTask(p, m2, "T4 manager's", owner.cookie, manager.ID)
+	h.invite(p, "pending.manager@example.test", "manager", owner.cookie)
+	h.invite(p, "pending.viewer@example.test", "viewer", owner.cookie)
+
+	// --- today, by real requests ---
+	editorEditsUnassigned := h.request("PATCH", "/tasks/"+t3, J{"name": "T3 renamed by editor", "version": 1}, editor.cookie).status
+	viewerRedates := h.request("PATCH", "/tasks/"+t2, J{"due": "2027-01-01", "version": 1}, viewer.cookie).status
+	viewerMilestones := len(list(h.expect(200, "GET", "/workspace", nil, viewer.cookie).body, "milestones"))
+	managerArchives := h.request("POST", "/projects/"+p+"/archive", nil, manager.cookie).status
+	managerSetsLead := h.request("PATCH", "/projects/"+p, J{"leadEmail": "friend@example.test", "version": 1}, manager.cookie).status
+	t.Logf("TODAY  editor edits an unassigned task: %d | viewer changes the due date of own task: %d | viewer sees %d milestones | manager archives: %d | manager names a co-owner (lead): %d",
+		editorEditsUnassigned, viewerRedates, viewerMilestones, managerArchives, managerSetsLead)
+
+	// --- design v0 migration, as written ---
+	for _, q := range []string{
+		`CREATE TABLE new_memberships (project_id TEXT, user_id TEXT, role TEXT CHECK (role IN ('owner', 'member')), sees_all INT, can_add_tasks INT)`,
+		`INSERT INTO new_memberships SELECT project_id, user_id,
+			CASE role WHEN 'owner' THEN 'owner' WHEN 'manager' THEN 'owner' ELSE 'member' END,
+			CASE role WHEN 'viewer' THEN 0 ELSE 1 END, CASE role WHEN 'viewer' THEN 0 ELSE 1 END FROM project_memberships`,
+		`CREATE TABLE milestone_assignments (project_id TEXT, milestone_id TEXT, user_id TEXT)`, // new table: empty on migration day
+		// "A member edits: tasks assigned to them, every task under a milestone assigned to them."
+		`CREATE VIEW member_edits AS
+			SELECT a.user_id, a.task_id FROM task_assignments a
+			UNION SELECT ma.user_id, t.id FROM milestone_assignments ma JOIN tasks t ON t.milestone_id = ma.milestone_id`,
+		// "Only their part": milestones assigned to them or holding a task of theirs.
+		`CREATE VIEW member_milestones AS
+			SELECT user_id, milestone_id FROM milestone_assignments
+			UNION SELECT a.user_id, t.milestone_id FROM task_assignments a JOIN tasks t ON t.id = a.task_id
+			UNION SELECT s.owner_assignee_id, t.milestone_id FROM subtasks s JOIN tasks t ON t.id = s.task_id`,
+	} {
+		h.sql(q)
+	}
+	count := func(q string, args ...any) (n int) {
+		if err := h.db.W.QueryRow(q, args...).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	var newRole string
+	h.db.W.QueryRow(`SELECT role FROM new_memberships WHERE user_id = ?`, manager.ID).Scan(&newRole)
+	editorAfter := count(`SELECT count(*) FROM member_edits WHERE user_id = ?`, editor.ID)
+	editorEditsT3 := count(`SELECT count(*) FROM member_edits WHERE user_id = ? AND task_id = ?`, editor.ID, t3)
+	orphans := count(`SELECT count(*) FROM tasks t WHERE NOT EXISTS (SELECT 1 FROM member_edits e WHERE e.task_id = t.id)`)
+	viewerAfter := count(`SELECT count(*) FROM member_milestones WHERE user_id = ?`, viewer.ID)
+	viewerEditsT2 := count(`SELECT count(*) FROM member_edits WHERE user_id = ? AND task_id = ?`, viewer.ID, t2)
+	_, badInvite := h.db.W.Exec(`INSERT INTO new_memberships (project_id, user_id, role) SELECT project_id, 'future-user', role FROM invitations WHERE accepted_at IS NULL AND role = 'manager'`)
+	openOldRoles := count(`SELECT count(*) FROM invitations WHERE accepted_at IS NULL AND revoked_at IS NULL AND role NOT IN ('owner', 'member')`)
+	t.Logf("AFTER  editor may edit %d of 4 tasks (T3: %d) | tasks no member may edit: %d | viewer is a full editor of own task: %d | viewer sees %d milestones | manager is %q | open invitations still carrying a removed role: %d (accepting one: %v)",
+		editorAfter, editorEditsT3, orphans, viewerEditsT2, viewerAfter, newRole, openOldRoles, badInvite)
+
+	if editorEditsUnassigned == 200 && editorEditsT3 == 0 {
+		t.Errorf("LOSES: editor edits every task today (PATCH unassigned task = 200); as member(sees_all=1,can_add_tasks=1) only %d of 4, and %d task(s) are left that no member can edit", editorAfter, orphans)
+	}
+	if viewerAfter < viewerMilestones {
+		t.Errorf("LOSES: viewer sees %d milestones today; as member(sees_all=0) only %d", viewerMilestones, viewerAfter)
+	}
+	if viewerRedates == 403 && viewerEditsT2 == 1 {
+		t.Errorf("GAINS: viewer is status-only today (PATCH due = 403); the design has no status-only tier, so member(0,0) 'edits tasks assigned to them' (name, due, assignees, milestone, predecessors)")
+	}
+	if managerArchives == 403 && managerSetsLead == 403 && newRole == "owner" {
+		t.Errorf("GAINS: manager can't archive (403) or name a lead/co-owner (403) today; migrated to %q they can do both on the client's project", newRole)
+	}
+	if openOldRoles > 0 && badInvite != nil {
+		t.Errorf("LOSES: %d open invitation(s) keep a removed role; accepting one after the migration fails: %v", openOldRoles, badInvite)
+	}
+}
+
+// (a)(b) One paid slot serves any number of jobs: everything that makes a
+// project "that project" can be replaced by its owner, and the design only
+// charges at creation. The slot statement itself is prototyped alongside.
+func TestAdvOneSlotManyJobs(t *testing.T) {
+	h := newHarness(t)
+	client := h.newPerson(store.Admin)
+	for _, q := range []string{
+		`CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT, owner_user_id TEXT, slots_used INT NOT NULL DEFAULT 0, created_at TEXT)`,
+		`CREATE TABLE payments (id TEXT PRIMARY KEY, workspace_id TEXT, amount_minor INT, currency TEXT, method TEXT, reference TEXT, note TEXT, slots INT, received_on TEXT, recorded_by_user_id TEXT, created_at TEXT)`,
+		`INSERT INTO workspaces (id, name, owner_user_id) VALUES ('w1', 'Client', '` + client.ID + `')`,
+		`INSERT INTO payments (id, workspace_id, amount_minor, currency, method, slots) VALUES ('pay1', 'w1', 500000, 'INR', 'bank', 1)`,
+	} {
+		h.sql(q)
+	}
+	takeSlot := func() int64 {
+		res, err := h.db.W.Exec(`UPDATE workspaces SET slots_used = slots_used + 1 WHERE id = ? AND slots_used <
+			(SELECT coalesce(sum(slots), 0) FROM payments WHERE workspace_id = ?)`, "w1", "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := res.RowsAffected()
+		return n
+	}
+	check(t, takeSlot() == 1, "the paid slot is refused")
+	p := h.advProject("Job 1: Sharma house", client.cookie)
+	m := h.advMilestone(p, "Foundation", client.cookie)
+	task := h.advTask(p, m, "Pour slab", client.cookie)
+	check(t, takeSlot() == 0, "a second project got through without payment") // the statement holds
+
+	// Job 1 is over. Reuse the project for an unrelated job without paying.
+	h.expect(204, "DELETE", "/tasks/"+task, nil, client.cookie)
+	h.expect(204, "DELETE", "/milestones/"+m, nil, client.cookie)
+	r := h.expect(200, "PATCH", "/projects/"+p, J{"name": "Job 2: Verma office", "location": "Other city", "start": "2027-01-01", "end": "2027-12-31", "stage": "Planning", "version": 1}, client.cookie).body
+	h.advMilestone(p, "Job 2 foundation", client.cookie)
+	var used, paid int
+	h.db.W.QueryRow(`SELECT slots_used, (SELECT sum(slots) FROM payments) FROM workspaces`).Scan(&used, &paid)
+	t.Logf("project %s is now %q in %q, %s..%s; slots_used=%d paid=%d", p, str(r, "name"), str(r, "location"), str(r, "start"), str(r, "end"), used, paid)
+	if str(r, "name") == "Job 2: Verma office" && used == 1 {
+		t.Errorf("a second job runs on the first job's fee: one payment, slots_used=%d, and the project is a different job", used)
+	}
+}
+
+// Held up: the slot statement under concurrent creates (SQLite, one writer).
+func TestAdvSlotRace(t *testing.T) {
+	h := newHarness(t)
+	h.sql(`CREATE TABLE workspaces (id TEXT PRIMARY KEY, slots_used INT NOT NULL DEFAULT 0)`)
+	h.sql(`CREATE TABLE payments (workspace_id TEXT, slots INT)`)
+	h.sql(`INSERT INTO workspaces (id) VALUES ('w1')`)
+	h.sql(`INSERT INTO payments VALUES ('w1', 2), ('w1', 1), ('w1', -1), ('w2', 50)`)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := 0
+	for range 40 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := h.db.W.Exec(`UPDATE workspaces SET slots_used = slots_used + 1 WHERE id = ? AND slots_used <
+				(SELECT coalesce(sum(slots), 0) FROM payments WHERE workspace_id = ?)`, "w1", "w1")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				mu.Lock()
+				won++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	check(t, won == 2, "40 racing creates took %d slots, want 2", won)
+}
