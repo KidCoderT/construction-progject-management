@@ -41,8 +41,8 @@ data.
 | 1 | PostgreSQL | done |
 | 2 | Safe invitations | done |
 | 3 | Workspaces, payments, slots, storage | done |
-| 4 | Members, switches, milestone assignment, task history | next |
-| 5 | Phone layout and installable app (alongside 2 to 4) | |
+| 4 | Members, switches, milestone assignment, task history | done |
+| 5 | Phone layout and installable app | next |
 | 6 | Demo on Railway with Postgres (December 2026), done by Tejas | |
 | 7 | Reports | |
 | 8 | Telegram reminders and daily report | |
@@ -213,26 +213,57 @@ pending_milestone_assignments (project_id, milestone_id, email, created_at)
 task_events (id, project_id, task_id, user_id, kind status|due, old, new, at, via)
 ```
 
-- [ ] `rolePerms` keyed by role, with member permissions computed from the two
+- [x] `rolePerms` keyed by role, with member permissions computed from the two
       switches.
-- [ ] Pending assignee ids come from the invitation row's id, not from a hash
+- [x] Pending assignee ids come from the invitation row's id, not from a hash
       of the email. Today a member who sees `pending:<sha256(email)>` on a
       subtask can confirm a guessed address offline, and the id is the same in
       every project. Repro: `docs/review-tests/pending_id_test.go.txt`.
-- [ ] One `mine(userID)` SQL fragment for "their part": assigned tasks, tasks
+- [x] One `mine(userID)` SQL fragment for "their part": assigned tasks, tasks
       under an assigned milestone, tasks holding a subtask they own. Used by
-      every read, by `requireWork`, by Telegram and later by reports.
-- [ ] `plans` on: create tasks under a milestone that is theirs or already
+      every read, by `requireWork`, by Telegram and later by reports. A task
+      held only through a subtask is theirs to see and update, never to plan.
+- [x] `plans` on: create tasks under a milestone that is theirs or already
       holds one of their tasks (the task is assigned to them), and change any
-      field of their own tasks. `plans` off: status, notes and files only.
-- [ ] Delete stays with owners and managers.
-- [ ] Only the workspace owner changes co-owners (`memberChange`).
-- [ ] `task_events` written in the same transaction as each status or due
+      field of the tasks directly theirs except assignees and milestone. Only
+      owners and managers move a task to another milestone. `plans` off:
+      status, notes and files only.
+- [x] Delete stays with owners and managers.
+- [x] Only the workspace owner changes co-owners (`memberChange`).
+- [x] `task_events` written in the same transaction as each status or due
       change. `via` is `app | telegram | assistant`.
-- [ ] `web/src`: two toggles per member, milestone assignee picker.
+- [x] `web/src`: two toggles per member, milestone assignee picker.
 
 **Check.** Tests for the four switch combinations, a 403 when a member changes
 someone else's task, and a milestone assignee updating every task under it.
+They are in `internal/api/members_test.go`; `TestRoles` covers a member who
+sees all and plans and one who does neither next to the other roles.
+
+Migration `0003` maps the old roles (editor: member with both switches on;
+viewer: both off), gives every invitation a random `assignee_id` and rewrites
+subtasks owned by the old hashed ids. The independent attack review (step 4
+of "How each step is done") has not run yet.
+
+**Review.** An independent review proved six faults, all fixed with tests in
+`internal/api/members_test.go`:
+
+- [x] A planning member who held a task only through one subtask could move
+      it under their own milestone and take it over. Holding through a
+      subtask now gives update rights only, and members never move tasks.
+- [x] A member could delete their own notes and files on a task after losing
+      access to it.
+- [x] The "can start" notice named a finished task the member could not see.
+- [x] Task responses listed dependencies on hidden tasks, and a member could
+      link to a hidden task and follow its status through the blocked flag.
+- [x] An invitation still granted its role after the inviter was demoted or
+      removed. A demotion, removal or leaving now revokes their open
+      invitations in that project.
+- [x] A co-owner could withdraw the primary owner's lead invitation.
+
+Two reported behaviours are the intended rules and now have tests: a member
+changes the status of every subtask under a task that is directly theirs,
+and a member who sees only their part can read the files of a milestone that
+holds their work.
 
 ## Step 5: Phone layout and installable app
 
@@ -355,4 +386,11 @@ WhatsApp, a report builder, cost reports, per-user time zones, other languages.
 - A signed-in person who opens a sign-up link lands on the sign-up screen
   with no shortcut to sign in.
 - What the December demo must show.
+- Step 4: a member's task or subtask in a mutation response (`PATCH /tasks/…`)
+  still lists every assignee, as it did for viewers; `GET /workspace` filters
+  them. The new pending ids reveal nothing, but the other assignees' ids do
+  show.
+- Step 4: milestone assignees aren't added to a task's followers, so they
+  aren't told when someone else finishes a task or adds a note under their
+  milestone. Reminders (step 8) still go only to task assignees.
 - Whether crews need a language other than English.

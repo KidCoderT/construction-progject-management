@@ -26,7 +26,7 @@ Three independent reviewers attacked the workspace design against commit
 | --- | --- | --- | --- |
 | 1 | One client becomes an owner of another client's project. Client B invites an address as lead. Client A invites the same address to a throwaway project, opens the link himself, and the new account joins both. | The inviter is given the link, nothing proves who opens it, and one link accepts every open invitation for that address. | Step 2 |
 | 2 | Any owner can test whether an address has an account. The person is added without consent, and the owner's people list shows their app-wide last-seen time. | Existing accounts join at once, with a different response. | Step 2 |
-| 3 | Mapping the old roles onto the new ones both removes and grants access. | The first draft had no role that matched manager, editor or viewer exactly. | No migration: the data is test data. Step 4 defines the roles afresh. |
+| 3 | Mapping the old roles onto the new ones both removes and grants access. | The first draft had no role that matched manager, editor or viewer exactly. | Step 4 defines the roles afresh. Its migration maps editors to members with both switches on and viewers to both off; an editor loses changes to others' tasks, which is intended. |
 | 4 | Building a workspace per existing primary owner puts clients' projects in the admin's workspace. | Today an admin creates the project and the client is only the lead. | No migration. Step 3 makes the workspace owner the primary owner. |
 | 5 | One paid project can be emptied, renamed and reused for another job. | The fee is charged only when the project row is created. | Accepted. Step 3 logs renames and location changes and caps storage. |
 | 6 | Rebuilding `projects` or `users` the way migration 0005 rebuilt tables deletes every child row, with no error. | `DROP TABLE` cascades while foreign keys are on. | Gone with SQLite in step 1. |
@@ -40,7 +40,7 @@ slots produced exactly 3 projects.
 | --- | --- | --- |
 | 7 | A lead invitation that was declined, revoked or expired left the email in `projects.lead`. Accepting any later invitation to that project, even one a manager sent, made the person lead. | Fixed in step 2 |
 | 8 | The decline audit entry carried the declining account as actor, so the inviter's audit view showed that person's name. | Fixed in step 2 |
-| 9 | A pending assignee id is `pending:` plus an unsalted SHA-256 of the email. A member who sees one on a subtask can confirm a guessed address offline. This predates step 2. | Step 4 |
+| 9 | A pending assignee id is `pending:` plus an unsalted SHA-256 of the email. A member who sees one on a subtask can confirm a guessed address offline. This predates step 2. | Fixed in step 4 (`TestPendingIDs`) |
 
 Held up: eight concurrent accepts of one invitation made one membership, and
 an address in upper case with spaces bound to the right account.
@@ -78,15 +78,32 @@ Tests for each finding:
 - 6: `TestAdvSchemaChangeRebuildWipesData`
 - Slots: `TestAdvSlotRace`, `TestAdvSlotStatement`
 
+## Step 4 review: six verified findings
+
+All fixed in step 4.
+
+| # | Finding |
+| --- | --- |
+| 17 | A planning member who owned one subtask of a task could move the task under their own milestone, gain every sibling subtask, and remove the task from the original milestone assignee's part. |
+| 18 | A member could delete their own notes and files on a task they no longer had access to. |
+| 19 | The "X is done, so Y can start" notice named X to a member who could not see X. |
+| 20 | A task update response listed hidden predecessor ids. With an id, a planning member could link a new task to the hidden one and follow its status through the blocked flag. |
+| 21 | An invitation kept granting manager after its sender was demoted to member. |
+| 22 | A co-owner could withdraw the primary owner's lead invitation, directly or by clearing the lead. |
+
+Held up: version conflicts on hidden tasks, cross-project milestone ids,
+assignee changes, self-promotion, the removed viewer and editor roles,
+pending ids from another project, Telegram `/done` and `/today`, concurrent
+identical updates writing one `task_events` row, and archived projects.
+
 ## Facts about the current code that shape later steps
 
 - A superadmin has no access to project content without a membership
-  (`projectRole` reads only `project_memberships`).
-- Any co-owner can promote a member to owner today. Only changing an existing
-  co-owner is limited to the primary owner (`memberChange`). Step 4 limits both
-  to the workspace owner.
-- A task stores only its current state. Nothing records when a status or date
-  changed. Step 4 adds `task_events` so that reports have history.
+  (`projectAccess` reads only `project_memberships`).
+- Since step 4 only the workspace owner (the primary owner) makes, changes or
+  removes co-owners, including by naming someone else lead (`memberChange`).
+- Since step 4 `task_events` records each change of a task's status or due
+  date, for the reports in step 7.
 - The page narrows below 760 px, but tables keep `min-width:650px`. There is no
   web app manifest and no camera capture on the file input.
 - The file input accepts images and PDF. HEIC is not in the server allowlist,
