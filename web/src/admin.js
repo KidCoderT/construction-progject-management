@@ -37,7 +37,7 @@ export function usageBar(workspace) {
 
 export function auditTable(entries, projectNames, noActor = 'Command line') {
   if (!entries.length) return '<div class="empty"><strong>No activity yet</strong>Account and project changes appear here.</div>';
-  return `<table><thead><tr><th>When</th><th>Who</th><th>Project</th><th>What</th></tr></thead><tbody>${entries.map((entry) => `<tr><td><span class="secondary">${escapeHtml(when(entry.at))}</span></td><td>${escapeHtml(entry.actor ?? noActor)}</td><td>${escapeHtml(projectNames.get(entry.projectId) ?? '')}</td><td>${escapeHtml(entry.summary)}</td></tr>`).join('')}</tbody></table>`;
+  return `<table><thead><tr><th>When</th><th>Who</th><th>Project</th><th>What</th></tr></thead><tbody>${entries.map((entry) => `<tr><td><span class="secondary">${escapeHtml(when(entry.at))}</span></td><td data-label="Who">${escapeHtml(entry.actor ?? noActor)}</td><td data-label="Project">${escapeHtml(projectNames.get(entry.projectId) ?? '')}</td><td>${escapeHtml(entry.summary)}</td></tr>`).join('')}</tbody></table>`;
 }
 
 let filters = { project: '', user: '' };
@@ -68,9 +68,9 @@ export async function renderAdmin() {
     <div class="panel workspace-usage">${usageBar(workspace)}</div>
     <div class="panel payments-panel"><h3>Payments</h3>${paymentList(workspace.payments ?? [])}</div>`).join('')}
     <div class="section-heading"><h2>People</h2><span>${users.length} total</span></div>
-    <div class="panel table-wrap stack-sm">${users.length ? `<table><thead><tr><th>Person</th><th>Projects and roles</th></tr></thead><tbody>${users.map(userRow).join('')}</tbody></table>` : '<div class="empty"><strong>No people yet</strong>Invite people from a project\'s People &amp; access.</div>'}</div>
+    <div class="panel table-wrap">${users.length ? `<table><thead><tr><th>Person</th><th>Projects and roles</th></tr></thead><tbody>${users.map(userRow).join('')}</tbody></table>` : '<div class="empty"><strong>No people yet</strong>Invite people from a project\'s People &amp; access.</div>'}</div>
     <div class="section-heading"><h2>Activity</h2><span class="filter-row"><select id="adminAuditProject" aria-label="Filter activity by project">${options('All projects', [...projectNames], filters.project)}</select> <select id="adminAuditUser" aria-label="Filter activity by person">${options('Everyone', users.map((user) => [user.id, user.name]), filters.user)}</select></span></div>
-    <div class="panel table-wrap stack-sm" id="adminActivity">${auditTable(entries, projectNames, '—')}</div>
+    <div class="panel table-wrap" id="adminActivity">${auditTable(entries, projectNames, '—')}</div>
   </div>`;
 }
 

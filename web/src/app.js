@@ -6,6 +6,7 @@ import { api } from './api.js';
 import { hideAuthScreen, showAuthScreen } from './auth-ui.js';
 import { leaveAdmin, renderAdmin, usageBar } from './admin.js';
 import { leaveSystem, renderSystem } from './system.js';
+import { shrinkImage } from './photo.js';
 
 (() => {
   'use strict';
@@ -38,7 +39,7 @@ import { leaveSystem, renderSystem } from './system.js';
   const membersByProject = new Map();
   let contacts = [];
   let selectedProjectId = null;
-  let portal = null; // 'admin' or 'system' while that page is open
+  let portal = null; // 'work' (My work), 'admin' or 'system' while that page is open
   let taskFilter = 'All tasks';
   let taskOwnerFilter = 'all';
   let taskMilestoneFilter = 'all';
@@ -54,7 +55,7 @@ import { leaveSystem, renderSystem } from './system.js';
     const generation = connectionGeneration;
     try {
       const response = await api.workspace(showArchived);
-      if (generation !== connectionGeneration || navigator.onLine === false) throw new Error('Connection lost. Reconnect to view your workspace.');
+      if (generation !== connectionGeneration) throw new Error('Signed out. Sign in to view your workspace.');
       if (!['workspaces', 'projects', 'tasks', 'subtasks', 'milestones', 'notes', 'files', 'memberships'].every((key) => Array.isArray(response[key]))) throw new Error('Invalid workspace response');
       data = response;
       membersByProject.clear();
@@ -62,15 +63,16 @@ import { leaveSystem, renderSystem } from './system.js';
         await ensureMembers(selectedProjectId);
       }
       if (recentlyDeleted) recentlyDeleted = await loadDeleted(recentlyDeleted.projectId);
-      if (generation !== connectionGeneration) throw new Error('Connection lost. Reconnect to view your workspace.');
+      if (generation !== connectionGeneration) throw new Error('Signed out. Sign in to view your workspace.');
       render();
       if (message) toast(message);
     } catch (error) {
+      // Offline, what is on screen stays: the banner says why nothing updates.
       if (generation === connectionGeneration && error.status === 401) {
         connectionGeneration += 1;
         clearWorkspaceState();
         await showAuthScreen(start);
-      } else if (generation === connectionGeneration) showOffline();
+      }
       throw error;
     }
   }
@@ -142,15 +144,31 @@ import { leaveSystem, renderSystem } from './system.js';
     $('#toast').classList.remove('show');
   }
 
-  function showOffline() {
-    connectionGeneration += 1;
-    clearWorkspaceState();
-    $('#appShell').hidden = true;
-    $('#authScreen').hidden = false;
-    $('#authScreen').innerHTML = '<div class="auth-card"><h1>Workspace unavailable</h1><p class="auth-intro">Connect to the server to load your workspace.</p><button id="retryLoad" class="button primary" type="button">Retry connection</button></div>';
-    $('#retryLoad').addEventListener('click', start);
+  // The banner over every screen while the device is offline or the server
+  // can't be reached. It goes away by itself: the online event, any answer
+  // from the server, and a check every 10 s while it shows.
+  let connectionCheck = null;
+  let waitingForConnection = false; // the first load failed; load again once connected
+  const checkConnection = () => api.session().catch(() => {});
+  function setConnection(ok) {
+    const banner = $('#connectionBanner');
+    const wasDown = !banner.hidden;
+    banner.hidden = ok;
+    if (!ok) {
+      banner.textContent = navigator.onLine === false ? 'You\'re offline. Saving needs a connection.' : 'Can\'t reach Fieldline. Trying again…';
+      connectionCheck ??= setInterval(checkConnection, 10000);
+      return;
+    }
+    clearInterval(connectionCheck);
+    connectionCheck = null;
+    if (waitingForConnection) start();
+    else if (wasDown && currentUser) refreshWorkspace().catch(() => {});
   }
-  window.addEventListener('fieldline:connection-lost', showOffline);
+  window.addEventListener('fieldline:connection-lost', () => setConnection(false));
+  window.addEventListener('fieldline:connection-ok', () => setConnection(true));
+  window.addEventListener('offline', () => setConnection(false));
+  window.addEventListener('online', checkConnection);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !$('#connectionBanner').hidden) checkConnection(); });
 
   const loadDeleted = async (projectId) => (projectId === selectedProjectId && can(projectId, 'delete')
     ? { projectId, items: await api.deleted(projectId) }
@@ -252,9 +270,56 @@ import { leaveSystem, renderSystem } from './system.js';
     $('#projectCount').textContent = data.projects.length;
     $('#projectNav').innerHTML = data.projects.map((project) => `<button type="button" class="nav-link ${selectedProjectId === project.id ? 'active' : ''}" data-open-project="${escapeHtml(project.id)}"><span class="project-initial">${escapeHtml(project.name.slice(0, 1).toUpperCase())}</span><span class="truncate">${escapeHtml(project.name)}</span></button>`).join('');
     $('#overviewNav').classList.toggle('active', !selectedProjectId && !portal);
+    // On a phone the Projects tab stays lit inside a project too.
+    $('#overviewNav').classList.toggle('in-projects', !portal);
+    $('#myWorkNav').classList.toggle('active', portal === 'work');
     $('#adminNav').classList.toggle('active', portal === 'admin');
     $('#systemNav').classList.toggle('active', portal === 'system');
-    $('#breadcrumbCurrent').textContent = { admin: 'Admin', system: 'System' }[portal] ?? data.projects.find((project) => project.id === selectedProjectId)?.name ?? 'Overview';
+    document.querySelectorAll('.main-nav .nav-link').forEach((link) => {
+      if (link.classList.contains('active')) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+    });
+    $('#breadcrumbCurrent').textContent = { work: 'My work', admin: 'Admin', system: 'System' }[portal] ?? data.projects.find((project) => project.id === selectedProjectId)?.name ?? 'Overview';
+  }
+
+  // My work: the person's own open tasks across active projects, soonest
+  // first, so overdue work leads. A task is theirs when it is assigned to them,
+  // sits under a milestone assigned to them, or holds a subtask they own: the
+  // server's "their part". Everything comes from GET /workspace.
+  const mySubtasks = (task) => data.subtasks.filter((subtask) => subtask.taskId === task.id && subtask.ownerAssigneeId === currentUser?.id);
+  const isMine = (task) => task.assigneeUserIds.includes(currentUser?.id)
+    || Boolean(data.milestones.find((milestone) => milestone.id === task.milestoneId)?.assigneeUserIds?.includes(currentUser?.id))
+    || mySubtasks(task).length > 0;
+  // Owners and managers plan other people's work, so they land on the overview.
+  const managesWork = () => currentUser?.platformRole === 'superadmin' || ownedWorkspaces().length > 0
+    || data.projects.some((project) => project.permissions.includes('tasks'));
+
+  function workCard(task) {
+    const done = task.status === 'Done';
+    const overdue = !done && isOverdue(task.due);
+    const milestone = data.milestones.find((item) => item.id === task.milestoneId);
+    const id = escapeHtml(task.id);
+    const subtasks = mySubtasks(task).map((subtask) => `<label><span class="check-hit"><input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} ${canUpdate(subtask) ? '' : 'disabled'}></span><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span></label>`).join('');
+    const notes = notesFor('task', task.id).length;
+    const actions = !canUpdate(task) ? '' : done
+      ? `<button class="button" type="button" data-work-undo="${id}">Undo</button>`
+      : `<button class="button primary" type="button" data-work-done="${id}">Mark done</button><button class="button" type="button" data-open-notes="task:${id}">Note${notes ? ` (${notes})` : ''}</button><label class="button">Photo<input class="visually-hidden" type="file" accept="image/*" capture="environment" data-work-photo="${id}"></label>`;
+    return `<article class="work-card ${overdue ? 'overdue' : ''} ${done ? 'done' : ''}" aria-label="${escapeHtml(task.name)}"><div class="work-head"><h3>${escapeHtml(task.name)}</h3>${task.blocked && !done ? badge('Blocked') : badge(task.status)}</div><p class="work-meta">${escapeHtml(projectFor(task.projectId)?.name || '')} · ${escapeHtml(milestone?.name || 'No milestone')}</p><p class="work-due ${overdue ? 'due-overdue' : ''}">${done ? `Finished ${escapeHtml(formatDate(task.completedAt?.slice(0, 10)))}` : escapeHtml(formatDue(task.due, task.status))}</p>${subtasks ? `<div class="work-subtasks" aria-label="Your subtasks">${subtasks}</div>` : ''}${actions ? `<div class="work-actions">${actions}</div>` : ''}</article>`;
+  }
+
+  function renderMyWork() {
+    const mine = data.tasks.filter((task) => isMine(task) && !isArchived(task.projectId));
+    const open = mine.filter((task) => task.status !== 'Done').sort((a, b) => a.due.localeCompare(b.due) || a.name.localeCompare(b.name));
+    const today = localDate();
+    const groups = [
+      ['Overdue', open.filter((task) => daysUntil(task.due) < 0), 'overdue'],
+      ['Today', open.filter((task) => daysUntil(task.due) === 0)],
+      ['Next 7 days', open.filter((task) => daysUntil(task.due) > 0 && daysUntil(task.due) <= 7)],
+      ['Later', open.filter((task) => daysUntil(task.due) > 7)],
+      // Finished today stays in view, so a wrong tap can be undone.
+      ['Done today', mine.filter((task) => task.status === 'Done' && task.completedAt && new Date(task.completedAt).toLocaleDateString('en-CA') === today)],
+    ].filter(([, tasks]) => tasks.length);
+    $('#view').innerHTML = `<div class="content"><div class="page-title-row"><div><p class="eyebrow">My work</p><h1>${open.length ? `${open.length} open ${open.length === 1 ? 'task' : 'tasks'}` : 'All clear'}</h1><p class="subhead">Your tasks across every project, soonest first.</p></div></div>
+      ${groups.length ? groups.map(([title, tasks, tone]) => `<section class="work-group ${tone || ''}"><h2>${title} · ${tasks.length}</h2><div class="work-list">${tasks.map(workCard).join('')}</div></section>`).join('') : '<div class="panel"><div class="empty"><strong>Nothing assigned to you</strong>When someone gives you work, it shows here.</div></div>'}</div>`;
   }
 
   // The owner's numbers for one workspace, and where a new project starts.
@@ -272,7 +337,7 @@ import { leaveSystem, renderSystem } from './system.js';
       const nameCell = `<td><button type="button" class="text-button" data-open-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button>${project.archivedAt ? ' <span class="badge gray">Archived</span>' : ''}${!seesAll(project.id) ? '' : `<span class="secondary">${escapeHtml(project.location || 'Location not set')}</span>`}</td>`;
       if (allPartProjects) return `<tr>${nameCell}<td>${progressBar(progress(project.id))}</td></tr>`;
       if (!seesAll(project.id)) return `<tr>${nameCell}<td colspan="3" class="muted">Your part only</td><td>${progressBar(progress(project.id))}</td></tr>`;
-      return `<tr>${nameCell}<td>${badge(project.stage)}</td><td>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</td><td>${formatDate(project.end)}</td><td>${progressBar(progress(project.id))}</td></tr>`;
+      return `<tr>${nameCell}<td>${badge(project.stage)}</td><td data-label="Lead">${escapeHtml(project.leadName || project.lead || 'Unassigned')}</td><td data-label="Target finish">${formatDate(project.end)}</td><td>${progressBar(progress(project.id))}</td></tr>`;
     };
     const projectTable = (projects) => `<table><thead><tr><th>Project</th>${allPartProjects ? '' : '<th>Stage</th><th>Lead</th><th>Target finish</th>'}<th>${allPartProjects ? 'My progress' : 'Progress'}</th></tr></thead><tbody>${projects.map(projectRow).join('')}</tbody></table>`;
     // Projects grouped by workspace; an owner's workspace shows even before its first project.
@@ -281,7 +346,7 @@ import { leaveSystem, renderSystem } from './system.js';
       .filter((group) => group.workspace.owned || group.projects.length);
     const workspaceSections = groups.map(({ workspace, projects }) => `<div class="workspace-group"><div class="section-heading"><h3>${escapeHtml(workspace.name)}</h3><span>${workspace.owned ? 'Your workspace · ' : ''}${projects.length} ${projects.length === 1 ? 'project' : 'projects'}</span></div>
       ${workspace.owned ? workspaceUsage(workspace) : ''}
-      <div class="panel table-wrap stack-sm ${allPartProjects ? 'part-table' : ''}">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>${slotsLeft(workspace) > 0 ? 'Create your first project to start tracking work.' : ''}</div>`}</div></div>`).join('');
+      <div class="panel table-wrap">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>${slotsLeft(workspace) > 0 ? 'Create your first project to start tracking work.' : ''}</div>`}</div></div>`).join('');
     const noWorkspace = ownedWorkspaces().length ? '' : `<p class="contact-note">${NO_WORKSPACE}</p>`;
     $('#view').innerHTML = `<div class="content">
       <div class="page-title-row"><div><p class="eyebrow">Site overview</p><h1>Good ${new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'}.</h1><p class="subhead">A clear view of your active work and upcoming dates.</p></div></div>
@@ -306,7 +371,7 @@ import { leaveSystem, renderSystem } from './system.js';
     // The server's access on each item decides: edit opens the dialog, update
     // changes the status and adds notes and files, read only looks.
     const editable = canEdit(task);
-    const controls = `<div class="row-actions">${itemLinks('task', task.id)}<input class="task-check" type="checkbox" data-toggle-task="${escapeHtml(task.id)}" ${task.status === 'Done' ? 'checked' : ''} ${canUpdate(task) ? '' : 'disabled'} aria-label="Mark ${escapeHtml(task.name)} done">${editable ? `<button class="icon-button" type="button" data-edit-task="${escapeHtml(task.id)}" aria-label="Edit ${escapeHtml(task.name)}">⋯</button>` : ''}</div>`;
+    const controls = `<div class="row-actions">${itemLinks('task', task.id)}<label class="check-hit"><input class="task-check" type="checkbox" data-toggle-task="${escapeHtml(task.id)}" ${task.status === 'Done' ? 'checked' : ''} ${canUpdate(task) ? '' : 'disabled'} aria-label="Mark ${escapeHtml(task.name)} done"></label>${editable ? `<button class="icon-button" type="button" data-edit-task="${escapeHtml(task.id)}" aria-label="Edit ${escapeHtml(task.name)}">⋯</button>` : ''}</div>`;
     const status = task.access !== 'update' ? badge(task.status) : `<select class="status-select" data-task-status="${escapeHtml(task.id)}" aria-label="Status of ${escapeHtml(task.name)}">${['Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === task.status ? 'selected' : ''}>${option}</option>`).join('')}</select>`;
     const preds = task.predecessorTaskIds
       .map((predId) => data.tasks.find((candidate) => candidate.id === predId))
@@ -316,10 +381,10 @@ import { leaveSystem, renderSystem } from './system.js';
       : '';
     const children = data.subtasks.filter((subtask) => subtask.taskId === task.id);
     const doneCount = children.filter((subtask) => subtask.status === 'Done').length;
-    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state"><input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} ${canUpdate(subtask) ? '' : 'disabled'} aria-label="Mark ${escapeHtml(subtask.name)} done"></span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${canEdit(subtask) ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
+    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><label class="subtask-state check-hit"><input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} ${canUpdate(subtask) ? '' : 'disabled'} aria-label="Mark ${escapeHtml(subtask.name)} done"></label><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${canEdit(subtask) ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
     const childList = children.length ? `<div class="subtask-list"><span class="subtask-summary">Subtasks · ${doneCount}/${children.length} done</span><div role="list">${childRows}</div></div>` : '';
     const addSubtask = editable ? `<button class="text-button add-subtask" type="button" data-add-subtask="${escapeHtml(task.id)}">＋ Add subtask</button>` : '';
-    return `<tr><td><strong>${escapeHtml(task.name)}</strong>${task.blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${status}</td><td>${controls}</td></tr>`;
+    return `<tr><td><strong>${escapeHtml(task.name)}</strong>${task.blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td data-label="Assigned">${escapeHtml(taskOwnerLabel(task))}</td><td data-label="Due"><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${status}</td><td>${controls}</td></tr>`;
   }
 
   // Managers and owners see notes and files deleted in the last 3 days. The list loads when the section opens.
@@ -393,6 +458,7 @@ import { leaveSystem, renderSystem } from './system.js';
     const project = data.projects.find((item) => item.id === selectedProjectId);
     if (portal === 'admin') renderAdmin();
     else if (portal === 'system') renderSystem(currentUser, toast, refreshWorkspace);
+    else if (portal === 'work') renderMyWork();
     else if (project) renderProject(project);
     else renderOverview();
   }
@@ -697,10 +763,21 @@ import { leaveSystem, renderSystem } from './system.js';
     const target = event.target.closest('button');
     if (!target) return;
     if (target.dataset.close) return $(`#${target.dataset.close}`).close();
+    // The account sheet on a phone stands in for the top bar's buttons.
+    if (target.dataset.account) { $('#accountDialog').close(); return $(`#${target.dataset.account}`).click(); }
+    if (target.dataset.workDone || target.dataset.workUndo) {
+      const task = data.tasks.find((item) => item.id === (target.dataset.workDone || target.dataset.workUndo));
+      if (!task || !canUpdate(task)) return;
+      const done = Boolean(target.dataset.workDone);
+      target.disabled = true;
+      return runMutation(() => api.update('task', task.id, { status: toggledStatus(task, done), version: task.version }), done ? `${task.name} is done` : `${task.name} reopened`)
+        .catch(() => { target.disabled = false; });
+    }
     if (target.dataset.openProject) {
       portal = null;
       selectedProjectId = target.dataset.openProject;
       taskMilestoneFilter = 'all'; resetTaskRefinements(); render();
+      window.scrollTo(0, 0);
       if (seesAll(selectedProjectId)) ensureMembers(selectedProjectId).then(render).catch(() => {});
       return;
     }
@@ -738,7 +815,10 @@ import { leaveSystem, renderSystem } from './system.js';
     if (target.dataset.editMilestone) return openDialog('milestone', data.milestones.find((item) => item.id === target.dataset.editMilestone));
     if (target.dataset.openNotes) {
       const [parentType, parentId] = target.dataset.openNotes.split(':');
-      return openNotesDialog(parentType, parentId);
+      openNotesDialog(parentType, parentId);
+      // From My work the button means "add a note", so the keyboard opens.
+      if (portal === 'work' && !$('#noteForm').hidden) $('#noteForm').elements.body.focus();
+      return;
     }
     if (target.dataset.openFiles) {
       const [parentType, parentId] = target.dataset.openFiles.split(':');
@@ -861,6 +941,14 @@ import { leaveSystem, renderSystem } from './system.js';
       await memberAction(projectId, () => api.updateMember(projectId, userId, grant), 'Access updated');
     }
     if (event.target === $('#inviteForm').elements.role) showInviteSwitches();
+    // A photo from My work opens the task's files, where the upload shows.
+    if ('uploadFile' in event.target.dataset || event.target.dataset.workPhoto) {
+      const file = event.target.files[0];
+      event.target.value = ''; // the same photo can be picked again
+      if (event.target.dataset.workPhoto) openFilesDialog('task', event.target.dataset.workPhoto);
+      const { parentType, parentId } = $('#filesDialog').dataset;
+      if (file && parentType && parentId) uploadTo(parentType, parentId, file);
+    }
   });
   // toggle doesn't bubble, so listen in the capture phase.
   document.addEventListener('toggle', async (event) => {
@@ -982,22 +1070,53 @@ import { leaveSystem, renderSystem } from './system.js';
     finally { button.disabled = false; }
   });
 
-  $('#fileForm').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const form = event.target;
-    const { parentType, parentId } = $('#filesDialog').dataset;
-    const file = form.elements.file.files && form.elements.file.files[0];
-    if (!parentType || !parentId || !file) return;
-    const button = form.querySelector('button[type="submit"]');
-    button.disabled = true;
+  // One upload at a time. Its progress shows in the Files dialog, or above the
+  // navigation once that closes. A failed upload stays, with Try again.
+  let uploading = false;
+  let failedUpload = null; // { parentType, parentId, file } after a failure
+  function showUpload(text, { fraction, failed = false } = {}) {
+    const box = $('#uploadStatus');
+    if (!$('#filesDialog').open) document.body.append(box);
+    else if (box.nextElementSibling !== $('#fileForm')) $('#fileForm').before(box);
+    box.hidden = false;
+    box.classList.toggle('failed', failed);
+    box.querySelector('p').textContent = text;
+    const bar = box.querySelector('progress');
+    bar.hidden = failed;
+    if (fraction === undefined) bar.removeAttribute('value'); else bar.value = fraction;
+    box.querySelector('.upload-status-actions').hidden = !failed;
+  }
+  $('#filesDialog').addEventListener('close', () => { if (!$('#uploadStatus').hidden) document.body.append($('#uploadStatus')); });
+
+  async function uploadTo(parentType, parentId, picked, prepared = null) {
+    if (uploading) { toast('Wait for the current upload to finish'); return; }
+    uploading = true;
+    failedUpload = null;
+    let file = prepared || picked;
     try {
-      if (parentType === 'task') await api.addTaskFile(parentId, file);
-      else await api.addMilestoneFile(parentId, file);
-      form.reset();
-      await refreshWorkspace();
-      renderFiles(parentType, parentId);
-    } catch (error) { showFormError(form, error.message); }
-    finally { button.disabled = false; }
+      if (!prepared) { showUpload(`Preparing ${picked.name}…`); file = await shrinkImage(picked); }
+      const label = `${file.name} (${formatBytes(file.size)})`;
+      await api.upload(parentType, parentId, file, ({ fraction, retryIn, attempt }) => showUpload(retryIn
+        ? `Connection lost while sending ${label}. Trying again in ${retryIn} s…`
+        : `Sending ${label} · ${Math.round(fraction * 100)}%${attempt > 1 ? ` · attempt ${attempt} of 5` : ''}`, { fraction: retryIn ? undefined : fraction }));
+      $('#uploadStatus').hidden = true;
+      toast(`${file.name} added`);
+      await refreshWorkspace().catch(() => {});
+      const open = $('#filesDialog').dataset;
+      if ($('#filesDialog').open && open.parentId === parentId) renderFiles(open.parentType, open.parentId);
+    } catch (error) {
+      failedUpload = { parentType, parentId, file };
+      showUpload(`${file.name} was not uploaded. ${error.message}`, { failed: true });
+      if (error.status === 401) refreshWorkspace().catch(() => {});
+    } finally { uploading = false; }
+  }
+  $('#uploadStatus').addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const retry = failedUpload;
+    failedUpload = null;
+    $('#uploadStatus').hidden = true;
+    if ('uploadRetry' in button.dataset && retry) uploadTo(retry.parentType, retry.parentId, retry.file, retry.file);
   });
 
   $('#inviteForm').addEventListener('submit', async (event) => {
@@ -1040,10 +1159,19 @@ import { leaveSystem, renderSystem } from './system.js';
     finally { await refreshMyInvitations(); }
   });
 
-  $('#overviewNav').addEventListener('click', () => { selectedProjectId = null; portal = null; render(); });
-  $('.brand').addEventListener('click', (event) => { event.preventDefault(); selectedProjectId = null; portal = null; render(); });
-  $('#adminNav').addEventListener('click', () => { portal = 'admin'; render(); });
-  $('#systemNav').addEventListener('click', () => { portal = 'system'; render(); });
+  const go = (page) => { selectedProjectId = null; portal = page; render(); window.scrollTo(0, 0); };
+  $('#overviewNav').addEventListener('click', () => go(null));
+  $('.brand').addEventListener('click', (event) => { event.preventDefault(); go(null); });
+  $('#myWorkNav').addEventListener('click', () => go('work'));
+  $('#adminNav').addEventListener('click', () => go('admin'));
+  $('#systemNav').addEventListener('click', () => go('system'));
+  $('#accountNav').addEventListener('click', () => {
+    $('#accountDialogTitle').textContent = currentUser ? `${currentUser.name || currentUser.username} · @${currentUser.username}` : 'Account';
+    const telegram = $('#accountDialog [data-account="telegramButton"]');
+    telegram.hidden = $('#telegramButton').hidden;
+    telegram.textContent = $('#telegramButton').textContent;
+    $('#accountDialog').showModal();
+  });
   $('#newProjectButton').addEventListener('click', () => openDialog('project'));
   $('#addProjectNav').addEventListener('click', () => openDialog('project'));
   // Telegram: the link opens the bot with a one-time code; tapping Start links
@@ -1118,7 +1246,7 @@ import { leaveSystem, renderSystem } from './system.js';
 
   async function start() {
     const generation = ++connectionGeneration;
-    if (navigator.onLine === false) { showOffline(); return; }
+    waitingForConnection = false;
     if (new URLSearchParams(location.search).has('invite')) { await showAuthScreen(start); return; }
     try {
       currentUser = (await api.session()).user;
@@ -1126,24 +1254,43 @@ import { leaveSystem, renderSystem } from './system.js';
       if (!currentUser) { clearWorkspaceState(); await showAuthScreen(start); return; }
       await refreshWorkspace();
       if (generation !== connectionGeneration) return;
+      // Members land on their own work; owners and managers on the overview.
+      if (!managesWork()) { portal = 'work'; render(); }
       showAccount();
       refreshMyInvitations();
       hideAuthScreen();
     } catch (error) {
       if (generation !== connectionGeneration) return;
-      if (navigator.onLine === false) { showOffline(); return; }
       clearWorkspaceState();
       if (error.status === 401) { await showAuthScreen(start); return; }
+      // Without a connection there is nothing to show yet; the banner's checks load it once back.
+      waitingForConnection = Boolean(error.offline);
       $('#authScreen').hidden = false;
       $('#appShell').hidden = true;
-      $('#authScreen').innerHTML = '<div class="auth-card"><h1>Workspace unavailable</h1><p class="auth-intro" id="loadError"></p><button class="button primary" id="retryLoad" type="button">Retry</button></div>';
-      $('#loadError').textContent = error.message || 'Check your connection and try again.';
+      $('#authScreen').innerHTML = `<div class="auth-card"><h1>${error.offline ? 'Waiting for a connection' : 'Workspace unavailable'}</h1><p class="auth-intro" id="loadError"></p><button class="button primary" id="retryLoad" type="button">Try again</button></div>`;
+      $('#loadError').textContent = error.offline ? 'Fieldline needs a connection to load your work. It loads by itself when you are back online.' : error.message || 'Try again in a moment.';
       $('#retryLoad').addEventListener('click', start);
     }
   }
 
+  // The installed app: a service worker keeps the app shell (web/sw.js). Each
+  // load takes the HTML from the network first, so a new version arrives on
+  // the next open. An app left open in the background asks the server for its
+  // HTML when it comes back, and reloads if that names another bundle, unless
+  // the person is in the middle of something.
+  if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {});
+    const busy = () => uploading || Boolean(document.querySelector('dialog[open]'));
+    document.addEventListener('visibilitychange', async () => {
+      if (document.visibilityState !== 'visible' || busy()) return;
+      try {
+        const html = await (await fetch(import.meta.env.BASE_URL, { cache: 'no-store' })).text();
+        // Checked again: coming back from the camera starts an upload meanwhile.
+        if (html.includes('/assets/') && !html.includes(new URL(import.meta.url).pathname) && !busy()) location.reload();
+      } catch { /* offline: stay on this version */ }
+    });
+  }
+
   $('#todayLabel').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
-  window.addEventListener('offline', showOffline);
-  window.addEventListener('online', start);
   start();
 })();

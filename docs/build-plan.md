@@ -42,9 +42,9 @@ data.
 | 2 | Safe invitations | done |
 | 3 | Workspaces, payments, slots, storage | done |
 | 4 | Members, switches, milestone assignment, task history | done |
-| 5 | Phone layout and installable app | next |
+| 5 | Phone layout and installable app | done, not yet tried on real phones |
 | 6 | Demo on Railway with Postgres (December 2026), done by Tejas | |
-| 7 | Reports | |
+| 7 | Reports | next |
 | 8 | Telegram reminders and daily report | |
 | 9 | AI assistant connection (MCP) | |
 | 10 | Launch: final database, host, mail, backups | |
@@ -269,16 +269,18 @@ holds their work.
 
 Browser side only, so it runs alongside steps 2 to 4.
 
-- [ ] Bottom navigation under 760 px. Tables in `web/src/styles.css` become
+- [x] Bottom navigation under 760 px. Tables in `web/src/styles.css` become
       stacked cards (they keep `min-width:650px` today). Full-screen dialogs.
       44 px touch targets.
-- [ ] "My work" as the first screen for members.
-- [ ] Camera button: `<input type="file" accept="image/*" capture="environment">`.
+- [x] "My work" as the first screen for members.
+- [x] Camera button: `<input type="file" accept="image/*" capture="environment">`.
       Resize on a canvas to about 2000 px JPEG before upload.
-- [ ] Upload progress and automatic retry.
-- [ ] `manifest.webmanifest`, icons, a service worker that caches the app shell.
-- [ ] Offline state on every screen.
-- [ ] Every later screen is built at 360 px first.
+- [x] Upload progress and automatic retry.
+- [x] `manifest.webmanifest`, icons, a service worker that caches the app shell.
+- [x] Offline state on every screen.
+- [x] Every later screen is built at 360 px first (a rule in `AGENTS.md`).
+- [x] No sideways scroll at 360 px, checked in a browser on every screen.
+- [ ] Checked on a real Android phone and a real iPhone.
 
 **Check.** No sideways scroll at 360 px. Checked on a real Android phone and a
 real iPhone.

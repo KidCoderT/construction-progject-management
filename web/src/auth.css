@@ -15,7 +15,6 @@
 .role-label{display:inline-block;text-transform:capitalize;font-size:11px;font-weight:750;color:#1d5fc4;margin-left:6px}
 .part-project-hero{grid-template-columns:1fr}
 .part-project-hero .hero-progress{border-left:0;padding-left:0}
-.part-table table{min-width:0}
 .member-switches{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:6px}
 dialog .member-switches .switch{display:flex;align-items:center;gap:7px;margin:0;font-size:12px;font-weight:650;color:#17325a;cursor:pointer}
 dialog .member-switches .switch input{width:auto;margin:0;flex:none}
@@ -39,6 +38,5 @@ dialog .assignee-option input{width:auto;margin:0;flex:none}
 .member-row span{font-size:11px;color:#5f7088}
 .member-controls{display:flex;align-items:center;gap:7px}
 .member-controls select{margin:0;width:auto;padding:6px;font-size:11px}
-@media(max-width:760px){.member-row,.milestone,.dialog-actions{flex-wrap:wrap}.milestone-info{flex-basis:calc(100% - 62px)}.account-name{display:none}.top-actions{gap:5px}.top-actions #signOutButton{padding:8px}.auth-card{padding:25px}.assignee-options{grid-template-columns:1fr}}
-@media(max-width:480px){#refreshButton{display:none}}
+@media(max-width:760px){.member-row,.milestone{flex-wrap:wrap}.milestone-info{flex-basis:calc(100% - 62px)}.auth-card{padding:25px}.assignee-options{grid-template-columns:1fr}}
 .field-hint{display:block;margin-top:6px;font-size:12px;font-weight:650;color:#1d5fc4}.field-hint:empty{display:none}

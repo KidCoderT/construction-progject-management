@@ -31,12 +31,12 @@ function userRow(user) {
   const actions = user.canManage
     ? `<button class="button subtle" type="button" data-system-password="${escapeHtml(user.id)}">Reset password</button><button class="button ${user.disabled ? 'subtle' : 'danger'}" type="button" data-system-disable="${escapeHtml(user.id)}">${user.disabled ? 'Enable' : 'Disable'}</button>`
     : '<span class="muted">You</span>';
-  return `<tr class="${user.disabled ? 'admin-disabled' : ''}"><td><strong>${escapeHtml(user.name)}</strong>${user.disabled ? ' <span class="badge amber">Disabled</span>' : ''}<span class="secondary">@${escapeHtml(user.username)} · ${escapeHtml(user.email)}</span></td><td>${roleCell}</td><td><div class="admin-projects">${projectChips}</div></td><td><span class="secondary">${escapeHtml(when(user.lastSeenAt))}</span></td><td><div class="admin-actions">${actions}</div></td></tr>`;
+  return `<tr class="${user.disabled ? 'admin-disabled' : ''}"><td><strong>${escapeHtml(user.name)}</strong>${user.disabled ? ' <span class="badge amber">Disabled</span>' : ''}<span class="secondary">@${escapeHtml(user.username)} · ${escapeHtml(user.email)}</span></td><td>${roleCell}</td><td><div class="admin-projects">${projectChips}</div></td><td data-label="Last active"><span class="secondary">${escapeHtml(when(user.lastSeenAt))}</span></td><td><div class="admin-actions">${actions}</div></td></tr>`;
 }
 
 function projectRow(project) {
   const id = escapeHtml(project.id);
-  return `<tr><td><strong>${escapeHtml(project.name)}</strong>${project.archivedAt ? ' <span class="badge gray">Archived</span>' : ''}<span class="secondary">${escapeHtml(project.workspace)} · ${escapeHtml(project.stage)} · ${project.members} people · ${project.files} files</span></td><td>${project.primaryOwner ? escapeHtml(project.primaryOwner) : '<span class="muted">None</span>'}</td><td><div class="admin-actions">${project.archivedAt ? `<button class="button danger" type="button" data-system-delete="${id}">Delete</button>` : ''}</div></td></tr>`;
+  return `<tr><td><strong>${escapeHtml(project.name)}</strong>${project.archivedAt ? ' <span class="badge gray">Archived</span>' : ''}<span class="secondary">${escapeHtml(project.workspace)} · ${escapeHtml(project.stage)} · ${project.members} people · ${project.files} files</span></td><td data-label="Primary owner">${project.primaryOwner ? escapeHtml(project.primaryOwner) : '<span class="muted">None</span>'}</td><td><div class="admin-actions">${project.archivedAt ? `<button class="button danger" type="button" data-system-delete="${id}">Delete</button>` : ''}</div></td></tr>`;
 }
 
 function workspaceCard(workspace) {
@@ -67,11 +67,11 @@ export async function renderSystem(currentUser, notify, onChange) {
     <div class="section-heading"><h2>Workspaces</h2><span>${workspaces.length} total</span></div>
     <div class="panel workspace-cards">${workspaces.length ? workspaces.map(workspaceCard).join('') : '<div class="empty"><strong>No workspaces yet</strong>Create one for a client\'s account, then record their payment.</div>'}</div>
     <div class="section-heading"><h2>Accounts</h2><span>${users.length} total</span></div>
-    <div class="panel table-wrap stack-sm"><table><thead><tr><th>Person</th><th>Platform role</th><th>Projects</th><th>Last active</th><th></th></tr></thead><tbody>${users.map(userRow).join('')}</tbody></table></div>
+    <div class="panel table-wrap"><table><thead><tr><th>Person</th><th>Platform role</th><th>Projects</th><th>Last active</th><th></th></tr></thead><tbody>${users.map(userRow).join('')}</tbody></table></div>
     <div class="section-heading"><h2>Projects</h2><span>Archived first</span></div>
-    <div class="panel table-wrap stack-sm">${projects.length ? `<table><thead><tr><th>Project</th><th>Primary owner</th><th></th></tr></thead><tbody>${projects.map(projectRow).join('')}</tbody></table>` : '<div class="empty"><strong>No projects yet</strong></div>'}</div>
+    <div class="panel table-wrap">${projects.length ? `<table><thead><tr><th>Project</th><th>Primary owner</th><th></th></tr></thead><tbody>${projects.map(projectRow).join('')}</tbody></table>` : '<div class="empty"><strong>No projects yet</strong></div>'}</div>
     <div class="section-heading"><h2>Activity</h2><span>Latest ${entries.length}</span></div>
-    <div class="panel table-wrap stack-sm">${auditTable(entries, new Map(projects.map((project) => [project.id, project.name])))}</div>
+    <div class="panel table-wrap">${auditTable(entries, new Map(projects.map((project) => [project.id, project.name])))}</div>
   </div>`;
 }
 

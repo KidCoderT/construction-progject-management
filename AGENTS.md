@@ -54,6 +54,10 @@ The browser only talks to the same-origin server under `/projects/api/`.
   UI is embedded with `//go:embed`.
   - A Vite plugin re-creates `web/dist/.gitkeep`, so the binary still builds on
     a clean checkout.
+  - Another plugin turns `web/sw.js` into `web/dist/sw.js`, filling in this
+    build's hashed assets and a version hash, so every build is a new service
+    worker. `web/public/` (manifest, icons) is copied as is. The worker is
+    registered only in the built app, never under `npm run dev:web`.
   - Without a build, `/projects/` returns 503.
 - `go test ./...` runs in-process API parity tests, plus auth tests. Each API
   test creates its own schema in `TEST_DATABASE_URL` (default
@@ -84,7 +88,18 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - A hash with outdated argon2id parameters is rehashed at sign-in.
   - Session tokens are opaque; only their SHA-256 hash is stored.
   - Rate limiting is an in-memory fixed window.
-- `web/`: the Vite root (`index.html`, `src/`) and `embed.go`.
+- `web/`: the Vite root (`index.html`, `src/`, `sw.js`, `public/`) and `embed.go`.
+  - `src/api.js` is the only place that talks to the server. Every request
+    reports whether the server answered, which drives the connection banner,
+    and a request that can't reach it fails with "needs a connection". Uploads
+    go through `api.upload` (XHR, for progress), which makes up to 5 attempts
+    when the connection drops, waiting 2, 4, 8 and 16 s, and never retries a
+    refusal from the server.
+  - `src/photo.js` shrinks a photo to 2000 px JPEG before upload.
+  - The static handler (`spa` in `internal/api/files.go`) serves `assets/`
+    as immutable for a year and everything else (`index.html`, `sw.js`, the
+    manifest, icons) as `no-cache`, and sets the `.js` and `.webmanifest`
+    content types itself.
 
 ## Rules that matter
 
@@ -344,6 +359,22 @@ The browser only talks to the same-origin server under `/projects/api/`.
     so no file is left on disk.
   - `serve` runs `Store.PurgeDeleted` at start and hourly, which removes the
     rows deleted more than 3 days ago and their files.
+- **Phone layout.** Build every screen at 360 px first, then check 1280 px.
+  - Under 760 px the sidebar becomes a bottom navigation bar (My work,
+    Projects, Admin and System when the server would let you open them,
+    Account), every table stacks into cards (`td[data-label]` names a value
+    shown on its own), and dialogs are full-screen sheets with sticky actions.
+  - Inputs are 16 px and tap targets 44 px on phones and touch screens.
+    Nothing scrolls sideways at any width.
+  - "My work" (`renderMyWork`) is the landing screen for anyone who owns no
+    workspace, holds `tasks` in no project and isn't a superadmin. It lists
+    their open tasks (assigned, under a milestone assigned to them, or
+    holding a subtask they own) from `GET /workspace`, overdue first.
+- **Installed app and offline.** The service worker caches only the app
+  shell, stored when it installs: the HTML network first (the cached copy
+  after 3 s, on a network error or on a 5xx), hashed assets cache first. Nothing under `/projects/api/` is ever cached, file downloads
+  included. Offline, what is on screen stays readable under a banner, and
+  every change says it needs a connection. There is no offline editing.
 - **Timestamps** are RFC 3339 UTC text, and dates `YYYY-MM-DD` text.
 
 ## Local quirks

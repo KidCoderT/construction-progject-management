@@ -1,25 +1,36 @@
 // All project data goes through the same-origin server. The browser never caches a writable copy.
 const API_ROOT = `${import.meta.env.BASE_URL}api`;
 
-async function request(path, { method = 'GET', body, ...options } = {}) {
-  const rawBody = body instanceof FormData || body instanceof Blob;
+// Every request reports whether the server answered, which drives the
+// connection banner. A failed request says plainly that it needs a connection.
+const connection = (ok) => window.dispatchEvent(new Event(ok ? 'fieldline:connection-ok' : 'fieldline:connection-lost'));
+function connectionError() {
+  connection(false);
+  const error = new Error(navigator.onLine === false
+    ? 'You are offline. This needs a connection; try again when you have signal.'
+    : 'Fieldline can\'t be reached. This needs a connection; try again in a moment.');
+  error.offline = true;
+  return error;
+}
+
+async function request(path, { method = 'GET', body } = {}) {
+  if (navigator.onLine === false) throw connectionError();
   let response;
   try {
     response = await fetch(`${API_ROOT}${path}`, {
       method,
       credentials: 'same-origin',
-      headers: body === undefined || rawBody ? undefined : { 'Content-Type': 'application/json' },
-      body: body === undefined || rawBody ? body : JSON.stringify(body),
-      ...options,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
-  } catch (error) {
-    window.dispatchEvent(new Event('fieldline:connection-lost'));
-    throw error;
+  } catch {
+    throw connectionError();
   }
   const contentType = response.headers.get('content-type') || '';
   // A 5xx without our JSON body came from a proxy, not the app: the server is down.
   // The app's own 5xx (e.g. 503 "email isn't set up") is shown like any other error.
-  if (response.status >= 500 && !contentType.includes('application/json')) window.dispatchEvent(new Event('fieldline:connection-lost'));
+  if (response.status >= 500 && !contentType.includes('application/json')) throw connectionError();
+  connection(true);
   const result = contentType.includes('application/json') ? await response.json() : await response.text();
   if (!response.ok) {
     const message = typeof result === 'object' && result !== null
@@ -34,10 +45,54 @@ async function request(path, { method = 'GET', body, ...options } = {}) {
 
 const segment = (value) => encodeURIComponent(value);
 
-function uploadForm(file) {
-  const form = new FormData();
-  form.append('file', file);
-  return form;
+// One upload attempt over XHR, since fetch reports no upload progress.
+// onProgress gets the fraction sent. A stall of STALL_MS counts as a dropped connection.
+const STALL_MS = 30000;
+function sendFile(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let stall;
+    const watch = () => { clearTimeout(stall); stall = setTimeout(() => xhr.abort(), STALL_MS); };
+    const dropped = () => { clearTimeout(stall); reject(connectionError()); };
+    xhr.open('POST', url);
+    xhr.upload.onprogress = (event) => { watch(); if (event.lengthComputable) onProgress(event.loaded / event.total); };
+    xhr.onerror = dropped;
+    xhr.onabort = dropped;
+    xhr.onload = () => {
+      clearTimeout(stall);
+      const json = (xhr.getResponseHeader('content-type') || '').includes('application/json');
+      if (xhr.status >= 500 && !json) { reject(connectionError()); return; }
+      connection(true);
+      let result = null;
+      try { result = json ? JSON.parse(xhr.responseText) : null; } catch { /* the status still says what happened */ }
+      if (xhr.status >= 200 && xhr.status < 300) { resolve(result); return; }
+      const error = new Error(result?.message || `Upload failed (${xhr.status})`);
+      error.status = xhr.status;
+      reject(error);
+    };
+    const form = new FormData();
+    form.append('file', file);
+    watch();
+    xhr.send(form);
+  });
+}
+
+// Uploads a file, retrying by itself when the connection drops: 5 attempts,
+// waiting 2, 4, 8 and 16 s between them. The server's refusals (storage full,
+// wrong type, too large, no permission) are never retried.
+// ponytail: if the server saved the file but its answer was lost, the retry adds it a second time; an idempotency key fixes that if it bites.
+async function uploadFile(url, file, onProgress) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      if (navigator.onLine === false) throw connectionError();
+      return await sendFile(url, file, (fraction) => onProgress({ fraction, attempt }));
+    } catch (error) {
+      if (!error.offline || attempt === 5) throw error;
+      const seconds = 2 ** attempt;
+      onProgress({ retryIn: seconds, attempt });
+      await new Promise((resolve) => { setTimeout(resolve, seconds * 1000); });
+    }
+  }
 }
 
 export const api = {
@@ -66,8 +121,8 @@ export const api = {
   addTaskNote: (taskId, body) => request(`/tasks/${segment(taskId)}/notes`, { method: 'POST', body: { body } }),
   addSubtaskNote: (subtaskId, body) => request(`/subtasks/${segment(subtaskId)}/notes`, { method: 'POST', body: { body } }),
   deleteNote: (noteId) => request(`/notes/${segment(noteId)}`, { method: 'DELETE' }),
-  addTaskFile: (taskId, file) => request(`/tasks/${segment(taskId)}/files`, { method: 'POST', body: uploadForm(file) }),
-  addMilestoneFile: (milestoneId, file) => request(`/milestones/${segment(milestoneId)}/files`, { method: 'POST', body: uploadForm(file) }),
+  // parentType is task or milestone; onProgress gets { fraction, attempt } or { retryIn, attempt }.
+  upload: (parentType, parentId, file, onProgress) => uploadFile(`${API_ROOT}/${parentType}s/${segment(parentId)}/files`, file, onProgress),
   deleteFile: (fileId) => request(`/files/${segment(fileId)}`, { method: 'DELETE' }),
   deleted: (projectId) => request(`/projects/${segment(projectId)}/deleted`),
   restore: (kind, id) => request(`/${kind}s/${segment(id)}/restore`, { method: 'POST' }),

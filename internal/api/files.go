@@ -67,6 +67,27 @@ func (s *server) uploadFile(parentType string) userHandler {
 	}
 }
 
+// drained reads what is left of an upload before the answer goes out. A
+// refusal (signed out, storage full, too large) comes before the whole body
+// is read; net/http would then close the connection, the browser would see a
+// dropped connection instead of the answer, and the app would retry it.
+// ponytail: draining stops at 2 x FILES_MAX_BYTES + 2 MB, so a far larger file still ends in a reset.
+func (s *server) drained(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(drainFirst{w, io.LimitReader(r.Body, 2*s.FilesMaxBytes+2<<20)}, r)
+	}
+}
+
+type drainFirst struct {
+	http.ResponseWriter
+	rest io.Reader
+}
+
+func (d drainFirst) WriteHeader(status int) {
+	io.Copy(io.Discard, d.rest)
+	d.ResponseWriter.WriteHeader(status)
+}
+
 func (s *server) discard(a *store.Attachment) {
 	if a != nil {
 		os.Remove(s.Store.FilePath(a.ID))
@@ -131,7 +152,9 @@ const appCSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self'
 	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 // spa serves the built frontend under /projects/. Hashed assets are cached
-// forever; every other path gets index.html so client routes reload.
+// forever. Everything else (index.html, the service worker, the manifest,
+// icons) is revalidated on every load, so a new build reaches people at once.
+// Paths without a file get index.html so client routes reload.
 func (s *server) spa() http.Handler {
 	files := http.FileServerFS(s.Web)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,8 +165,18 @@ func (s *server) spa() http.Handler {
 		}
 		name := strings.TrimPrefix(r.URL.Path, "/projects/")
 		if info, err := fs.Stat(s.Web, name); name != "" && name != "index.html" && err == nil && !info.IsDir() {
+			cache := "no-cache"
 			if strings.HasPrefix(name, "assets/") {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				cache = "public, max-age=31536000, immutable"
+			}
+			w.Header().Set("Cache-Control", cache)
+			// Set here, not left to the mime table: Go's has no .webmanifest, and
+			// on Windows the registry can change .js, which a service worker can't have.
+			switch path.Ext(name) {
+			case ".js":
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			case ".webmanifest":
+				w.Header().Set("Content-Type", "application/manifest+json")
 			}
 			r2 := r.Clone(r.Context())
 			r2.URL.Path = "/" + name
