@@ -180,8 +180,8 @@ func TestWorkspaceView(t *testing.T) {
 	wsA, wsB := h.workspace(a.Email, "Alpha Co", 2, gb), h.workspace(b.Email, "Beta Co", 2, gb)
 	pA1, pA2 := h.project(a, "A1", nil), h.project(a, "A2", nil)
 	pB1, pB2 := h.project(b, "B1", nil), h.project(b, "B2", nil)
-	h.storeJoin(a.User, pA1, worker.User, store.Editor)
-	h.storeJoin(b.User, pB2, worker.User, store.Viewer)
+	h.storeJoin(a.User, pA1, worker.User, seesAllPlans)
+	h.storeJoin(b.User, pB2, worker.User, partOnly)
 
 	ws := h.expect(200, "GET", "/workspace", nil, worker.cookie).body
 	check(t, sameSet(idsOf(ws, "workspaces"), []string{wsA, wsB}), "worker's workspaces: %v", ws)
@@ -291,7 +291,7 @@ func TestSystemWorkspaces(t *testing.T) {
 	owner, crew := h.newPerson(store.Member), h.newPerson(store.Member)
 	ws := h.workspace(owner.Email, "Owned", 2, gb)
 	p := h.project(owner, "Depot", nil)
-	h.storeJoin(owner.User, p, crew.User, store.Manager)
+	h.storeJoin(owner.User, p, crew.User, asManager)
 
 	t.Run("404 for everyone but superadmins", func(t *testing.T) {
 		for _, w := range []person{owner, crew} {
@@ -372,9 +372,9 @@ func TestWorkspaceContacts(t *testing.T) {
 	h.workspace(a.Email, "A", 2, 0)
 	h.workspace(b.Email, "B", 1, 0)
 	pA1, pA2, pB := h.project(a, "A1", nil), h.project(a, "A2", nil), h.project(b, "B1", nil)
-	h.storeJoin(a.User, pA1, insider.User, store.Editor)
-	h.storeJoin(b.User, pB, a.User, store.Manager)
-	h.storeJoin(b.User, pB, outsider.User, store.Editor)
+	h.storeJoin(a.User, pA1, insider.User, seesAllPlans)
+	h.storeJoin(b.User, pB, a.User, asManager)
+	h.storeJoin(b.User, pB, outsider.User, seesAllPlans)
 
 	var got []string
 	for _, c := range list(h.expect(200, "GET", "/contacts?project="+pA2, nil, a.cookie).body, "contacts") {
@@ -391,8 +391,8 @@ func TestAdminPanel(t *testing.T) {
 	wsA := h.workspace(a.Email, "A", 2, gb)
 	h.workspace(b.Email, "B", 1, gb)
 	pA, pB := h.project(a, "A1", nil), h.project(b, "B1", nil)
-	h.storeJoin(a.User, pA, crew.User, store.Editor)
-	h.storeJoin(b.User, pB, crew.User, store.Manager)
+	h.storeJoin(a.User, pA, crew.User, seesAllPlans)
+	h.storeJoin(b.User, pB, crew.User, asManager)
 	h.expect(200, "PATCH", "/projects/"+pB+"/members/"+crew.ID, J{"role": "owner"}, b.cookie)
 
 	t.Run("404 for anyone who owns no workspace, co-owners too", func(t *testing.T) {
@@ -601,7 +601,7 @@ func TestUploadPrecheck(t *testing.T) {
 	owner, viewer := h.newPerson(store.Member), h.newPerson(store.Member)
 	h.workspace(owner.Email, "Probe", 1, 100)
 	p := h.project(owner, "Depot", nil)
-	h.storeJoin(owner.User, p, viewer.User, store.Viewer)
+	h.storeJoin(owner.User, p, viewer.User, partOnly)
 	task := taskIn(h, owner, p, viewer.ID)
 
 	t.Run("a declared size reveals nothing", func(t *testing.T) {
@@ -692,7 +692,7 @@ func TestWorkspaceOwnership(t *testing.T) {
 	})
 
 	t.Run("a task can't move into another workspace's project", func(t *testing.T) {
-		h.storeJoin(other.User, pO, a.User, store.Manager)
+		h.storeJoin(other.User, pO, a.User, asManager)
 		r := h.request("PATCH", "/tasks/"+taskIn(h, a, pA), J{"projectId": pO, "version": 1}, a.cookie)
 		check(t, r.status == 400 || r.status == 409, "moved: %d", r.status)
 	})
@@ -725,15 +725,15 @@ func TestWorkspaceOwnership(t *testing.T) {
 		check(t, primary == a.ID, "primary owner unchanged: %s", primary)
 	})
 
-	t.Run("handing it to a viewer leaves the former owner out", func(t *testing.T) {
-		h.storeJoin(a.User, pA, crew.User, store.Viewer)
+	t.Run("handing it to a member leaves the former owner out", func(t *testing.T) {
+		h.storeJoin(a.User, pA, crew.User, partOnly)
 		h.expect(204, "POST", "/system/workspaces/"+wsA+"/owner", J{"user": crew.Email}, root)
 		h.expect(204, "POST", "/system/workspaces/"+wsA+"/owner", J{"user": crew.Email}, root) // again is a no-op
-		check(t, roleOf(h, pA, crew.ID, crew.cookie) == "owner", "viewer promoted")
+		check(t, roleOf(h, pA, crew.ID, crew.cookie) == "owner", "member promoted")
 		for _, path := range []string{"/admin/workspaces", "/admin/audit", "/admin/users"} {
 			h.expect(404, "GET", path, nil, a.cookie)
 		}
-		h.expect(409, "PATCH", "/projects/"+pA+"/members/"+crew.ID, J{"role": "viewer"}, a.cookie)
+		h.expect(409, "PATCH", "/projects/"+pA+"/members/"+crew.ID, J{"role": "member"}, a.cookie)
 		h.expect(409, "DELETE", "/projects/"+pA+"/members/"+crew.ID, nil, a.cookie)
 		h.expect(403, "POST", "/projects", J{"name": "X", "start": "2026-01-01", "end": "2026-12-31", "workspaceId": wsA}, a.cookie)
 		check(t, len(list(h.expect(200, "GET", "/contacts", nil, a.cookie).body, "contacts")) == 0, "former owner contacts")

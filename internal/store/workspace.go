@@ -18,7 +18,7 @@ type Project struct {
 	Version        int     `json:"version"`
 	CreatedAt      string  `json:"createdAt"`
 	UpdatedAt      string  `json:"updatedAt"`
-	Role           Role    `json:"role"`
+	Grant                  // the caller's role and switches
 	Permissions    []Perm  `json:"permissions"`
 	PrimaryOwnerID string  `json:"primaryOwnerId"`
 	ArchivedAt     *string `json:"archivedAt"`
@@ -29,30 +29,32 @@ type Project struct {
 	LeadInvite *InviteResult `json:"-"` // set when this change invited the lead; the API mails its link
 }
 
-// as sets the caller's role on p and what it lets them do, so the UI never
+// as sets the caller's grant on p and what it lets them do, so the UI never
 // reasons about role names.
-func (p *Project) as(role Role) { p.Role, p.Permissions = role, rolePerms[role] }
+func (p *Project) as(a access) { p.Grant, p.Permissions = a.Grant.effective(), a.perms() }
 
-// viewerProject is all a viewer sees of a project.
-type viewerProject struct {
-	ID          string  `json:"id"`
-	WorkspaceID string  `json:"workspaceId"`
-	Name        string  `json:"name"`
-	Role        Role    `json:"role"`
+// partProject is all a member who sees only their part sees of a project.
+type partProject struct {
+	ID          string `json:"id"`
+	WorkspaceID string `json:"workspaceId"`
+	Name        string `json:"name"`
+	Grant
 	Permissions []Perm  `json:"permissions"`
 	ArchivedAt  *string `json:"archivedAt"`
 }
 
 type Milestone struct {
-	ID         string  `json:"id"`
-	ProjectID  string  `json:"projectId"`
-	Name       string  `json:"name"`
-	Due        string  `json:"due"`
-	PlannedDue *string `json:"plannedDue"`
-	Status     string  `json:"status"`
-	Version    int     `json:"version"`
-	CreatedAt  string  `json:"createdAt"`
-	UpdatedAt  string  `json:"updatedAt"`
+	ID              string   `json:"id"`
+	ProjectID       string   `json:"projectId"`
+	Name            string   `json:"name"`
+	Due             string   `json:"due"`
+	PlannedDue      *string  `json:"plannedDue"`
+	Status          string   `json:"status"`
+	Version         int      `json:"version"`
+	CreatedAt       string   `json:"createdAt"`
+	UpdatedAt       string   `json:"updatedAt"`
+	AssigneeUserIDs []string `json:"assigneeUserIds"`
+	CanAddTasks     bool     `json:"canAddTasks"` // the caller may add tasks under it, and move theirs to it
 }
 
 type Task struct {
@@ -71,7 +73,8 @@ type Task struct {
 	UpdatedAt          string   `json:"updatedAt"`
 	AssigneeUserIDs    []string `json:"assigneeUserIds"`
 	PredecessorTaskIDs []string `json:"predecessorTaskIds"`
-	Blocked            bool     `json:"blocked"` // a predecessor isn't Done, even one the user can't see
+	Blocked            bool     `json:"blocked"`          // a predecessor isn't Done, even one the user can't see
+	Access             string   `json:"access,omitempty"` // edit, update or read: what the caller may do (Workspace only)
 }
 
 type Subtask struct {
@@ -86,6 +89,7 @@ type Subtask struct {
 	Version         int     `json:"version"`
 	CreatedAt       string  `json:"createdAt"`
 	UpdatedAt       string  `json:"updatedAt"`
+	Access          string  `json:"access,omitempty"` // as Task.Access
 }
 
 type Note struct {
@@ -113,7 +117,7 @@ type Attachment struct {
 
 type Membership struct {
 	ProjectID string `json:"projectId"`
-	Role      Role   `json:"role"`
+	Grant
 }
 
 type Workspace struct {
@@ -144,7 +148,7 @@ func scanProject(r scanner) (*Project, error) {
 }
 
 func scanMilestone(r scanner) (*Milestone, error) {
-	var m Milestone
+	m := Milestone{AssigneeUserIDs: []string{}}
 	return &m, r.Scan(&m.ID, &m.ProjectID, &m.Name, &m.Due, &m.PlannedDue, &m.Status, &m.Version, &m.CreatedAt, &m.UpdatedAt)
 }
 
@@ -178,23 +182,25 @@ func set(list []string) map[string]bool {
 
 // Workspace loads everything the user can see in a fixed number of queries.
 //
-// Everyone else sees the whole project. Viewers see every milestone, the
-// project name, and only the tasks assigned to them or that contain a
-// subtask they own. Of milestone files they see those on milestones holding
-// such a task. Archived projects are left out unless withArchived.
+// Owners, managers and members who see all see the whole project. Other
+// members see the project name, every milestone, and only their part
+// (mineTask, mineSubtask). Of milestone files they see those on milestones
+// that are theirs (mineMilestone). Each task and subtask carries the
+// caller's level on it. Archived projects are left out unless withArchived.
 func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool) (*Workspace, error) {
 	ws := &Workspace{}
 	err := s.db.Read(ctx, func(tx db.Tx) error {
-		roles := map[string]Role{}
+		grants := map[string]access{}
 		var err error
-		ws.Memberships, err = list(ctx, tx, func(r scanner) (m Membership, err error) { return m, r.Scan(&m.ProjectID, &m.Role) }, `SELECT p.id, pm.role FROM projects p`+memberOf("p.id", withArchived)+` ORDER BY pm.created_at, p.id`, userID)
+		ws.Memberships, err = list(ctx, tx, func(r scanner) (m Membership, err error) {
+			a, err := scanAccess(r, &m.ProjectID)
+			grants[m.ProjectID], m.Grant = a, a.Grant.effective()
+			return m, err
+		}, `SELECT p.id, `+accessCols+` FROM projects p`+memberOf("p.id", withArchived)+` ORDER BY pm.created_at, p.id`, userID)
 		if err != nil {
 			return err
 		}
-		for _, m := range ws.Memberships {
-			roles[m.ProjectID] = m.Role
-		}
-		isViewer := func(projectID string) bool { return !can(roles[projectID], PermTasks) }
+		seesAll := func(projectID string) bool { return grants[projectID].can(PermSeeAll) }
 
 		projects, err := list(ctx, tx, scanProject, `SELECT `+projectCols+` FROM projects p`+memberOf("p.id", withArchived)+` ORDER BY pm.created_at, p.id`, userID)
 		if err != nil {
@@ -205,60 +211,60 @@ func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool)
 		}
 		ws.Projects = make([]any, 0, len(projects))
 		for _, p := range projects {
-			p.as(roles[p.ID])
-			if isViewer(p.ID) {
-				ws.Projects = append(ws.Projects, viewerProject{ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, Role: p.Role, Permissions: p.Permissions, ArchivedAt: p.ArchivedAt})
-			} else {
+			p.as(grants[p.ID])
+			if seesAll(p.ID) {
 				ws.Projects = append(ws.Projects, p)
+			} else {
+				ws.Projects = append(ws.Projects, partProject{ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, Grant: p.Grant, Permissions: p.Permissions, ArchivedAt: p.ArchivedAt})
 			}
 		}
 
-		// Viewer visibility inputs.
-		direct, err := list(ctx, tx, scanString, `SELECT task_id FROM task_assignments WHERE user_id = ?`, userID)
+		// The user's part, in every project: task id → whether it is direct.
+		type partRow struct {
+			id     string
+			direct bool
+		}
+		part, err := list(ctx, tx, func(r scanner) (p partRow, err error) { return p, r.Scan(&p.id, &p.direct) },
+			`SELECT t.id, `+direct("t", "pm.user_id")+` FROM tasks t`+memberOf("t.project_id", withArchived)+` WHERE `+mineTask("t", "pm.user_id"), userID)
 		if err != nil {
 			return err
 		}
-		owned, err := list(ctx, tx, scanString, `SELECT DISTINCT task_id FROM subtasks WHERE owner_assignee_id = ?`, userID)
+		mine := map[string]bool{} // task id → whether it is direct
+		for _, p := range part {
+			mine[p.id] = p.direct
+		}
+		myMilestones, err := list(ctx, tx, scanString, `SELECT m.id FROM milestones m`+memberOf("m.project_id", withArchived)+` WHERE `+mineMilestone("m", "pm.user_id"), userID)
 		if err != nil {
 			return err
 		}
-		directSet, ownedSet := set(direct), set(owned)
+		myMilestoneSet := set(myMilestones)
 
 		allTasks, err := list(ctx, tx, scanTask, `SELECT `+taskCols+` FROM tasks t`+memberOf("t.project_id", withArchived)+` ORDER BY t.created_at, t.id`, userID)
 		if err != nil {
 			return err
 		}
 		tasks, status := map[string]*Task{}, map[string]string{}
-		visibleMilestones := map[string]bool{}
 		ws.Tasks = []*Task{}
 		for _, t := range allTasks {
 			status[t.ID] = t.Status
-			if isViewer(t.ProjectID) && !directSet[t.ID] && !ownedSet[t.ID] {
+			_, theirs := mine[t.ID]
+			if !theirs && !seesAll(t.ProjectID) {
 				continue
 			}
-			if isViewer(t.ProjectID) && directSet[t.ID] {
-				t.AssigneeUserIDs = []string{userID} // viewers never see who else is assigned
-			}
+			t.Access = grants[t.ProjectID].level(theirs, mine[t.ID])
 			tasks[t.ID] = t
-			visibleMilestones[t.MilestoneID] = true
 			ws.Tasks = append(ws.Tasks, t)
 		}
 
-		assignments, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.user_id FROM task_assignments a`+memberOf("a.project_id", withArchived)+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.user_id`, userID)
+		// Assignees. A member who doesn't see all sees only themselves.
+		shown := func(projectID, id string) bool { return seesAll(projectID) || id == userID }
+		taskAssignees, err := assigneesIn(ctx, tx, "task", userID, withArchived)
 		if err != nil {
 			return err
 		}
-		pending, err := list(ctx, tx, scanPair, `SELECT a.task_id, a.email FROM pending_task_assignments a`+memberOf("a.project_id", withArchived)+` AND pm.role IN (`+rolesWith(PermTasks)+`) ORDER BY a.created_at, a.email`, userID)
-		if err != nil {
-			return err
-		}
-		for _, p := range pending {
-			p[1] = pendingAssigneeID(p[1])
-			assignments = append(assignments, p)
-		}
-		for _, a := range assignments {
-			if t := tasks[a[0]]; t != nil {
-				t.AssigneeUserIDs = append(t.AssigneeUserIDs, a[1])
+		for _, a := range taskAssignees {
+			if t := tasks[a[1]]; t != nil && shown(a[0], a[2]) {
+				t.AssigneeUserIDs = append(t.AssigneeUserIDs, a[2])
 			}
 		}
 
@@ -272,8 +278,8 @@ func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool)
 				continue
 			}
 			t.Blocked = t.Blocked || status[d[1]] != "Done"
-			// Viewers only see edges to tasks they can also see.
-			if !isViewer(t.ProjectID) || tasks[d[1]] != nil {
+			// Members who don't see all only see edges to tasks they can also see.
+			if seesAll(t.ProjectID) || tasks[d[1]] != nil {
 				t.PredecessorTaskIDs = append(t.PredecessorTaskIDs, d[1])
 			}
 		}
@@ -282,7 +288,22 @@ func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool)
 		if err != nil {
 			return err
 		}
+		byID := map[string]*Milestone{}
+		for _, m := range milestones {
+			a := grants[m.ProjectID]
+			m.CanAddTasks = !a.archived && (a.can(PermTasks) || (a.can(PermPlan) && myMilestoneSet[m.ID]))
+			byID[m.ID] = m
+		}
 		ws.Milestones = milestones
+		milestoneAssignees, err := assigneesIn(ctx, tx, "milestone", userID, withArchived)
+		if err != nil {
+			return err
+		}
+		for _, a := range milestoneAssignees {
+			if m := byID[a[1]]; m != nil && shown(a[0], a[2]) {
+				m.AssigneeUserIDs = append(m.AssigneeUserIDs, a[2])
+			}
+		}
 
 		subtasks, err := list(ctx, tx, scanSubtask, `SELECT `+subtaskCols+` FROM subtasks s`+memberOf("s.project_id", withArchived)+` ORDER BY s.created_at, s.id`, userID)
 		if err != nil {
@@ -294,9 +315,11 @@ func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool)
 			if tasks[st.TaskID] == nil {
 				continue
 			}
-			if isViewer(st.ProjectID) && !directSet[st.TaskID] && or(st.OwnerAssigneeID, "") != userID {
+			theirs := mine[st.TaskID] || or(st.OwnerAssigneeID, "") == userID // mineSubtask, from the sets
+			if !theirs && !seesAll(st.ProjectID) {
 				continue
 			}
+			st.Access = grants[st.ProjectID].level(theirs, theirs)
 			visibleSubtasks[st.ID] = true
 			ws.Subtasks = append(ws.Subtasks, st)
 		}
@@ -318,11 +341,23 @@ func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool)
 		}
 		ws.Files = []*Attachment{}
 		for _, f := range files {
-			if (f.ParentType == "task" && tasks[f.ParentID] != nil) || (f.ParentType == "milestone" && (!isViewer(f.ProjectID) || visibleMilestones[f.ParentID])) {
+			if (f.ParentType == "task" && tasks[f.ParentID] != nil) || (f.ParentType == "milestone" && (seesAll(f.ProjectID) || myMilestoneSet[f.ParentID])) {
 				ws.Files = append(ws.Files, f)
 			}
 		}
 		return nil
 	})
 	return ws, err
+}
+
+// assigneesIn lists (project, task or milestone, assignee) for every
+// assignment of kind in the user's projects, pending ones by pending id.
+func assigneesIn(ctx context.Context, q querier, kind, userID string, withArchived bool) ([][3]string, error) {
+	scan := func(r scanner) (a [3]string, err error) { return a, r.Scan(&a[0], &a[1], &a[2]) }
+	rows, err := list(ctx, q, scan, `SELECT a.project_id, a.`+kind+`_id, a.user_id FROM `+kind+`_assignments a`+memberOf("a.project_id", withArchived)+` ORDER BY a.created_at, a.user_id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := list(ctx, q, scan, `SELECT a.project_id, a.`+kind+`_id, pi.assignee_id FROM pending_`+kind+`_assignments a`+pendingIDJoin+memberOf("a.project_id", withArchived)+` ORDER BY a.created_at, a.email`, userID)
+	return append(rows, pending...), err
 }

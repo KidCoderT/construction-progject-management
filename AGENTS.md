@@ -152,25 +152,83 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - A task, subtask or milestone delete names every file and note lost with
     it (`auditDelete`). `GET /tasks|subtasks|milestones/{id}/delete-preview`
     gives the confirm their counts (`{files, notes}`).
-- **Project roles** are membership rows: `owner`, `manager`, `editor` or
-  `viewer`.
-  - What each role may do lives only in `rolePerms` (`internal/store/store.go`).
-    Store methods call `requirePerm` for changes and `requireRole` for reads,
-    and SQL role lists come from `rolesWith`. Each project the API returns
-    carries the caller's `permissions` from `rolePerms`; the UI checks those
-    (`can(projectId, perm)`), never role names.
+- **Project roles** are membership rows: `owner`, `manager` or `member`
+  (`store.MemberRole`; `store.Member` is the platform role). A member has two
+  switches, `sees_all` and `plans`; they mean nothing for owners and managers.
+  A role with its switches is a `store.Grant` (`{role, seesAll, plans}` on the
+  wire).
+  - What each grant may do lives only in `rolePerms`, `switchPerms` and
+    `primaryPerms` (`internal/store/store.go`): owners and managers by role,
+    `seesAll` adds `PermSeeAll`, `plans` adds `PermPlan`, and the primary owner
+    adds `PermCoOwners`. Store methods call `requirePerm` (any of the perms)
+    for changes and `requireRole` for reads; SQL conditions come from
+    `holds(pm, perm)`. Each project the API returns carries the caller's
+    `role`, `seesAll`, `plans` (true for owners and managers) and
+    `permissions`; the UI checks permissions (`can(projectId, perm)`) and each
+    item's `access`, never role names.
   - Every store method re-checks membership.
   - Non-members get **404**; a member without the permission gets **403**.
   - `projects.primary_owner_id` is one of the owners: the workspace owner.
     Nobody can demote or remove the primary owner, and clients can't hand the
     title over; only a workspace owner change moves it. Only the primary owner
-    changes co-owners, and a co-owner may step down or leave (`memberChange`).
-  - Viewers see every milestone but only the tasks assigned to them or holding
-    a subtask they own.
-  - A viewer works on a task assigned to them or holding a subtask they own,
-    and on their subtasks: status, notes and files, in the app and in
-    Telegram (`requireWork`). Any other field is **403**.
+    makes, changes or removes co-owners, including by naming someone else lead;
+    a co-owner may step down or leave (`memberChange`). Only owners make or
+    change managers. Managers and owners add members and change their switches.
+  - Owners and managers do everything to tasks, subtasks and milestones,
+    including deletes and assigning people. Only owners archive.
+  - **Their part.** A member's part is defined once, as SQL fragments in
+    `store.go`: a task is theirs (`mineTask`) when it is assigned to them,
+    sits under a milestone assigned to them, or holds a subtask they own; a
+    subtask is theirs (`mineSubtask`) when they own it or its task is assigned
+    to them directly or through its milestone (owning one subtask doesn't open
+    its siblings); a milestone is theirs (`mineMilestone`) when it is assigned
+    to them or holds a task of theirs. Reads, `requireWork`, file downloads,
+    `/today` and `/done` all use them (`inPart`).
+  - A task is **directly** theirs (`direct`, `isDirect`) when it is assigned
+    to them or sits under a milestone assigned to them. A task they hold only
+    through a subtask they own is theirs to see and update (status, notes and
+    files), never to plan: even with `plans` on they can't edit its other
+    fields, add subtasks to it, touch its other subtasks or set its
+    dependencies (`access.level(theirs, direct)`).
+  - `sees_all` off: the member sees every milestone's name and dates and only
+    their part. On: they read the whole project, and the people list (no
+    emails, no invitations).
+  - A member works only on their part, whatever they see: changing a task
+    outside it is **403**. With `plans` off they change the status of their
+    tasks and subtasks and add notes and files (`requireWork`); any other field
+    is **403**. That includes every subtask under a task directly theirs,
+    whoever owns it, but not under a task held only through a subtask. With
+    `plans` on they also change any field of the tasks directly theirs except
+    assignees and milestone, set their dependencies, and add and edit
+    subtasks (the ones they add are theirs), and edit the subtasks they own.
+    They add a task only under a milestone of theirs, and it is assigned to
+    them. Only owners and managers move a task to another milestone.
+  - A member who sees only their part links a task only to tasks they see; any
+    other id is **400**, as an unknown one. Every response they get, mutations
+    included (`fullTask`), lists only the links they see, as `/workspace` does,
+    and their edits keep the links they can't see.
+  - Of milestone files, a member who sees only their part reads those on a
+    milestone of theirs (`mineMilestone`), so also one that only holds work
+    in their part; any other milestone's file is not listed and is **404**.
+  - A member never deletes tasks, subtasks or milestones, never creates,
+    edits or assigns milestones (or adds their files), never changes who is
+    assigned and never manages people.
+  - `GET /workspace` puts `access` (`edit`, `update` or `read`, from
+    `access.level`, the function the writes use) on every task and subtask,
+    and `canAddTasks` on every milestone. Archived projects are `read`.
   - Never use the free-text `owner`, `crew` or `lead` fields for access.
+- **Milestone assignment.** Owners and managers assign a milestone like a
+  task (`assigneeUserIds` on `POST /milestones` and `PATCH /milestones/{id}`,
+  pending ids included; `milestone_assignments` and
+  `pending_milestone_assignments`). Its assignees work on every task under it,
+  including later ones. A newly assigned person gets the same notice and email
+  as for a task. Removing a member drops their milestone assignments.
+- **Task history.** Every change of a task's status or due date writes a
+  `task_events` row (kind `status` or `due`, old, new, user, `via` `app`,
+  `telegram` or `assistant`) in the same transaction (`taskEvent`). Due
+  changes rolled up from subtasks count, as made by whoever changed the subtask. Creating a
+  task and the seed write none. Rows go with their task. Telegram's `/done`
+  sets `TaskPatch.Via`; nothing writes `assistant` yet.
 - **Archived projects** (`projects.archived_at`) are read-only. Owners archive
   and unarchive (`PermArchive`, `POST /projects/{id}/archive|unarchive`).
   - `requirePerm` answers every change with **409** "Project is archived";
@@ -193,12 +251,14 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - **Task dependencies.**
   - Self links, cycles and cross-project links are rejected.
   - "Blocked" is display-only. The server computes each task's `blocked` flag
-    (a predecessor isn't Done), so viewers see it even when the predecessor
-    is hidden from them.
+    (a predecessor isn't Done), so a member sees it even when the predecessor
+    is outside what they see.
 - **Invitations.** Managers and owners add people by email only; new users
   enter their own name when they sign up (`invitations.name` stays empty).
-  Only owners invite managers; nobody invites an owner. Everyone who can
-  assign work sees pending invitations' emails.
+  An invitation carries the grant (`{email, role, seesAll, plans}`, role
+  `member` or `manager`), applied on accepting. Managers invite members, only
+  owners invite managers; nobody invites an owner. Owners and managers, who
+  assign work, see pending invitations' emails.
   - Nobody joins a project without accepting. Inviting always creates an open
     invitation and answers **204** with no body, whether or not the email has
     an account, so it can't be used to look up accounts. Both cases get the
@@ -227,13 +287,23 @@ The browser only talks to the same-origin server under `/projects/api/`.
     above every page.
   - Accounts made from the command line or the System portal join nothing;
     their open invitations wait in that list.
-  - Work assigned while an invitation is pending uses `pending:` +
-    base64url(sha256(email)); accepting moves that project's pending work to
-    the person.
+  - Work assigned while an invitation is pending (tasks, milestones, subtask
+    ownership) uses the invitation's `assignee_id`: `pending:` + a random id,
+    so it says nothing about the email and differs between projects.
+    Reissuing an expired invitation keeps its id. Accepting moves that
+    project's pending work to the person.
   - Revoking or declining an invitation clears that pending work; an
     invitation that expires keeps it.
+  - Only the primary owner revokes an `owner` (lead) invitation
+    (`requireInviter`), by hand or by changing the lead: while one is open, a
+    co-owner's lead change is **403**.
+  - When someone's role in a project is lowered, or they are removed or
+    leave, every open, unexpired invitation they sent there is revoked as by
+    hand: audited, pending work dropped (`revokeInvitesBy`, from
+    `memberChange`).
 - **Project lead** is a person, chosen by email (`leadEmail`). Only owners
-  change it. Naming yourself makes you lead at once. Anyone else, with or
+  change it, and only the primary owner names someone other than themselves,
+  since the lead becomes a co-owner. Naming yourself makes you lead at once. Anyone else, with or
   without an account, gets an `owner` invitation (the only kind) and becomes
   lead and co-owner only by accepting it; until then `projects.lead` holds the
   email, then `lead_user_id` is set. Naming someone else needs a mailer (503
@@ -263,7 +333,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     write, after the type was accepted, holding the workspace row. A refused
     upload leaves no file. Everything else keeps working.
 - **Deleted notes and files** are soft-deleted (`deleted_at`,
-  `deleted_by_user_id`) and audited. Authors delete their own; `PermDelete`
+  `deleted_by_user_id`) and audited. Authors delete their own while they may
+  still work on its task or subtask (`requireWork`; otherwise the same 403 as
+  any write there); `PermDelete`
   deletes anyone's, lists them (`GET /projects/{id}/deleted`, the last
   `store.RestoreWindow`) and restores them (`POST /notes|files/{id}/restore`).
   - Every user-facing read adds `deleted_at IS NULL`; a deleted file's URL is
@@ -292,12 +364,15 @@ The browser only talks to the same-origin server under `/projects/api/`.
     `cmd/fieldline` wires to `api.Notices`; `telegram.Deliver` looks up the
     users' linked chats with `Store.TelegramChats`. The actor is never notified.
     A finished task, and a note or file added to a task or its subtasks, goes
-    to the project's owners and managers plus the task's assignees. Finishing a task's last open predecessor tells its assignees
-    it can start. `SendReminders` runs at start and every 15 minutes; from
+    to the project's owners and managers plus the task's assignees. A completed
+    milestone goes to everyone who sees the whole project. Finishing a task's last open predecessor tells its assignees
+    it can start; the notice names only that task, never the predecessor,
+    which they may not see. `SendReminders` runs at start and every 15 minutes; from
     08:00 in `time.Local` (`TZ`) it sends "due tomorrow" lists once a day,
     recording the day in `settings` first. `telegram.Client.Reply` answers
-    `/today` and `/done <task>`; `/done` goes through `Store.UpdateTask`, so
-    roles, the version check and notices apply as in the app. A captioned
+    `/today` (open tasks in the user's part) and `/done <task>`; `/done` goes
+    through `Store.UpdateTask` with `Via: "telegram"`, so roles, the version
+    check, notices and task history apply as in the app. A captioned
     photo is fetched with `Client.Download` and saved with `Store.SaveFile`;
     one `AddAttachment` call records it on the task the caption names, with
     the caption as a note, and sends one notice. Delivery is best effort; a blocked bot unlinks the chat.

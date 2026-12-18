@@ -233,7 +233,7 @@ func (s *Store) SetWorkspaceOwner(ctx context.Context, actor *User, workspace, o
 			return err
 		}
 		for _, p := range projects {
-			if err := joinProject(ctx, tx, p, u.Email, u.ID, Owner); err != nil {
+			if err := joinProject(ctx, tx, p, u.Email, u.ID, Grant{Role: Owner}); err != nil {
 				return err
 			}
 		}

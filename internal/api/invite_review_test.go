@@ -21,7 +21,7 @@ func TestInviteClosedLeadInvitationNeverMakesLead(t *testing.T) {
 			h := newHarness(t)
 			owner, manager, x := h.newClient(), h.newPerson(store.Member), h.newPerson(store.Member)
 			p := h.project(owner, "Lead "+how, J{"leadEmail": x.Email})
-			h.join(p, manager.Email, "manager", owner.cookie, manager.cookie)
+			h.join(p, manager.Email, asManager, owner.cookie, manager.cookie)
 			leadInv := str(find(h.expect(200, "GET", "/projects/"+p+"/members", nil, owner.cookie).body, "invitations", "email", x.Email), "id")
 			switch how {
 			case "declined":
@@ -32,7 +32,7 @@ func TestInviteClosedLeadInvitationNeverMakesLead(t *testing.T) {
 				h.sql(`UPDATE invitations SET expires_at = ? WHERE id = ?`, db.Time(time.Now().Add(-time.Second)), leadInv)
 			}
 			// A manager (who may not change the lead) invites x as a viewer.
-			h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": x.Email, "role": "viewer"}, manager.cookie)
+			h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": x.Email, "role": "member"}, manager.cookie)
 			h.acceptMine(x.cookie)
 			proj := find(h.expect(200, "GET", "/workspace", nil, owner.cookie).body, "projects", "id", p)
 			role := str(find(h.expect(200, "GET", "/workspace", nil, x.cookie).body, "projects", "id", p), "role")
@@ -52,7 +52,7 @@ func TestInviteDeclineAuditHasNoActor(t *testing.T) {
 	inviter, w := h.newClient(), h.newPerson(store.Member)
 	h.sql(`UPDATE users SET name = 'Secret Real Name' WHERE id = ?`, w.ID)
 	p := h.project(inviter, "Probe", nil)
-	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "viewer"}, inviter.cookie)
+	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "member"}, inviter.cookie)
 	id := str(list(h.expect(200, "GET", "/invitations/mine", nil, w.cookie).body, "invitations")[0], "id")
 	h.expect(204, "POST", "/invitations/"+id+"/decline", nil, w.cookie)
 
@@ -70,7 +70,7 @@ func TestInviteConcurrentAccept(t *testing.T) {
 	h := newHarness(t)
 	owner, w := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Race", nil)
-	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "viewer"}, owner.cookie)
+	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "member"}, owner.cookie)
 	id := str(list(h.expect(200, "GET", "/invitations/mine", nil, w.cookie).body, "invitations")[0], "id")
 	var wg sync.WaitGroup
 	codes := make([]int, 8)
@@ -95,8 +95,8 @@ func TestInviteEmailCaseAndSpaces(t *testing.T) {
 	h := newHarness(t)
 	owner, w := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Case", nil)
-	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": "  " + toUpper(w.Email) + " ", "role": "viewer"}, owner.cookie)
-	h.expect(409, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "viewer"}, owner.cookie)
+	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": "  " + toUpper(w.Email) + " ", "role": "member"}, owner.cookie)
+	h.expect(409, "POST", "/projects/"+p+"/invitations", J{"email": w.Email, "role": "member"}, owner.cookie)
 	mine := list(h.expect(200, "GET", "/invitations/mine", nil, w.cookie).body, "invitations")
 	check(t, len(mine) == 1, "mine: %v", mine)
 	h.acceptMine(w.cookie)

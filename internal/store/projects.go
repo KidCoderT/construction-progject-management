@@ -101,7 +101,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 		if p, err = getProject(ctx, tx, p.ID); err != nil {
 			return err
 		}
-		p.as(Owner)
+		p.as(access{Grant: Grant{Role: Owner}, primary: true})
 		p.LeadInvite = invite
 		return nil
 	})
@@ -163,8 +163,8 @@ func (s *Store) setLead(ctx context.Context, tx db.Tx, actorID string, p *Projec
 	return invite, notices, audit(ctx, tx, actorID, p.ID, "project.lead", "Made <%s> lead and owner of %s", email, projectName(ctx, tx, p.ID))
 }
 
-// UpdateProject edits the project's details. Changing the lead makes a
-// co-owner, so only owners may.
+// UpdateProject edits the project's details. Owners change the lead, and
+// naming anyone but themselves makes a co-owner, so only the primary owner may.
 func (s *Store) UpdateProject(ctx context.Context, userID, id string, in ProjectPatch) (*Project, error) {
 	if err := version(in.Version); err != nil {
 		return nil, err
@@ -179,7 +179,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 	var p *Project
 	var notices []Notice
 	err := s.db.Tx(ctx, func(tx db.Tx) error {
-		role, err := requirePerm(ctx, tx, id, userID, PermProject)
+		a, err := requirePerm(ctx, tx, id, userID, PermProject)
 		if err != nil {
 			return err
 		}
@@ -198,8 +198,25 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		}
 		var invite *InviteResult
 		if in.LeadEmail != nil && lead != current {
-			if !can(role, PermOwners) {
+			if !a.can(PermOwners) {
 				return fail(403, "Only owners can change the project lead")
+			}
+			var actorEmail string
+			if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = ?`, userID).Scan(&actorEmail); err != nil {
+				return err
+			}
+			if lead != "" && lead != actorEmail && !a.can(PermCoOwners) {
+				return fail(403, "Only the primary owner can name someone else lead, since the lead becomes a co-owner")
+			}
+			// setLead withdraws a pending lead's owner invitation, which only
+			// the primary owner may (requireInviter).
+			var pending bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM invitations WHERE project_id = ? AND role = 'owner' AND email <> ?
+				AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`, id, lead, db.Now()).Scan(&pending); err != nil {
+				return err
+			}
+			if pending && !a.can(PermCoOwners) {
+				return fail(403, "Only the primary owner can make or change co-owners")
 			}
 			if invite, notices, err = s.setLead(ctx, tx, userID, p, lead); err != nil {
 				return err
@@ -219,7 +236,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 		if p, err = getProject(ctx, tx, id); err != nil {
 			return err
 		}
-		p.as(role)
+		p.as(a)
 		p.LeadInvite = invite
 		return nil
 	})
@@ -305,23 +322,52 @@ func (s *Store) UnarchiveProject(ctx context.Context, userID, id string) error {
 // --- milestones -----------------------------------------------------------------
 
 type MilestoneInput struct {
-	ProjectID string `json:"projectId"`
-	Name      string `json:"name"`
-	Due       string `json:"due"`
-	Status    string `json:"status"`
+	ProjectID       string   `json:"projectId"`
+	Name            string   `json:"name"`
+	Due             string   `json:"due"`
+	Status          string   `json:"status"`
+	AssigneeUserIDs []string `json:"assigneeUserIds"`
 }
 
 type MilestonePatch struct {
-	ProjectID *string `json:"projectId"`
-	Name      *string `json:"name"`
-	Due       *string `json:"due"`
-	Status    *string `json:"status"`
-	Version   int     `json:"version"`
+	ProjectID       *string   `json:"projectId"`
+	Name            *string   `json:"name"`
+	Due             *string   `json:"due"`
+	Status          *string   `json:"status"`
+	AssigneeUserIDs *[]string `json:"assigneeUserIds"`
+	Version         int       `json:"version"`
 }
 
 func getMilestone(ctx context.Context, q querier, id string) (*Milestone, error) {
 	m, err := scanMilestone(q.QueryRowContext(ctx, `SELECT `+milestoneCols+` FROM milestones m WHERE m.id = ?`, id))
 	return m, notFoundIf(err, "Milestone not found")
+}
+
+// fullMilestone loads a milestone with its assignees.
+func fullMilestone(ctx context.Context, q querier, id string) (*Milestone, error) {
+	m, err := getMilestone(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	m.AssigneeUserIDs, err = assigneesOf(ctx, q, "milestone", id)
+	return m, err
+}
+
+// assignMilestone sets a milestone's assignees and returns the notice for
+// the newly assigned.
+func (s *Store) assignMilestone(ctx context.Context, tx db.Tx, userID, projectID, id string, requested []string) (Notice, error) {
+	a, err := resolveAssignees(ctx, tx, projectID, requested)
+	if err != nil {
+		return Notice{}, err
+	}
+	before, err := list(ctx, tx, scanString, `SELECT user_id FROM milestone_assignments WHERE milestone_id = ?`, id)
+	if err != nil {
+		return Notice{}, err
+	}
+	if err := setAssignees(ctx, tx, "milestone", projectID, id, a); err != nil {
+		return Notice{}, err
+	}
+	return s.assignedNotice(ctx, tx, userID, "milestone", id, before, a.userIDs)
 }
 
 func (s *Store) CreateMilestone(ctx context.Context, userID string, in MilestoneInput) (*Milestone, error) {
@@ -332,20 +378,31 @@ func (s *Store) CreateMilestone(ctx context.Context, userID string, in Milestone
 	if in.Status == "" {
 		in.Status = "Upcoming"
 	}
-	if err := errors.Join(date("Target date", in.Due), oneOf("Status", in.Status, milestoneStatuses...)); err != nil {
+	if err := errors.Join(date("Target date", in.Due), oneOf("Status", in.Status, milestoneStatuses...), ids("Assignees", in.AssigneeUserIDs)); err != nil {
 		return nil, err
 	}
-	now := db.Now()
-	m := &Milestone{ID: db.NewID(), ProjectID: in.ProjectID, Name: in.Name, Due: in.Due, PlannedDue: &in.Due,
-		Status: in.Status, Version: 1, CreatedAt: now, UpdatedAt: now}
-	return m, s.db.Tx(ctx, func(tx db.Tx) error {
+	var m *Milestone
+	var notice Notice
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := requirePerm(ctx, tx, in.ProjectID, userID, PermMilestones); err != nil {
 			return err
 		}
+		id, now := db.NewID(), db.Now()
 		_, err := tx.ExecContext(ctx, `INSERT INTO milestones (id, project_id, name, due, planned_due, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, m.ProjectID, m.Name, m.Due, m.Due, m.Status, now, now)
+			id, in.ProjectID, in.Name, in.Due, in.Due, in.Status, now, now)
+		if err != nil {
+			return err
+		}
+		if notice, err = s.assignMilestone(ctx, tx, userID, in.ProjectID, id, in.AssigneeUserIDs); err != nil {
+			return err
+		}
+		m, err = fullMilestone(ctx, tx, id)
 		return err
 	})
+	if err == nil {
+		s.emit([]Notice{notice})
+	}
+	return m, err
 }
 
 func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in MilestonePatch) (*Milestone, error) {
@@ -353,7 +410,8 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(version(in.Version), optDate("Target date", in.Due), optOneOf("Status", in.Status, milestoneStatuses...)); err != nil {
+	if err := errors.Join(version(in.Version), optDate("Target date", in.Due), optOneOf("Status", in.Status, milestoneStatuses...),
+		ids("Assignees", or(in.AssigneeUserIDs, nil))); err != nil {
 		return nil, err
 	}
 	var m *Milestone
@@ -382,8 +440,15 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 		if err != nil {
 			return err
 		}
+		if in.AssigneeUserIDs != nil {
+			n, err := s.assignMilestone(ctx, tx, userID, m.ProjectID, id, *in.AssigneeUserIDs)
+			if err != nil {
+				return err
+			}
+			notices = append(notices, n)
+		}
 		wasComplete := m.Status == "Complete"
-		if m, err = getMilestone(ctx, tx, id); err != nil {
+		if m, err = fullMilestone(ctx, tx, id); err != nil {
 			return err
 		}
 		if m.Status == "Complete" && !wasComplete {
@@ -440,15 +505,15 @@ type ProjectMember struct {
 	Username string  `json:"username"`
 	Name     string  `json:"name"`
 	Email    *string `json:"email,omitempty"` // only to those who manage members
-	Role     Role    `json:"role"`
+	Grant
 }
 
 type PendingInvite struct {
-	ID         string `json:"id"`
-	Email      string `json:"email"`
-	Role       Role   `json:"role"`
+	ID    string `json:"id"`
+	Email string `json:"email"`
+	Grant
 	ExpiresAt  string `json:"expiresAt"`
-	AssigneeID string `json:"assigneeId"` // lets editors assign work before signup
+	AssigneeID string `json:"assigneeId"` // lets owners and managers assign work before signup
 }
 
 type Members struct {
@@ -456,32 +521,34 @@ type Members struct {
 	Invitations []*PendingInvite `json:"invitations"`
 }
 
+// ListMembers lists the people in a project, for those who see all of it.
+// Emails go only to those who manage people, and open invitations only to
+// those who assign work.
 func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Members, error) {
-	out := &Members{}
+	out := &Members{Invitations: []*PendingInvite{}}
 	err := s.db.Read(ctx, func(tx db.Tx) error {
-		role, err := requireRole(ctx, tx, projectID, userID, PermTasks)
+		a, err := requireRole(ctx, tx, projectID, userID, PermSeeAll)
 		if err != nil {
 			return err
 		}
 		out.Members, err = list(ctx, tx, func(r scanner) (*ProjectMember, error) {
 			var m ProjectMember
 			var email string
-			err := r.Scan(&m.UserID, &m.Username, &m.Name, &email, &m.Role)
-			if can(role, PermMembers) {
+			err := r.Scan(&m.UserID, &m.Username, &m.Name, &email, &m.Role, &m.SeesAll, &m.Plans)
+			if a.can(PermMembers) {
 				m.Email = &email
 			}
+			m.Grant = m.Grant.effective()
 			return &m, err
-		}, `SELECT u.id, u.username, u.name, u.email, m.role FROM project_memberships m JOIN users u ON u.id = m.user_id
+		}, `SELECT u.id, u.username, u.name, u.email, m.role, m.sees_all, m.plans FROM project_memberships m JOIN users u ON u.id = m.user_id
 			WHERE m.project_id = ? ORDER BY m.role = ? DESC, m.created_at, u.username`, projectID, Owner)
-		if err != nil {
+		if err != nil || !a.can(PermTasks) {
 			return err
 		}
 		out.Invitations, err = list(ctx, tx, func(r scanner) (*PendingInvite, error) {
 			var p PendingInvite
-			err := r.Scan(&p.ID, &p.Email, &p.Role, &p.ExpiresAt)
-			p.AssigneeID = pendingAssigneeID(p.Email)
-			return &p, err
-		}, `SELECT id, email, role, expires_at FROM invitations
+			return &p, r.Scan(&p.ID, &p.Email, &p.Role, &p.SeesAll, &p.Plans, &p.ExpiresAt, &p.AssigneeID)
+		}, `SELECT id, email, role, sees_all, plans, expires_at, assignee_id FROM invitations
 			WHERE project_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at`, projectID, db.Now())
 		return err
 	})
@@ -489,63 +556,63 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 }
 
 // memberChange checks that userID may move memberID to role ("" removes
-// them), following "Owners" in docs/next-features-plan.md:
+// them):
 //   - nobody changes the primary owner;
 //   - a co-owner may step down or leave;
-//   - only the primary owner changes other co-owners;
-//   - only owners make or change managers and owners;
-//   - managers and owners change editors and viewers.
+//   - only the primary owner (PermCoOwners) makes, changes or removes co-owners;
+//   - only owners make or change managers;
+//   - managers and owners change members and their switches.
+//
+// When memberID's role goes down or they leave, the invitations they sent
+// there are revoked (revokeInvitesBy).
 func memberChange(ctx context.Context, tx db.Tx, userID, projectID, memberID string, role Role) error {
 	actor, err := requirePerm(ctx, tx, projectID, userID, PermMembers)
 	if err != nil {
 		return err
 	}
-	current, err := projectRole(ctx, tx, projectID, memberID)
+	current, err := projectAccess(ctx, tx, projectID, memberID)
 	if isNotFound(err) {
 		return fail(404, "ProjectMember not found")
 	}
 	if err != nil {
 		return err
 	}
-	primary, err := primaryOwner(ctx, tx, projectID)
-	if err != nil {
-		return err
-	}
+	runs := func(r Role) bool { return r == Owner || r == Manager }
 	switch {
-	case memberID == primary:
+	case current.primary:
 		return fail(409, "Nobody can change or remove the primary owner")
-	case memberID == userID && current == Owner:
-		return nil
-	case current == Owner && userID != primary:
-		return fail(403, "Only the primary owner can change co-owners")
-	case (can(current, PermMembers) || can(role, PermMembers)) && !can(actor, PermOwners):
+	case memberID == userID && current.Role == Owner:
+	case (current.Role == Owner || role == Owner) && !actor.can(PermCoOwners):
+		return fail(403, "Only the primary owner can make or change co-owners")
+	case (runs(current.Role) || runs(role)) && !actor.can(PermOwners):
 		return fail(403, "Only owners can make or change managers and owners")
+	}
+	rank := map[Role]int{"": 0, MemberRole: 1, Manager: 2, Owner: 3}
+	if rank[role] < rank[current.Role] {
+		return revokeInvitesBy(ctx, tx, userID, projectID, memberID)
 	}
 	return nil
 }
 
-func primaryOwner(ctx context.Context, q querier, projectID string) (string, error) {
-	var id string
-	err := q.QueryRowContext(ctx, `SELECT coalesce(primary_owner_id, '') FROM projects WHERE id = ?`, projectID).Scan(&id)
-	return id, notFoundIf(err, "Project not found")
-}
-
-func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID string, role Role) (*Membership, error) {
-	if err := oneOf("Role", string(role), string(Owner), string(Manager), string(Editor), string(Viewer)); err != nil {
+// SetMemberRole changes a member's role and, for a member, their switches.
+func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID string, g Grant) (*Membership, error) {
+	if err := g.check(Owner, Manager, MemberRole); err != nil {
 		return nil, err
 	}
-	return &Membership{ProjectID: projectID, Role: role}, s.db.Tx(ctx, func(tx db.Tx) error {
-		if err := memberChange(ctx, tx, userID, projectID, memberID, role); err != nil {
+	return &Membership{ProjectID: projectID, Grant: g.effective()}, s.db.Tx(ctx, func(tx db.Tx) error {
+		if err := memberChange(ctx, tx, userID, projectID, memberID, g.Role); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ? WHERE project_id = ? AND user_id = ?`, role, projectID, memberID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE project_memberships SET role = ?, sees_all = ?, plans = ? WHERE project_id = ? AND user_id = ?`,
+			g.Role, g.SeesAll, g.Plans, projectID, memberID); err != nil {
 			return err
 		}
-		return audit(ctx, tx, userID, projectID, "member.role", "Made %s %s on %s", describe(ctx, tx, memberID), role, projectName(ctx, tx, projectID))
+		return audit(ctx, tx, userID, projectID, "member.role", "Made %s %s on %s", describe(ctx, tx, memberID), g, projectName(ctx, tx, projectID))
 	})
 }
 
-// RemoveMember also drops the member's task assignments and subtask ownership.
+// RemoveMember also drops the member's task and milestone assignments and
+// subtask ownership.
 func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID string) error {
 	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if err := memberChange(ctx, tx, userID, projectID, memberID, ""); err != nil {
@@ -557,6 +624,7 @@ func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID st
 		for _, q := range []string{
 			`DELETE FROM project_memberships WHERE project_id = ? AND user_id = ?`,
 			`DELETE FROM task_assignments WHERE project_id = ? AND user_id = ?`,
+			`DELETE FROM milestone_assignments WHERE project_id = ? AND user_id = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, projectID, memberID); err != nil {
 				return err

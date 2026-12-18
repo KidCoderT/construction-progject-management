@@ -254,13 +254,11 @@ func (s *server) setMemberRole(w http.ResponseWriter, r *http.Request, u *store.
 	if err != nil {
 		return err
 	}
-	in, err := decode[struct {
-		Role store.Role `json:"role"`
-	}](w, r)
+	in, err := decode[store.Grant](w, r)
 	if err != nil {
 		return err
 	}
-	m, err := s.Store.SetMemberRole(r.Context(), u.ID, projectID, memberID, in.Role)
+	m, err := s.Store.SetMemberRole(r.Context(), u.ID, projectID, memberID, in)
 	if err != nil {
 		return err
 	}

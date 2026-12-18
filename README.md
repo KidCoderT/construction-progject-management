@@ -38,31 +38,36 @@ Data access is online only.
   account out everywhere else. It needs email set up (see below); without it,
   a superadmin resets the password from the System page.
 - **Project roles.** Each person can have a different role in each project:
-  - Owners manage the project, its people, and its milestones.
-  - Editors can view and change every task.
-  - Viewers see only the tasks assigned to them, and the milestones that
-    contain those tasks. They cannot edit.
-- **Assigning invited people.** Owners and editors can assign tasks and
-  subtasks to a pending invitee. The invitee sees that work as soon as they
-  sign up.
+  - Owners manage everything. The workspace owner is the primary owner, and
+    only they make or remove co-owners.
+  - Managers run tasks, milestones, people and project details, and delete.
+  - Members work on their own part: tasks assigned to them, every task under
+    a milestone assigned to them, and tasks holding a subtask they own. Two
+    switches per member: "Sees the whole project" (otherwise they see every
+    milestone but only their part) and "Can plan their own work" (otherwise
+    they change only status, notes and photos of their part).
+- **Assigning invited people.** Owners and managers can assign tasks,
+  milestones and subtasks to a pending invitee. The invitee sees that work as
+  soon as they sign up.
 - **Deadlines.** Tasks can have subtasks, each with its own name, owner,
   deadline, and status.
   - A task's deadline is the latest subtask deadline, and a milestone's
     deadline is the latest task deadline.
   - When the last child is removed, the date entered by hand comes back.
-  - Owners and editors add or edit subtasks; only owners delete them.
+  - Owners and managers add, edit and delete subtasks; a member who plans
+    adds and edits them on their own tasks.
 - **Labels.** The free-text owner/crew label is only a label. It never grants
   access.
 - **Notes.** Tasks and subtasks carry timestamped notes, which are
-  append-only. Anyone who can see the item sees its notes. Owners and editors
-  add and delete them.
+  append-only. Anyone who can see the item sees its notes. Owners and managers
+  add them anywhere, members on their own part; authors delete their own.
 - **Files.** Tasks and milestones can store images and PDFs.
   - The files themselves live in `FILES_DIR`; the database only indexes them.
   - The server checks a file's real type from its contents, not the name it
     was uploaded with.
   - SVGs always download.
-  - Viewers see files only for items they can see. Only owners and editors
-    upload or delete.
+  - Members see files only for items they can see, and upload only to their
+    own tasks. Owners and managers upload anywhere.
 - **Predecessors ("blocked by").** A task can list predecessor tasks from the
   same project. The task shows "Blocked by" chips and a *Blocked* badge, but
   you can still mark it Done. The server rejects a task that lists itself, a
@@ -140,8 +145,8 @@ public URL or webhook needed):
   assigned to them can start because its last predecessor is done. Never for
   their own changes. Every morning from 08:00 (in `TZ`) each linked user also
   gets a list of their open tasks due tomorrow. In the chat, `/today` lists
-  their open tasks and `/done <task name>` marks one done (owners and editors
-  only; part of the name is enough when it is unique). A photo whose caption
+  their open tasks and `/done <task name>` marks one done (owners and managers
+  any task, members their own; part of the name is enough when it is unique). A photo whose caption
   starts with a task's name is attached to that task, and the caption is
   added as a note. `/stop` in Telegram or **Disconnect** in the app unlinks.
 - *Ops bot* (`TELEGRAM_OPS_TOKEN`). Every error the server logs is sent to the

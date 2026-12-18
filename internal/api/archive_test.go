@@ -22,11 +22,11 @@ func TestArchive(t *testing.T) {
 	trashedFile := f.upload("/tasks/"+f.task, owner)
 	h.expect(204, "DELETE", "/notes/"+trashedNote, nil, owner.cookie)
 	h.expect(204, "DELETE", "/files/"+trashedFile, nil, owner.cookie)
-	_, invitation := h.invite(p, "open@example.test", "viewer", owner.cookie)
+	_, invitation := h.invite(p, "open@example.test", partOnly, owner.cookie)
 	// An invitee to this project and another one.
-	token, _ := h.invite(p, "late@example.test", "editor", owner.cookie)
+	token, _ := h.invite(p, "late@example.test", seesAllPlans, owner.cookie)
 	other := str(h.expect(201, "POST", "/projects", J{"name": "Other", "start": "2026-01-01", "end": "2026-12-31"}, owner.cookie).body, "id")
-	otherToken, _ := h.invite(other, "late@example.test", "editor", owner.cookie)
+	otherToken, _ := h.invite(other, "late@example.test", seesAllPlans, owner.cookie)
 	// The viewer's chat is linked, and their task is due tomorrow.
 	code, err := h.store.NewTelegramCode(ctx, viewer.ID)
 	if err == nil {
@@ -56,9 +56,9 @@ func TestArchive(t *testing.T) {
 		}{
 			{"POST", "/projects/" + p + "/archive", nil, owner},
 			{"PATCH", "/projects/" + p, J{"version": 1, "name": "Renamed"}, owner},
-			{"POST", "/projects/" + p + "/invitations", J{"email": "new@example.test", "role": "editor"}, owner},
+			{"POST", "/projects/" + p + "/invitations", J{"email": "new@example.test", "role": "member", "seesAll": true, "plans": true}, owner},
 			{"DELETE", "/projects/" + p + "/invitations/" + invitation, nil, owner},
-			{"PATCH", "/projects/" + p + "/members/" + editor.ID, J{"role": "viewer"}, owner},
+			{"PATCH", "/projects/" + p + "/members/" + editor.ID, J{"role": "member"}, owner},
 			{"DELETE", "/projects/" + p + "/members/" + editor.ID, nil, owner},
 			{"POST", "/milestones", J{"projectId": p, "name": "New", "due": "2026-06-01"}, owner},
 			{"PATCH", "/milestones/" + f.milestone, J{"version": 1, "name": "Renamed"}, owner},

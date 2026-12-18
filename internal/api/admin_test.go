@@ -126,13 +126,13 @@ func TestAdminScope(t *testing.T) {
 	project := func(name, cookie string) string {
 		return str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-12-31"}, cookie).body, "id")
 	}
-	add := func(p, email, role, cookie string) {
-		h.join(p, email, role, cookie, h.signIn(email))
+	add := func(p, email string, g store.Grant, cookie string) {
+		h.join(p, email, g, cookie, h.signIn(email))
 	}
 	annP, bobP := project("Ann's", ann), project("Bob's", bob)
-	add(annP, "crew@example.test", "editor", ann)
-	add(annP, "root@example.test", "viewer", ann)
-	add(bobP, "crew@example.test", "viewer", bob)
+	add(annP, "crew@example.test", seesAllPlans, ann)
+	add(annP, "root@example.test", partOnly, ann)
+	add(bobP, "crew@example.test", partOnly, bob)
 
 	usernames := func(cookie string) []string {
 		var out []string
@@ -161,7 +161,7 @@ func TestAdminScope(t *testing.T) {
 		check(t, slices.Equal(usernames(bob), []string{"bob", "crew"}), "bob sees %v", usernames(bob))
 		check(t, len(usernames(root)) == 4, "root sees everyone: %v", usernames(root))
 		crew := find(h.expect(200, "GET", "/admin/users", nil, ann).body, "users", "username", "crew")
-		check(t, len(list(crew, "projects")) == 1 && str(list(crew, "projects")[0], "id") == annP && str(list(crew, "projects")[0], "role") == "editor",
+		check(t, len(list(crew, "projects")) == 1 && str(list(crew, "projects")[0], "id") == annP && str(list(crew, "projects")[0], "role") == "member",
 			"ann sees only crew's role in her project: %v", crew)
 		crew = find(h.expect(200, "GET", "/admin/users", nil, root).body, "users", "username", "crew")
 		check(t, len(list(crew, "projects")) == 2, "root sees all of crew's projects: %v", crew)
@@ -177,7 +177,7 @@ func TestAdminScope(t *testing.T) {
 	})
 
 	t.Run("a co-owner of a project in someone else's workspace doesn't see it", func(t *testing.T) {
-		add(annP, "bob@example.test", "manager", ann)
+		add(annP, "bob@example.test", asManager, ann)
 		check(t, len(audit(bob, "?project="+annP)) == 0, "a manager isn't an owner")
 		bobID := str(find(h.expect(200, "GET", "/admin/users", nil, root).body, "users", "username", "bob"), "id")
 		h.expect(200, "PATCH", "/projects/"+annP+"/members/"+bobID, J{"role": "owner"}, ann)

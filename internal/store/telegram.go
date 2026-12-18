@@ -89,7 +89,7 @@ func taskContext(ctx context.Context, q querier, taskID string) (task, project, 
 // taskFollowers are the project's owners and managers plus the task's
 // assignees, except the actor.
 func taskFollowers(ctx context.Context, q querier, actorID, projectID, taskID string) ([]string, error) {
-	return userIDs(ctx, q, `SELECT user_id FROM project_memberships WHERE project_id = ? AND role IN (`+rolesWith(PermMembers)+`) AND user_id <> ?
+	return userIDs(ctx, q, `SELECT user_id FROM project_memberships pm WHERE project_id = ? AND `+holds("pm", PermMembers)+` AND user_id <> ?
 		UNION SELECT user_id FROM task_assignments WHERE task_id = ? AND user_id <> ?`, projectID, actorID, taskID, actorID)
 }
 
@@ -139,40 +139,49 @@ func (s *Store) unblockedNotices(ctx context.Context, q querier, actorID, doneID
 	if err != nil {
 		return nil, err
 	}
-	done, project, _ := taskContext(ctx, q, doneID)
+	_, project, _ := taskContext(ctx, q, doneID)
 	var notices []Notice
 	for _, t := range next {
 		ids, err := userIDs(ctx, q, `SELECT user_id FROM task_assignments WHERE task_id = ? AND user_id <> ?`, t[0], actorID)
 		if err != nil {
 			return nil, err
 		}
-		notices = append(notices, Notice{UserIDs: ids, Text: fmt.Sprintf("🔓 %s is done, so %s can start\n%s\n%s/projects/", done, t[1], project, s.origin)})
+		// Never name the finished task: an assignee may not be allowed to see it.
+		notices = append(notices, Notice{UserIDs: ids, Text: fmt.Sprintf("🔓 %s can start: everything before it is done\n%s\n%s/projects/", t[1], project, s.origin)})
 	}
 	return notices, nil
 }
 
-// assignedNotice tells newly assigned people, except the actor, by Telegram
-// and email. Pending people aren't in after: their invitation covers them.
-func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, taskID string, before, after []string) (Notice, error) {
+// assignedNotice tells the people newly assigned to a task or milestone
+// (kind), except the actor, by Telegram and email. Pending people aren't in
+// after: their invitation covers them.
+func (s *Store) assignedNotice(ctx context.Context, q querier, actorID, kind, id string, before, after []string) (Notice, error) {
 	var added []string
-	for _, id := range after {
-		if id != actorID && !slices.Contains(before, id) {
-			added = append(added, id)
+	for _, user := range after {
+		if user != actorID && !slices.Contains(before, user) {
+			added = append(added, user)
 		}
 	}
 	if len(added) == 0 {
 		return Notice{}, nil
 	}
-	task, project, milestone := taskContext(ctx, q, taskID)
+	var what, where string
+	if kind == "task" {
+		task, project, milestone := taskContext(ctx, q, id)
+		what, where = task, project+" · "+milestone
+	} else {
+		q.QueryRowContext(ctx, `SELECT m.name, p.name FROM milestones m JOIN projects p ON p.id = m.project_id WHERE m.id = ?`, id).Scan(&what, &where)
+		what = "the milestone " + what
+	}
 	actor := displayName(ctx, q, actorID)
-	return Notice{UserIDs: added, Email: true, Subject: fmt.Sprintf("%s assigned you to %s", actor, task),
-		Text: fmt.Sprintf("📋 %s assigned you to %s\n%s · %s\n%s/projects/", actor, task, project, milestone, s.origin)}, nil
+	return Notice{UserIDs: added, Email: true, Subject: fmt.Sprintf("%s assigned you to %s", actor, what),
+		Text: fmt.Sprintf("📋 %s assigned you to %s\n%s\n%s/projects/", actor, what, where, s.origin)}, nil
 }
 
-// milestoneDoneNotice goes to owners and editors except the actor.
+// milestoneDoneNotice goes to everyone who sees the whole project, except the actor.
 func (s *Store) milestoneDoneNotice(ctx context.Context, q querier, actorID string, m *Milestone) (Notice, error) {
-	ids, err := userIDs(ctx, q, `SELECT user_id FROM project_memberships
-		WHERE project_id = ? AND user_id <> ? AND role IN (`+rolesWith(PermTasks)+`)`, m.ProjectID, actorID)
+	ids, err := userIDs(ctx, q, `SELECT user_id FROM project_memberships pm
+		WHERE project_id = ? AND user_id <> ? AND `+holds("pm", PermSeeAll), m.ProjectID, actorID)
 	var project string
 	q.QueryRowContext(ctx, `SELECT name FROM projects WHERE id = ?`, m.ProjectID).Scan(&project)
 	return Notice{UserIDs: ids, Text: fmt.Sprintf("🏁 Milestone complete: %s\n%s\nMarked by %s\n%s/projects/",
@@ -221,10 +230,10 @@ func (s *Store) ChatUser(ctx context.Context, chatID int64) (*User, error) {
 	return u, notFoundIf(err, "This chat isn't connected to Fieldline. Send /start for how to connect.")
 }
 
-// OpenTasks lists the user's assigned tasks that aren't Done, soonest first.
+// OpenTasks lists the tasks in the user's part that aren't Done, soonest first.
 func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error) {
-	return list(ctx, s.db, scanTaskRef, taskRefFrom+` JOIN task_assignments a ON a.task_id = t.id AND a.user_id = ?
-		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
+	return list(ctx, s.db, scanTaskRef, taskRefFrom+memberOf("t.project_id", false)+`
+		WHERE t.status <> 'Done' AND `+mineTask("t", "pm.user_id")+` ORDER BY t.due, t.name`, userID)
 }
 
 // MatchTasks finds the open tasks the user may work on that text names, ignoring
@@ -234,9 +243,8 @@ func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error)
 // LIKE escaping and Unicode case out of SQL. Move it into SQL if that list
 // gets large.
 func (s *Store) MatchTasks(ctx context.Context, userID, text string) ([]TaskRef, error) {
-	open, err := list(ctx, s.db, scanTaskRef, taskRefFrom+memberOf("t.project_id", false)+` WHERE t.status <> 'Done' AND (pm.role IN (`+rolesWith(PermTasks)+`)
-		OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = pm.user_id)
-		OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = pm.user_id)) ORDER BY t.due, t.name`, userID)
+	open, err := list(ctx, s.db, scanTaskRef, taskRefFrom+memberOf("t.project_id", false)+` WHERE t.status <> 'Done'
+		AND (`+holds("pm", PermTasks)+` OR `+mineTask("t", "pm.user_id")+`) ORDER BY t.due, t.name`, userID)
 	if err != nil {
 		return nil, err
 	}

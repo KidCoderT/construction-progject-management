@@ -11,8 +11,9 @@ import (
 	"fieldline/internal/store"
 )
 
-// fixture is a project with an editor and a viewer, and a task
-// assigned to the viewer.
+// fixture is a project with two members, one who sees all and plans
+// (editor) and one who sees only their part (viewer), and a task assigned
+// to the viewer.
 type fixture struct {
 	h                        *harness
 	owner, editor, viewer    person
@@ -25,9 +26,9 @@ func newFixture(t *testing.T) *fixture {
 	f.project = str(h.expect(201, "POST", "/projects", J{"name": "Trash", "start": "2026-01-01", "end": "2026-12-31"}, f.owner.cookie).body, "id")
 	for _, w := range []struct {
 		person
-		role store.Role
-	}{{f.editor, store.Editor}, {f.viewer, store.Viewer}} {
-		h.storeJoin(f.owner.User, f.project, w.User, w.role)
+		grant store.Grant
+	}{{f.editor, seesAllPlans}, {f.viewer, partOnly}} {
+		h.storeJoin(f.owner.User, f.project, w.User, w.grant)
 	}
 	f.milestone = str(h.expect(201, "POST", "/milestones", J{"projectId": f.project, "name": "Frame", "due": "2026-06-01"}, f.owner.cookie).body, "id")
 	f.task = f.newTask()

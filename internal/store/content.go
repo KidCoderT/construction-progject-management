@@ -89,7 +89,7 @@ func (s *Store) setDeleted(ctx context.Context, userID, kind, id string, del boo
 			return notFoundIf(err, k.missing)
 		}
 		if del {
-			err = requireAuthorOr(ctx, tx, projectID, userID, author)
+			err = requireAuthorOr(ctx, tx, projectID, userID, author, parentType, parentID)
 		} else {
 			_, err = requirePerm(ctx, tx, projectID, userID, PermDelete)
 		}
@@ -262,46 +262,41 @@ func parentName(ctx context.Context, q querier, parentType, parentID string) str
 	return fmt.Sprintf("%s %q", parentType, name)
 }
 
-var parents = map[string]struct{ table, task, missing string }{
-	"task":      {"tasks", "id", "Task not found"},
-	"subtask":   {"subtasks", "task_id", "Subtask not found"},
-	"milestone": {"milestones", "''", "Milestone not found"},
+var parents = map[string]struct{ table, missing string }{
+	"task":      {"tasks", "Task not found"},
+	"subtask":   {"subtasks", "Subtask not found"},
+	"milestone": {"milestones", "Milestone not found"},
 }
 
-// requireWork checks that the user may change the status of a task or
-// subtask, and add notes and files to it or to a milestone. It returns the
-// project and the user's role. Besides everyone with PermTasks, a viewer
-// may work on a task assigned to them or holding a subtask they own, and on
-// a subtask they own or whose task is assigned to them: what they can see.
-func requireWork(ctx context.Context, q querier, userID, parentType, parentID string) (string, Role, error) {
+// requireWork checks that the user may work on a task or subtask: change
+// its status and add notes and files. Owners and managers work on anything,
+// including milestones' files; members only on their part (inPart), however
+// much of the project they see. It returns the project and the user's access.
+func requireWork(ctx context.Context, q querier, userID, parentType, parentID string) (string, access, error) {
 	p, ok := parents[parentType]
 	if !ok {
-		return "", "", invalid("Unknown parent type")
+		return "", access{}, invalid("Unknown parent type")
 	}
-	var projectID, taskID string
-	err := q.QueryRowContext(ctx, `SELECT project_id, `+p.task+` FROM `+p.table+` WHERE id = ?`, parentID).Scan(&projectID, &taskID)
+	var projectID string
+	err := q.QueryRowContext(ctx, `SELECT project_id FROM `+p.table+` WHERE id = ?`, parentID).Scan(&projectID)
 	if err != nil {
-		return "", "", notFoundIf(err, p.missing)
+		return "", access{}, notFoundIf(err, p.missing)
 	}
-	role, err := projectRole(ctx, q, projectID, userID)
+	a, err := projectAccess(ctx, q, projectID, userID)
 	if err == nil {
 		err = requireActive(ctx, q, projectID)
 	}
-	if err != nil || can(role, PermTasks) {
-		return projectID, role, err
+	if err != nil || a.can(PermTasks) {
+		return projectID, a, err
 	}
-	subtaskID := ""
-	if parentType == "subtask" {
-		subtaskID = parentID
+	theirs := false
+	if parentType != "milestone" {
+		theirs, err = inPart(ctx, q, userID, parentType, parentID)
 	}
-	var mine bool
-	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM task_assignments WHERE task_id = ? AND user_id = ?)
-		OR EXISTS (SELECT 1 FROM subtasks WHERE task_id = ? AND owner_assignee_id = ? AND (? = '' OR id = ?))`,
-		taskID, userID, taskID, userID, subtaskID, subtaskID).Scan(&mine)
-	if err == nil && !mine {
+	if err == nil && !theirs {
 		err = errForbidden
 	}
-	return projectID, role, err
+	return projectID, a, err
 }
 
 // --- attachments ------------------------------------------------------------------
@@ -443,9 +438,9 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment,
 	return err
 }
 
-// Attachment returns a file the user may read. Viewers only reach files on
-// tasks they can see, or on milestones that hold such a task. Everything
-// else is "not found".
+// Attachment returns a file the user may read. Members who don't see all
+// reach only files on tasks in their part, or on milestones that are theirs.
+// Everything else is "not found".
 func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment, error) {
 	var a *Attachment
 	err := s.db.Read(ctx, func(tx db.Tx) error {
@@ -454,20 +449,12 @@ func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment,
 		if err != nil {
 			return notFoundIf(err, "File not found")
 		}
-		role, err := projectRole(ctx, tx, a.ProjectID, userID)
-		if err != nil || can(role, PermTasks) {
+		grant, err := projectAccess(ctx, tx, a.ProjectID, userID)
+		if err != nil || grant.can(PermSeeAll) {
 			return err
 		}
-		taskFilter := `t.id = ?`
-		if a.ParentType == "milestone" {
-			taskFilter = `t.milestone_id = ?`
-		}
-		var visible int
-		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM tasks t WHERE t.project_id = ? AND `+taskFilter+` AND (
-			EXISTS (SELECT 1 FROM task_assignments ta WHERE ta.task_id = t.id AND ta.user_id = ?)
-			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = ?))`,
-			a.ProjectID, a.ParentID, userID, userID).Scan(&visible)
-		if err == nil && visible == 0 {
+		visible, err := inPart(ctx, tx, userID, a.ParentType, a.ParentID)
+		if err == nil && !visible {
 			return fail(404, "File not found")
 		}
 		return err
@@ -485,15 +472,20 @@ func (s *Store) RestoreAttachment(ctx context.Context, userID, id string) error 
 	return s.setDeleted(ctx, userID, "file", id, false)
 }
 
-func requireAuthorOr(ctx context.Context, q querier, projectID, userID, authorID string) error {
-	role, err := projectRole(ctx, q, projectID, userID)
-	if err == nil && authorID != userID && !can(role, PermDelete) {
+// requireAuthorOr lets PermDelete delete any note or file, and its author
+// delete their own only while they may still work on its parent (requireWork).
+func requireAuthorOr(ctx context.Context, q querier, projectID, userID, authorID, parentType, parentID string) error {
+	a, err := projectAccess(ctx, q, projectID, userID)
+	switch {
+	case err != nil:
+		return err
+	case a.can(PermDelete):
+		return requireActive(ctx, q, projectID)
+	case authorID != userID:
 		return errForbidden
 	}
-	if err != nil {
-		return err
-	}
-	return requireActive(ctx, q, projectID)
+	_, _, err = requireWork(ctx, q, userID, parentType, parentID)
+	return err
 }
 
 // deleteAttachmentsOf deletes a parent's attachment rows and returns their

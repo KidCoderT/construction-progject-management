@@ -40,7 +40,7 @@ func TestInviteLinkTakeover(t *testing.T) {
 	invB := str(find(h.expect(200, "GET", "/projects/"+pB+"/members", nil, clientB.cookie).body, "invitations", "email", target), "id")
 
 	pA := h.project(clientA, "A: Decoy", nil)
-	r := h.expect(204, "POST", "/projects/"+pA+"/invitations", J{"email": target, "role": "viewer"}, clientA.cookie)
+	r := h.expect(204, "POST", "/projects/"+pA+"/invitations", J{"email": target, "role": "member"}, clientA.cookie)
 	check(t, r.body == "", "the inviter gets no body, so no link: %v", r.body)
 	members := h.expect(200, "GET", "/projects/"+pA+"/members", nil, clientA.cookie).body
 	check(t, str(find(members, "invitations", "email", target), "id") != "", "A sees his pending invitation: %v", members)
@@ -75,7 +75,7 @@ func TestInviteAccountProbe(t *testing.T) {
 	h := newHarness(t)
 	clientA, clientB, worker := h.newClient(), h.newClient(), h.newPerson(store.Member)
 	pB := h.project(clientB, "B: Tower", nil)
-	h.join(pB, worker.Email, "editor", clientB.cookie, worker.cookie)
+	h.join(pB, worker.Email, seesAllPlans, clientB.cookie, worker.cookie)
 	h.expect(200, "GET", "/workspace", nil, worker.cookie)
 
 	pA := h.project(clientA, "A: Probe", nil)
@@ -83,7 +83,7 @@ func TestInviteAccountProbe(t *testing.T) {
 		<-h.domains
 	}
 	invite := func(email string) resp {
-		return h.request("POST", "/projects/"+pA+"/invitations", J{"email": email, "role": "viewer"}, clientA.cookie)
+		return h.request("POST", "/projects/"+pA+"/invitations", J{"email": email, "role": "member"}, clientA.cookie)
 	}
 	hit, miss := invite(worker.Email), invite("nobody@firm.test")
 	strip := func(r resp) http.Header { hd := r.header.Clone(); hd.Del("Date"); return hd }
@@ -125,10 +125,10 @@ func TestInviteExistingAccount(t *testing.T) {
 	for len(h.notices) > 0 {
 		<-h.notices
 	}
-	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": worker.Email, "role": "editor"}, owner.cookie)
+	h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": worker.Email, "role": "member", "seesAll": true, "plans": true}, owner.cookie)
 	n := <-h.notices
 	check(t, slices.Equal(n.UserIDs, []string{worker.ID}) && n.Email, "notice to %v", n.UserIDs)
-	for _, want := range []string{owner.Name, "Depot", "editor"} {
+	for _, want := range []string{owner.Name, "Depot", "member"} {
 		check(t, strings.Contains(n.Text, want), "notice lacks %q: %q", want, n.Text)
 	}
 	h.mailTo(worker.Email, "invited you")
@@ -142,7 +142,8 @@ func TestInviteExistingAccount(t *testing.T) {
 	ws := h.expect(200, "GET", "/workspace", nil, worker.cookie).body
 	check(t, slices.Equal(strs(find(ws, "tasks", "id", task), "assigneeUserIds"), []string{worker.ID}), "task moved: %v", find(ws, "tasks", "id", task))
 	check(t, str(find(ws, "subtasks", "id", sub), "ownerAssigneeId") == worker.ID, "subtask moved: %v", find(ws, "subtasks", "id", sub))
-	check(t, str(find(ws, "projects", "id", p), "role") == "editor", "role: %v", find(ws, "projects", "id", p))
+	project := find(ws, "projects", "id", p)
+	check(t, str(project, "role") == "member" && field(project, "seesAll") == true && field(project, "plans") == true, "role: %v", project)
 	check(t, len(h.audits(`action = 'invite.accept' AND project_id = '`+p+`'`)) == 1, "accept audited: %v", h.audits(`action LIKE 'invite.%'`))
 }
 
@@ -152,14 +153,14 @@ func TestAcceptDeclineInvitation(t *testing.T) {
 	owner, worker, other := h.newClient(), h.newPerson(store.Member), h.newPerson(store.Member)
 	p := h.project(owner, "Depot", nil)
 	m := str(h.expect(201, "POST", "/milestones", J{"projectId": p, "name": "Frame", "due": "2026-06-01"}, owner.cookie).body, "id")
-	invite := func(email, role string) (id, pendingID string) {
-		h.expect(204, "POST", "/projects/"+p+"/invitations", J{"email": email, "role": role}, owner.cookie)
+	invite := func(email string, g store.Grant) (id, pendingID string) {
+		h.expect(204, "POST", "/projects/"+p+"/invitations", inviteBody(email, g), owner.cookie)
 		inv := find(h.expect(200, "GET", "/projects/"+p+"/members", nil, owner.cookie).body, "invitations", "email", email)
 		return str(inv, "id"), str(inv, "assigneeId")
 	}
 
 	t.Run("someone else's invitation is 404", func(t *testing.T) {
-		id, _ := invite(worker.Email, "viewer")
+		id, _ := invite(worker.Email, partOnly)
 		check(t, len(list(h.expect(200, "GET", "/invitations/mine", nil, other.cookie).body, "invitations")) == 0, "other sees worker's invitation")
 		h.expect(404, "POST", "/invitations/"+id+"/accept", nil, other.cookie)
 		h.expect(404, "POST", "/invitations/"+id+"/decline", nil, other.cookie)
@@ -177,7 +178,7 @@ func TestAcceptDeclineInvitation(t *testing.T) {
 		h.expect(404, "POST", "/invitations/"+revoked+"/accept", nil, worker.cookie)
 		h.expect(404, "POST", "/invitations/"+revoked+"/decline", nil, worker.cookie)
 
-		id, _ := invite(worker.Email, "viewer")
+		id, _ := invite(worker.Email, partOnly)
 		h.sql(`UPDATE invitations SET expires_at = ? WHERE id = ?`, db.Time(time.Now().Add(-time.Second)), id)
 		check(t, len(list(h.expect(200, "GET", "/invitations/mine", nil, worker.cookie).body, "invitations")) == 0, "expired one listed")
 		h.expect(404, "POST", "/invitations/"+id+"/accept", nil, worker.cookie)
@@ -185,7 +186,7 @@ func TestAcceptDeclineInvitation(t *testing.T) {
 	})
 
 	t.Run("declining closes it and clears its pending work", func(t *testing.T) {
-		id, pendingID := invite(worker.Email, "editor")
+		id, pendingID := invite(worker.Email, seesAllPlans)
 		task := str(h.expect(201, "POST", "/tasks", J{"projectId": p, "milestoneId": m, "name": "Walls", "due": "2026-05-01", "assigneeUserIds": []string{pendingID}}, owner.cookie).body, "id")
 		sub := h.expect(201, "POST", "/subtasks", J{"taskId": task, "name": "Studs", "due": "2026-05-01", "ownerAssigneeId": pendingID}, owner.cookie).body
 		h.expect(204, "POST", "/invitations/"+id+"/decline", nil, worker.cookie)
@@ -199,7 +200,7 @@ func TestAcceptDeclineInvitation(t *testing.T) {
 		check(t, field(got, "ownerAssigneeId") == nil && num(got, "version") == num(sub, "version")+1, "pending subtask owner kept: %v", got)
 		check(t, len(h.audits(`action = 'invite.decline' AND project_id = '`+p+`'`)) == 1, "decline audited: %v", h.audits(`action LIKE 'invite.%'`))
 		// Declined, they can be invited again.
-		invite(worker.Email, "editor")
+		invite(worker.Email, seesAllPlans)
 		h.acceptMine(worker.cookie)
 		check(t, slices.Equal(idsOf(h.expect(200, "GET", "/workspace", nil, worker.cookie).body, "projects"), []string{p}), "accepted the new one")
 	})
@@ -211,7 +212,7 @@ func TestInviteLinkForExistingAccount(t *testing.T) {
 	h := newHarness(t)
 	owner, root := h.newClient(), h.newPerson(store.Superadmin)
 	p := h.project(owner, "Depot", nil)
-	token, id := h.invite(p, "late@example.test", "editor", owner.cookie)
+	token, id := h.invite(p, "late@example.test", seesAllPlans, owner.cookie)
 	// A superadmin creates the account meanwhile; that joins nothing either.
 	h.expect(201, "POST", "/system/users", J{"email": "late@example.test", "username": "late", "name": "Late", "password": password, "platformRole": "member"}, root.cookie)
 	late := h.signIn("late")
@@ -238,7 +239,7 @@ func TestInviteWithoutMailer(t *testing.T) {
 	owner, worker := h.newClient(), h.newPerson(store.Member)
 	p := h.project(owner, "Depot", nil)
 	for _, email := range []string{"new@example.test", worker.Email} {
-		r := h.expect(503, "POST", "/projects/"+p+"/invitations", J{"email": email, "role": "editor"}, owner.cookie)
+		r := h.expect(503, "POST", "/projects/"+p+"/invitations", J{"email": email, "role": "member", "seesAll": true, "plans": true}, owner.cookie)
 		check(t, strings.Contains(str(r.body, "message"), "email"), "message: %v", r.body)
 	}
 	h.expect(503, "POST", "/projects", J{"name": "Led", "start": "2026-01-01", "end": "2026-12-31", "leadEmail": "lead@example.test"}, owner.cookie)

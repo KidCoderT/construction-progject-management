@@ -110,7 +110,7 @@ func (c *Client) done(ctx context.Context, chatID int64, name string) string {
 		return reply
 	}
 	status := "Done"
-	if _, err := c.Store.UpdateTask(ctx, u.ID, t.ID, store.TaskPatch{Status: &status, Version: t.Version}); err != nil {
+	if _, err := c.Store.UpdateTask(ctx, u.ID, t.ID, store.TaskPatch{Status: &status, Version: t.Version, Via: "telegram"}); err != nil {
 		return failed(err)
 	}
 	return "✅ " + t.Name + " is done"

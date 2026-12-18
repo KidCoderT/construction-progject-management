@@ -89,6 +89,16 @@ func (c testConn) QueryRow(query string, args ...any) *sql.Row {
 // it when the test ends.
 func testDatabase(t *testing.T) *db.DB {
 	t.Helper()
+	d := emptyDatabase(t)
+	if _, err := d.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// emptyDatabase is testDatabase without the migrations.
+func emptyDatabase(t *testing.T) *db.DB {
+	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		base = "postgres://postgres@127.0.0.1:5432/fieldline_test?sslmode=disable"
@@ -120,9 +130,6 @@ func testDatabase(t *testing.T) *db.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
-	if _, err := d.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
 	return d
 }
 
@@ -265,11 +272,16 @@ func (h *harness) mailTo(to, contains string) mail.Message {
 	}
 }
 
+// inviteBody is the request that invites email with grant g.
+func inviteBody(email string, g store.Grant) J {
+	return J{"email": email, "role": g.Role, "seesAll": g.SeesAll, "plans": g.Plans}
+}
+
 // invite invites an email that has no account. It returns the sign-up token
 // from the email the server sent and the invitation id from the people list.
-func (h *harness) invite(projectID, email, role, cookie string) (token, id string) {
+func (h *harness) invite(projectID, email string, g store.Grant, cookie string) (token, id string) {
 	h.t.Helper()
-	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": role}, cookie)
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", inviteBody(email, g), cookie)
 	return h.inviteToken(email), str(find(h.expect(200, "GET", "/projects/"+projectID+"/members", nil, cookie).body, "invitations", "email", email), "id")
 }
 
@@ -286,9 +298,9 @@ func (h *harness) inviteToken(email string) string {
 
 // join invites an existing account and accepts the invitation as them. The
 // invitation's email and notices are read, so tests start from a quiet state.
-func (h *harness) join(projectID, email, role, inviterCookie, cookie string) {
+func (h *harness) join(projectID, email string, g store.Grant, inviterCookie, cookie string) {
 	h.t.Helper()
-	h.expect(204, "POST", "/projects/"+projectID+"/invitations", J{"email": email, "role": role}, inviterCookie)
+	h.expect(204, "POST", "/projects/"+projectID+"/invitations", inviteBody(email, g), inviterCookie)
 	h.mailTo(email, "invited you")
 	h.acceptMine(cookie)
 	for len(h.notices) > 0 {
@@ -304,12 +316,20 @@ func (h *harness) acceptMine(cookie string) {
 	}
 }
 
+// The grants tests use most: a member who sees the whole project and plans
+// their part, one who sees and updates only their part, and a manager.
+var (
+	seesAllPlans = store.Grant{Role: store.MemberRole, SeesAll: true, Plans: true}
+	partOnly     = store.Grant{Role: store.MemberRole}
+	asManager    = store.Grant{Role: store.Manager}
+)
+
 // storeJoin adds w to a project through the store: an invitation from
 // inviter, accepted by w.
-func (h *harness) storeJoin(inviter *store.User, projectID string, w *store.User, role store.Role) {
+func (h *harness) storeJoin(inviter *store.User, projectID string, w *store.User, g store.Grant) {
 	h.t.Helper()
 	ctx := context.Background()
-	res, err := h.store.Invite(ctx, inviter, projectID, store.InviteInput{Email: w.Email, Role: role})
+	res, err := h.store.Invite(ctx, inviter, projectID, store.InviteInput{Email: w.Email, Grant: g})
 	if err == nil {
 		err = h.store.AcceptMyInvitation(ctx, w, res.ID)
 	}
@@ -439,27 +459,27 @@ func TestAPI(t *testing.T) {
 	milestoneB := str(h.expect(201, "POST", "/milestones", milestoneInput(pB, "Other site"), ownerCookie).body, "id")
 
 	t.Run("emailed invitations create accounts and cannot be reused", func(t *testing.T) {
-		h.expect(400, "POST", "/projects/"+pA+"/invitations", J{"email": "editor@example.test", "name": "Ed Itor", "role": "editor"}, ownerCookie)
-		token, _ := h.invite(pA, "editor@example.test", "editor", ownerCookie)
+		h.expect(400, "POST", "/projects/"+pA+"/invitations", J{"email": "editor@example.test", "name": "Ed Itor", "role": "manager"}, ownerCookie)
+		token, _ := h.invite(pA, "editor@example.test", asManager, ownerCookie)
 		info := h.expect(200, "GET", "/invitations/"+token, nil, "").body
 		check(t, str(info, "projectName") == "Alpha" && str(info, "email") == "editor@example.test", "info: %v", info)
-		accepted := h.accept(token, "Ed Itor", "editor1")
+		accepted := h.accept(token, "Ed Itor", "manager1")
 		check(t, accepted.status == 200 && strings.Contains(accepted.cookie, "fl_session="), "accept signs in: %v", accepted)
-		check(t, h.accept(token, "Ed Itor", "editor1b").status == 404, "token reuse must fail")
+		check(t, h.accept(token, "Ed Itor", "manager1b").status == 404, "token reuse must fail")
 
-		token, _ = h.invite(pA, "viewer@example.test", "viewer", ownerCookie)
+		token, _ = h.invite(pA, "viewer@example.test", partOnly, ownerCookie)
 		check(t, h.accept(token, "Vi Ewer", "outsider").status == 409, "taken username must fail")
 		check(t, h.accept(token, "Vi Ewer", "x").status == 400, "short username must fail")
 		check(t, h.request("POST", "/invitations/accept", J{"token": token, "name": "V", "username": "viewer1", "password": "short"}, "").status == 400, "short password")
 		h.expect(200, "POST", "/invitations/accept", J{"token": token, "name": "Vi Ewer", "username": "viewer1", "password": password}, "")
 	})
 
-	editorCookie := h.signIn("editor1")
+	managerCookie := h.signIn("manager1")
 	viewerCookie := h.signIn("viewer1")
 	members := h.expect(200, "GET", "/projects/"+pA+"/members", nil, ownerCookie).body
-	editor, viewer := find(members, "members", "username", "editor1"), find(members, "members", "username", "viewer1")
-	check(t, editor != nil && viewer != nil, "members: %v", members)
-	editorID, viewerID := str(editor, "userId"), str(viewer, "userId")
+	manager, viewer := find(members, "members", "username", "manager1"), find(members, "members", "username", "viewer1")
+	check(t, manager != nil && viewer != nil, "members: %v", members)
+	managerID, viewerID := str(manager, "userId"), str(viewer, "userId")
 
 	taskInput := func(projectID, milestoneID, name string, assignees ...string) J {
 		if assignees == nil {
@@ -469,7 +489,7 @@ func TestAPI(t *testing.T) {
 			"status": "Not started", "priority": "Normal", "assigneeUserIds": assignees}
 	}
 	assigned := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneA, "Assigned task", viewerID), ownerCookie).body
-	hidden := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneHidden, "Hidden task", editorID), ownerCookie).body
+	hidden := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneHidden, "Hidden task", managerID), ownerCookie).body
 	h.expect(201, "POST", "/tasks", taskInput(pB, milestoneB, "Other project task"), ownerCookie)
 	assignedID, hiddenID := str(assigned, "id"), str(hidden, "id")
 
@@ -486,23 +506,35 @@ func TestAPI(t *testing.T) {
 		h.expect(403, "GET", "/projects/"+pA+"/members", nil, viewerCookie)
 	})
 
-	t.Run("editor can edit tasks but cannot manage ownership or other projects", func(t *testing.T) {
-		ws := h.expect(200, "GET", "/workspace", nil, editorCookie).body
+	// A member who sees all and plans: what an editor was, less other people's work.
+	crew := h.newPerson(store.Member)
+	h.storeJoin(owner, pA, crew.User, seesAllPlans)
+	t.Run("a member who sees all reads every task but cannot change others' work, ownership or other projects", func(t *testing.T) {
+		ws := h.expect(200, "GET", "/workspace", nil, crew.cookie).body
 		check(t, sameSet(idsOf(ws, "tasks"), []string{assignedID, hiddenID}), "tasks")
 		check(t, sameSet(idsOf(ws, "milestones"), []string{milestoneA, milestoneHidden}), "milestones")
 		check(t, slices.Equal(idsOf(ws, "projects"), []string{pA}), "projects")
-		h.expect(400, "POST", "/tasks", taskInput(pA, milestoneB, "Wrong milestone"), editorCookie)
-		h.expect(400, "POST", "/tasks", taskInput(pA, milestoneA, "Wrong assignee", outsider.ID), editorCookie)
-		h.expect(404, "POST", "/tasks", taskInput(pB, milestoneB, "Other site"), editorCookie)
-		h.expect(403, "DELETE", "/tasks/"+hiddenID, nil, editorCookie)
-		h.expect(403, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "editor"}, editorCookie)
-		h.expect(403, "POST", "/milestones", milestoneInput(pA, "Disallowed"), editorCookie)
-		h.expect(403, "POST", "/projects/"+pA+"/invitations", J{"email": "x@example.test", "role": "viewer"}, editorCookie)
+		h.expect(400, "POST", "/tasks", taskInput(pA, milestoneB, "Wrong milestone"), crew.cookie)
+		h.expect(403, "POST", "/tasks", taskInput(pA, milestoneA, "Not their milestone"), crew.cookie)
+		h.expect(404, "POST", "/tasks", taskInput(pB, milestoneB, "Other site"), crew.cookie)
+		h.expect(403, "PATCH", "/tasks/"+assignedID, J{"version": num(assigned, "version"), "name": "Not theirs"}, crew.cookie)
+		h.expect(403, "DELETE", "/tasks/"+hiddenID, nil, crew.cookie)
+		h.expect(403, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "member", "seesAll": true, "plans": true}, crew.cookie)
+		h.expect(403, "POST", "/milestones", milestoneInput(pA, "Disallowed"), crew.cookie)
+		h.expect(403, "POST", "/projects/"+pA+"/invitations", J{"email": "x@example.test", "role": "member"}, crew.cookie)
+	})
+
+	t.Run("a manager edits every task but cannot manage owners or other projects", func(t *testing.T) {
+		h.expect(400, "POST", "/tasks", taskInput(pA, milestoneB, "Wrong milestone"), managerCookie)
+		h.expect(400, "POST", "/tasks", taskInput(pA, milestoneA, "Wrong assignee", outsider.ID), managerCookie)
+		h.expect(404, "POST", "/tasks", taskInput(pB, milestoneB, "Other site"), managerCookie)
+		h.expect(403, "PATCH", "/projects/"+pA+"/members/"+crew.ID, J{"role": "manager"}, managerCookie)
+		h.expect(403, "POST", "/projects/"+pA+"/invitations", J{"email": "x@example.test", "role": "manager"}, managerCookie)
 	})
 
 	t.Run("task updates use version checks and milestone remains in project", func(t *testing.T) {
 		v := num(assigned, "version")
-		updated := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": v, "name": "Updated task", "milestoneId": milestoneHidden}, editorCookie).body
+		updated := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": v, "name": "Updated task", "milestoneId": milestoneHidden}, managerCookie).body
 		check(t, str(updated, "milestoneId") == milestoneHidden && num(updated, "version") == v+1, "updated: %v", updated)
 		h.expect(409, "PATCH", "/tasks/"+assignedID, J{"version": v, "name": "Stale update"}, ownerCookie)
 		h.expect(400, "PATCH", "/tasks/"+assignedID, J{"version": num(updated, "version"), "milestoneId": milestoneB}, ownerCookie)
@@ -510,9 +542,9 @@ func TestAPI(t *testing.T) {
 
 	t.Run("subtasks inherit task visibility, roll up deadlines and enforce roles", func(t *testing.T) {
 		visible := h.expect(201, "POST", "/subtasks", J{"taskId": assignedID, "name": "Pour concrete", "due": "2026-07-10",
-			"ownerAssigneeId": viewerID, "crewLabel": "Concrete crew", "status": "Not started"}, editorCookie).body
+			"ownerAssigneeId": viewerID, "crewLabel": "Concrete crew", "status": "Not started"}, managerCookie).body
 		check(t, str(visible, "crewLabel") == "Concrete crew", "crew label")
-		privateChild := h.expect(201, "POST", "/subtasks", J{"taskId": hiddenID, "name": "Inspect another area", "due": "2026-06-10", "ownerAssigneeId": editorID}, ownerCookie).body
+		privateChild := h.expect(201, "POST", "/subtasks", J{"taskId": hiddenID, "name": "Inspect another area", "due": "2026-06-10", "ownerAssigneeId": managerID}, ownerCookie).body
 		ws := h.expect(200, "GET", "/workspace", nil, ownerCookie).body
 		check(t, str(find(ws, "tasks", "id", assignedID), "due") == "2026-07-10", "task due follows subtask")
 		check(t, str(find(ws, "milestones", "id", milestoneHidden), "due") == "2026-07-10", "milestone due follows task")
@@ -524,7 +556,7 @@ func TestAPI(t *testing.T) {
 
 		parent := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneA, "Subtask-owned parent"), ownerCookie).body
 		ownedOnly := h.expect(201, "POST", "/subtasks", J{"taskId": str(parent, "id"), "name": "Viewer step", "due": "2026-08-01", "ownerAssigneeId": viewerID}, ownerCookie).body
-		sibling := h.expect(201, "POST", "/subtasks", J{"taskId": str(parent, "id"), "name": "Editor step", "due": "2026-09-01", "ownerAssigneeId": editorID}, ownerCookie).body
+		sibling := h.expect(201, "POST", "/subtasks", J{"taskId": str(parent, "id"), "name": "Editor step", "due": "2026-09-01", "ownerAssigneeId": managerID}, ownerCookie).body
 		vws = h.expect(200, "GET", "/workspace", nil, viewerCookie).body
 		check(t, find(vws, "tasks", "id", str(parent, "id")) != nil, "subtask owner sees the parent task")
 		check(t, len(strs(find(vws, "tasks", "id", str(parent, "id")), "assigneeUserIds")) == 0, "not listed as assignee of the parent")
@@ -532,19 +564,19 @@ func TestAPI(t *testing.T) {
 		check(t, find(vws, "subtasks", "id", str(sibling, "id")) == nil, "sibling hidden")
 		h.expect(204, "DELETE", "/tasks/"+str(parent, "id"), nil, ownerCookie)
 
-		ews := h.expect(200, "GET", "/workspace", nil, editorCookie).body
+		ews := h.expect(200, "GET", "/workspace", nil, managerCookie).body
 		check(t, sameSet(idsOf(ews, "subtasks"), []string{str(visible, "id"), str(privateChild, "id")}), "editor subtasks")
 		h.expect(403, "POST", "/subtasks", J{"taskId": assignedID, "name": "Not allowed", "due": "2026-07-01", "ownerAssigneeId": viewerID}, viewerCookie)
 		h.expect(404, "POST", "/subtasks", J{"taskId": assignedID, "name": "Other project", "due": "2026-07-01", "ownerAssigneeId": outsider.ID}, outsiderCookie)
-		h.expect(400, "POST", "/subtasks", J{"taskId": assignedID, "name": "Wrong owner", "due": "2026-07-01", "ownerAssigneeId": outsider.ID}, editorCookie)
+		h.expect(400, "POST", "/subtasks", J{"taskId": assignedID, "name": "Wrong owner", "due": "2026-07-01", "ownerAssigneeId": outsider.ID}, managerCookie)
 		h.expect(403, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "name": "Renamed by a viewer", "status": "Done"}, viewerCookie)
-		updated := h.expect(200, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "name": "Pour foundation concrete", "due": "2026-04-01", "status": "Done"}, editorCookie).body
+		updated := h.expect(200, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "name": "Pour foundation concrete", "due": "2026-04-01", "status": "Done"}, managerCookie).body
 		check(t, num(updated, "version") == num(visible, "version")+1, "subtask version")
 		ws = h.expect(200, "GET", "/workspace", nil, ownerCookie).body
 		check(t, str(find(ws, "tasks", "id", assignedID), "due") == "2026-04-01", "task due moved earlier")
 		check(t, str(find(ws, "milestones", "id", milestoneHidden), "due") == "2026-06-10", "milestone due from latest task")
 		h.expect(409, "PATCH", "/subtasks/"+str(visible, "id"), J{"version": num(visible, "version"), "status": "Blocked"}, ownerCookie)
-		h.expect(403, "DELETE", "/subtasks/"+str(visible, "id"), nil, editorCookie)
+		h.expect(403, "DELETE", "/subtasks/"+str(visible, "id"), nil, crew.cookie)
 		h.expect(204, "DELETE", "/subtasks/"+str(visible, "id"), nil, ownerCookie)
 		vws = h.expect(200, "GET", "/workspace", nil, viewerCookie).body
 		check(t, len(list(vws, "subtasks")) == 0, "viewer subtasks gone")
@@ -559,9 +591,9 @@ func TestAPI(t *testing.T) {
 	t.Run("marking a task done records a completion date and reopening clears it", func(t *testing.T) {
 		current := find(h.expect(200, "GET", "/workspace", nil, ownerCookie).body, "tasks", "id", assignedID)
 		check(t, field(current, "completedAt") == nil, "not completed yet")
-		done := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(current, "version"), "status": "Done"}, editorCookie).body
+		done := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(current, "version"), "status": "Done"}, managerCookie).body
 		check(t, str(done, "completedAt") != "", "completedAt set")
-		again := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(done, "version"), "status": "Done"}, editorCookie).body
+		again := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(done, "version"), "status": "Done"}, managerCookie).body
 		check(t, str(again, "completedAt") == str(done, "completedAt"), "re-saving keeps the stamp")
 		reopened := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(again, "version"), "status": "Not started"}, ownerCookie).body
 		check(t, field(reopened, "completedAt") == nil, "reopening clears it")
@@ -569,7 +601,7 @@ func TestAPI(t *testing.T) {
 
 	t.Run("task predecessors are stored, validated, and scoped per viewer", func(t *testing.T) {
 		ws := h.expect(200, "GET", "/workspace", nil, ownerCookie).body
-		set := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(find(ws, "tasks", "id", assignedID), "version"), "predecessorTaskIds": []string{hiddenID}}, editorCookie).body
+		set := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(find(ws, "tasks", "id", assignedID), "version"), "predecessorTaskIds": []string{hiddenID}}, managerCookie).body
 		check(t, slices.Equal(strs(set, "predecessorTaskIds"), []string{hiddenID}), "set")
 		ws = h.expect(200, "GET", "/workspace", nil, ownerCookie).body
 		check(t, slices.Equal(strs(find(ws, "tasks", "id", assignedID), "predecessorTaskIds"), []string{hiddenID}), "owner sees edge")
@@ -584,29 +616,29 @@ func TestAPI(t *testing.T) {
 				otherProjectTask = str(task, "id")
 			}
 		}
-		h.expect(400, "PATCH", "/tasks/"+assignedID, J{"version": num(set, "version"), "predecessorTaskIds": []string{otherProjectTask}}, editorCookie)
-		cleared := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(set, "version"), "predecessorTaskIds": []string{}}, editorCookie).body
+		h.expect(400, "PATCH", "/tasks/"+assignedID, J{"version": num(set, "version"), "predecessorTaskIds": []string{otherProjectTask}}, managerCookie)
+		cleared := h.expect(200, "PATCH", "/tasks/"+assignedID, J{"version": num(set, "version"), "predecessorTaskIds": []string{}}, managerCookie).body
 		check(t, len(strs(cleared, "predecessorTaskIds")) == 0, "cleared")
 	})
 
 	t.Run("notes and files respect roles and round-trip data", func(t *testing.T) {
-		note := h.expect(201, "POST", "/tasks/"+assignedID+"/notes", J{"body": "Ordered extra rebar"}, editorCookie).body
-		check(t, str(note, "parentType") == "task" && str(note, "parentId") == assignedID && str(note, "body") == "Ordered extra rebar" && str(note, "authorUsername") == "editor1", "note: %v", note)
+		note := h.expect(201, "POST", "/tasks/"+assignedID+"/notes", J{"body": "Ordered extra rebar"}, managerCookie).body
+		check(t, str(note, "parentType") == "task" && str(note, "parentId") == assignedID && str(note, "body") == "Ordered extra rebar" && str(note, "authorUsername") == "manager1", "note: %v", note)
 		h.expect(201, "POST", "/tasks/"+assignedID+"/notes", J{"body": "Checked on site"}, viewerCookie)
 		h.expect(403, "POST", "/tasks/"+hiddenID+"/notes", J{"body": "not their task"}, viewerCookie)
 		h.expect(404, "POST", "/tasks/"+assignedID+"/notes", J{"body": "other project"}, outsiderCookie)
-		h.expect(400, "POST", "/tasks/"+assignedID+"/notes", J{"body": "   "}, editorCookie)
+		h.expect(400, "POST", "/tasks/"+assignedID+"/notes", J{"body": "   "}, managerCookie)
 		check(t, find(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "notes", "id", str(note, "id")) != nil, "viewer sees note")
 		check(t, find(h.expect(200, "GET", "/workspace", nil, ownerCookie).body, "notes", "id", str(note, "id")) != nil, "owner sees note")
 
-		child := h.expect(201, "POST", "/subtasks", J{"taskId": assignedID, "name": "Note child", "due": "2026-07-20", "ownerAssigneeId": editorID}, editorCookie).body
-		childNote := h.expect(201, "POST", "/subtasks/"+str(child, "id")+"/notes", J{"body": "Subtask detail"}, editorCookie).body
+		child := h.expect(201, "POST", "/subtasks", J{"taskId": assignedID, "name": "Note child", "due": "2026-07-20", "ownerAssigneeId": managerID}, managerCookie).body
+		childNote := h.expect(201, "POST", "/subtasks/"+str(child, "id")+"/notes", J{"body": "Subtask detail"}, managerCookie).body
 		check(t, str(childNote, "parentType") == "subtask" && str(childNote, "parentId") == str(child, "id"), "child note")
 		h.expect(204, "DELETE", "/notes/"+str(note, "id"), nil, ownerCookie)
 		check(t, find(h.expect(200, "GET", "/workspace", nil, ownerCookie).body, "notes", "id", str(note, "id")) == nil, "note deleted")
 
 		png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0}
-		up := h.upload("/tasks/"+assignedID+"/files", "site-plan.png", png, editorCookie)
+		up := h.upload("/tasks/"+assignedID+"/files", "site-plan.png", png, managerCookie)
 		check(t, up.status == 201, "upload: %d %v", up.status, up.body)
 		fileID := str(up.body, "id")
 		check(t, str(up.body, "originalName") == "site-plan.png" && str(up.body, "mimeType") == "image/png" && num(up.body, "sizeBytes") == float64(len(png)), "file: %v", up.body)
@@ -616,31 +648,31 @@ func TestAPI(t *testing.T) {
 		check(t, dl.status == 200 && dl.header.Get("Content-Type") == "image/png" && dl.body == string(png), "download: %d %v", dl.status, dl.header)
 		check(t, strings.HasPrefix(dl.header.Get("Content-Disposition"), "inline"), "png is inline")
 		check(t, h.upload("/tasks/"+hiddenID+"/files", "site-plan.png", png, viewerCookie).status == 403, "viewer upload to someone else's task")
-		check(t, h.upload("/tasks/"+assignedID+"/files", "archive.zip", []byte{'P', 'K', 3, 4, 1, 2, 3}, editorCookie).status == 400, "zip rejected")
-		check(t, h.upload("/tasks/"+assignedID+"/files", "fake.png", []byte("<html><script>alert(1)</script>"), editorCookie).status == 400, "content decides, not the name")
-		check(t, h.upload("/tasks/"+assignedID+"/files", "big.png", append(slices.Clone(png), make([]byte, 4096)...), editorCookie).status == 413, "too big")
+		check(t, h.upload("/tasks/"+assignedID+"/files", "archive.zip", []byte{'P', 'K', 3, 4, 1, 2, 3}, managerCookie).status == 400, "zip rejected")
+		check(t, h.upload("/tasks/"+assignedID+"/files", "fake.png", []byte("<html><script>alert(1)</script>"), managerCookie).status == 400, "content decides, not the name")
+		check(t, h.upload("/tasks/"+assignedID+"/files", "big.png", append(slices.Clone(png), make([]byte, 4096)...), managerCookie).status == 413, "too big")
 
 		pdf := h.upload("/milestones/"+milestoneA+"/files", "drawing.pdf", []byte("%PDF-1.7\n%%EOF"), ownerCookie)
 		check(t, pdf.status == 201, "pdf upload: %v", pdf.body)
 		pdfDL := h.request("GET", "/files/"+str(pdf.body, "id"), nil, ownerCookie)
 		check(t, pdfDL.status == 200 && pdfDL.header.Get("Content-Type") == "application/pdf", "pdf download")
 
-		svg := h.upload("/tasks/"+assignedID+"/files", "logo.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), editorCookie)
+		svg := h.upload("/tasks/"+assignedID+"/files", "logo.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), managerCookie)
 		check(t, svg.status == 201 && str(svg.body, "mimeType") == "image/svg+xml", "svg upload: %v", svg.body)
-		svgDL := h.request("GET", "/files/"+str(svg.body, "id"), nil, editorCookie)
+		svgDL := h.request("GET", "/files/"+str(svg.body, "id"), nil, managerCookie)
 		check(t, strings.HasPrefix(svgDL.header.Get("Content-Disposition"), "attachment") && strings.Contains(svgDL.header.Get("Content-Security-Policy"), "sandbox"), "svg sandboxed: %v", svgDL.header)
 
 		h.expect(403, "DELETE", "/files/"+fileID, nil, viewerCookie)
-		h.expect(204, "DELETE", "/files/"+fileID, nil, editorCookie)
-		h.expect(404, "GET", "/files/"+fileID, nil, editorCookie)
+		h.expect(204, "DELETE", "/files/"+fileID, nil, managerCookie)
+		h.expect(404, "GET", "/files/"+fileID, nil, managerCookie)
 	})
 
 	t.Run("owner changes and removes project membership", func(t *testing.T) {
-		h.expect(200, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "editor"}, ownerCookie)
-		check(t, len(list(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "tasks")) == 2, "editor sees all")
-		h.expect(200, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "viewer"}, ownerCookie)
-		check(t, len(list(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "tasks")) == 1, "viewer sees assigned")
-		h.expect(409, "PATCH", "/projects/"+pA+"/members/"+owner.ID, J{"role": "viewer"}, ownerCookie)
+		h.expect(200, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "member", "seesAll": true, "plans": true}, ownerCookie)
+		check(t, len(list(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "tasks")) == 2, "a member who sees all sees all")
+		h.expect(200, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "member"}, ownerCookie)
+		check(t, len(list(h.expect(200, "GET", "/workspace", nil, viewerCookie).body, "tasks")) == 1, "a member who sees their part sees assigned")
+		h.expect(409, "PATCH", "/projects/"+pA+"/members/"+owner.ID, J{"role": "member"}, ownerCookie)
 		h.expect(400, "PATCH", "/projects/"+pA+"/members/"+viewerID, J{"role": "boss"}, ownerCookie)
 		h.expect(204, "DELETE", "/projects/"+pA+"/members/"+viewerID, nil, ownerCookie)
 		ws := h.expect(200, "GET", "/workspace", nil, viewerCookie).body
@@ -656,27 +688,27 @@ func TestAPI(t *testing.T) {
 	})
 
 	t.Run("inviting an existing account waits for them to accept", func(t *testing.T) {
-		h.expect(204, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
+		h.expect(204, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "member"}, ownerCookie)
 		check(t, len(idsOf(h.expect(200, "GET", "/workspace", nil, outsiderCookie).body, "projects")) == 0, "joined without accepting")
-		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
+		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "member"}, ownerCookie)
 		h.acceptMine(outsiderCookie)
-		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "viewer"}, ownerCookie)
+		h.expect(409, "POST", "/projects/"+pB+"/invitations", J{"email": outsider.Email, "role": "member"}, ownerCookie)
 		ws := h.expect(200, "GET", "/workspace", nil, outsiderCookie).body
 		check(t, slices.Equal(idsOf(ws, "projects"), []string{pB}) && len(list(ws, "tasks")) == 0 && slices.Equal(idsOf(ws, "milestones"), []string{milestoneB}), "outsider joined B: %v", ws)
 	})
 
 	t.Run("an invitee can receive tasks before signup and see them immediately after", func(t *testing.T) {
-		_, inviteID := h.invite(pA, "future@example.test", "viewer", ownerCookie)
-		pending := find(h.expect(200, "GET", "/projects/"+pA+"/members", nil, editorCookie).body, "invitations", "id", inviteID)
+		_, inviteID := h.invite(pA, "future@example.test", partOnly, ownerCookie)
+		pending := find(h.expect(200, "GET", "/projects/"+pA+"/members", nil, managerCookie).body, "invitations", "id", inviteID)
 		pendingID := str(pending, "assigneeId")
-		check(t, strings.HasPrefix(pendingID, "pending:") && str(pending, "email") == "future@example.test", "editors see a pending id and the email: %v", pending)
-		planned := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneA, "Ready on first login", pendingID), editorCookie).body
-		child := h.expect(201, "POST", "/subtasks", J{"taskId": str(planned, "id"), "name": "Prepare formwork", "due": "2026-07-01", "ownerAssigneeId": pendingID}, editorCookie).body
+		check(t, strings.HasPrefix(pendingID, "pending:") && str(pending, "email") == "future@example.test", "managers see a pending id and the email: %v", pending)
+		planned := h.expect(201, "POST", "/tasks", taskInput(pA, milestoneA, "Ready on first login", pendingID), managerCookie).body
+		child := h.expect(201, "POST", "/subtasks", J{"taskId": str(planned, "id"), "name": "Prepare formwork", "due": "2026-07-01", "ownerAssigneeId": pendingID}, managerCookie).body
 		check(t, slices.Equal(strs(planned, "assigneeUserIds"), []string{pendingID}), "pending assignee")
 
 		// Expiry and reissue to the same email keep the pre-assigned work.
 		h.sql(`UPDATE invitations SET expires_at = ? WHERE id = ?`, db.Time(time.Now().Add(-time.Second)), inviteID)
-		token, replacementID := h.invite(pA, "future@example.test", "viewer", ownerCookie)
+		token, replacementID := h.invite(pA, "future@example.test", partOnly, ownerCookie)
 		replacement := find(h.expect(200, "GET", "/projects/"+pA+"/members", nil, ownerCookie).body, "invitations", "id", replacementID)
 		check(t, str(replacement, "assigneeId") == pendingID && str(replacement, "email") == "future@example.test", "owner sees email: %v", replacement)
 		check(t, h.accept(token, "Future One", "future1").status == 200, "accept")
@@ -693,14 +725,14 @@ func TestAPI(t *testing.T) {
 	})
 
 	t.Run("a sign-up link joins only its own project", func(t *testing.T) {
-		tokenA, _ := h.invite(pA, "multi@example.test", "viewer", ownerCookie)
-		tokenB, _ := h.invite(pB, "multi@example.test", "editor", ownerCookie)
+		tokenA, _ := h.invite(pA, "multi@example.test", partOnly, ownerCookie)
+		tokenB, _ := h.invite(pB, "multi@example.test", seesAllPlans, ownerCookie)
 		check(t, h.accept(tokenA, "Multi", "multi").status == 200, "accept")
 		cookie := h.signIn("multi")
 		ws := h.expect(200, "GET", "/workspace", nil, cookie).body
 		check(t, slices.Equal(idsOf(ws, "projects"), []string{pA}), "joined only A: %v", idsOf(ws, "projects"))
 		mine := list(h.expect(200, "GET", "/invitations/mine", nil, cookie).body, "invitations")
-		check(t, len(mine) == 1 && str(mine[0], "projectName") == "Beta" && str(mine[0], "role") == "editor", "B waits in the list: %v", mine)
+		check(t, len(mine) == 1 && str(mine[0], "projectName") == "Beta" && str(mine[0], "role") == "member", "B waits in the list: %v", mine)
 		r := h.accept(tokenB, "Multi", "multi2")
 		check(t, r.status == 409 && r.cookie == "", "the other link no longer creates anything: %v", r)
 		h.acceptMine(cookie)
@@ -709,11 +741,11 @@ func TestAPI(t *testing.T) {
 	})
 
 	t.Run("expired and owner-revoked links cannot be accepted", func(t *testing.T) {
-		token, id := h.invite(pB, "late@example.test", "viewer", ownerCookie)
+		token, id := h.invite(pB, "late@example.test", partOnly, ownerCookie)
 		h.sql(`UPDATE invitations SET expires_at = ? WHERE id = ?`, db.Time(time.Now().Add(-time.Second)), id)
 		h.expect(404, "GET", "/invitations/"+token, nil, "")
 		check(t, h.accept(token, "Late", "lateuser").status == 404, "expired accept")
-		token, id = h.invite(pB, "late@example.test", "viewer", ownerCookie)
+		token, id = h.invite(pB, "late@example.test", partOnly, ownerCookie)
 		h.expect(200, "GET", "/invitations/"+token, nil, "")
 		pending := find(h.expect(200, "GET", "/projects/"+pB+"/members", nil, ownerCookie).body, "invitations", "id", id)
 		var taskB string
@@ -731,7 +763,7 @@ func TestAPI(t *testing.T) {
 	})
 
 	t.Run("sign-out ends the session", func(t *testing.T) {
-		cookie := h.signIn("editor1")
+		cookie := h.signIn("manager1")
 		h.expect(204, "POST", "/auth/sign-out", nil, cookie)
 		h.expect(401, "GET", "/workspace", nil, cookie)
 	})
@@ -754,17 +786,17 @@ func TestContacts(t *testing.T) {
 	}
 	h.clients("boss@example.test", "other@example.test")
 	boss, other, alice := h.signIn("boss"), h.signIn("other"), h.signIn("alice")
-	project := func(owner, name string, members map[string]string) string {
+	project := func(owner, name string, members map[string]store.Grant) string {
 		id := str(h.expect(201, "POST", "/projects", J{"name": name, "start": "2026-01-01", "end": "2026-06-01"}, owner).body, "id")
-		for email, role := range members {
-			h.join(id, email, role, owner, h.signIn(email))
+		for email, g := range members {
+			h.join(id, email, g, owner, h.signIn(email))
 		}
 		return id
 	}
-	project(boss, "Tower A", map[string]string{"alice@example.test": "editor", "bob@example.test": "viewer"})
-	towerB := project(boss, "Tower B", map[string]string{"carol@example.test": "editor"})
-	// Boss is only an editor here, so Other and Dave must not leak.
-	towerC := project(other, "Tower C", map[string]string{"boss@example.test": "editor", "dave@example.test": "viewer"})
+	project(boss, "Tower A", map[string]store.Grant{"alice@example.test": seesAllPlans, "bob@example.test": partOnly})
+	towerB := project(boss, "Tower B", map[string]store.Grant{"carol@example.test": seesAllPlans})
+	// Boss is only a member here, if one who sees all, so Other and Dave must not leak.
+	towerC := project(other, "Tower C", map[string]store.Grant{"boss@example.test": seesAllPlans, "dave@example.test": partOnly})
 
 	emails := func(path, cookie string) []string {
 		var out []string

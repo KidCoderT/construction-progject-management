@@ -33,6 +33,18 @@ type TaskPatch struct {
 	AssigneeUserIDs    *[]string `json:"assigneeUserIds"`
 	PredecessorTaskIDs *[]string `json:"predecessorTaskIds"`
 	Version            int       `json:"version"`
+	Via                string    `json:"-"` // where the change comes from, for task_events: "" (the app) or "telegram"
+}
+
+// change says who changed a task and through what, for task_events.
+type change struct{ userID, via string }
+
+// taskEvent records a change of a task's status or due date. Call it in
+// the transaction that makes the change, only when the value changed.
+func taskEvent(ctx context.Context, tx db.Tx, by change, projectID, taskID, kind, old, new string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO task_events (project_id, task_id, user_id, kind, old, new, at, via) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		projectID, taskID, by.userID, kind, old, new, db.Now(), cmp.Or(by.via, "app"))
+	return err
 }
 
 func getTask(ctx context.Context, q querier, id string) (*Task, error) {
@@ -41,23 +53,22 @@ func getTask(ctx context.Context, q querier, id string) (*Task, error) {
 }
 
 // fullTask loads a task with its assignees (pending ones as pending ids),
-// predecessors and blocked flag.
-func fullTask(ctx context.Context, q querier, id string) (*Task, error) {
+// predecessors and blocked flag, for userID holding a. Like /workspace, it
+// lists only predecessors the user can see.
+func fullTask(ctx context.Context, q querier, id, userID string, a access) (*Task, error) {
 	t, err := getTask(ctx, q, id)
 	if err != nil {
 		return nil, err
 	}
-	if t.AssigneeUserIDs, err = list(ctx, q, scanString, `SELECT user_id FROM task_assignments WHERE task_id = ? ORDER BY created_at, user_id`, id); err != nil {
+	if t.AssigneeUserIDs, err = assigneesOf(ctx, q, "task", id); err != nil {
 		return nil, err
 	}
-	pending, err := list(ctx, q, scanString, `SELECT email FROM pending_task_assignments WHERE task_id = ? ORDER BY created_at, email`, id)
-	if err != nil {
-		return nil, err
+	seen := "TRUE"
+	if !a.can(PermSeeAll) {
+		seen = mineTask("x", "me.id")
 	}
-	for _, email := range pending {
-		t.AssigneeUserIDs = append(t.AssigneeUserIDs, pendingAssigneeID(email))
-	}
-	if t.PredecessorTaskIDs, err = list(ctx, q, scanString, `SELECT predecessor_task_id FROM task_dependencies WHERE task_id = ? ORDER BY created_at, predecessor_task_id`, id); err != nil {
+	if t.PredecessorTaskIDs, err = list(ctx, q, scanString, `SELECT d.predecessor_task_id FROM task_dependencies d JOIN tasks x ON x.id = d.predecessor_task_id, `+meFrom+`
+		WHERE d.task_id = ? AND `+seen+` ORDER BY d.created_at, d.predecessor_task_id`, userID, id); err != nil {
 		return nil, err
 	}
 	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks p ON p.id = d.predecessor_task_id
@@ -74,6 +85,17 @@ func requireMilestone(ctx context.Context, q querier, projectID, milestoneID str
 	return err
 }
 
+// assigneesOf lists a task's or milestone's assignees (kind "task" or
+// "milestone"), pending ones by their pending id.
+func assigneesOf(ctx context.Context, q querier, kind, id string) ([]string, error) {
+	users, err := list(ctx, q, scanString, `SELECT user_id FROM `+kind+`_assignments WHERE `+kind+`_id = ? ORDER BY created_at, user_id`, id)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := list(ctx, q, scanString, `SELECT pi.assignee_id FROM pending_`+kind+`_assignments a`+pendingIDJoin+` WHERE a.`+kind+`_id = ? ORDER BY a.created_at, a.email`, id)
+	return append(users, pending...), err
+}
+
 type assignees struct {
 	userIDs       []string
 	pendingEmails []string
@@ -86,14 +108,14 @@ func resolveAssignees(ctx context.Context, q querier, projectID string, requeste
 	if err != nil {
 		return nil, err
 	}
-	invited, err := list(ctx, q, scanString, `SELECT email FROM invitations
+	invited, err := list(ctx, q, scanPair, `SELECT assignee_id, email FROM invitations
 		WHERE project_id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?`, projectID, db.Now())
 	if err != nil {
 		return nil, err
 	}
 	pendingByID := map[string]string{}
-	for _, email := range invited {
-		pendingByID[pendingAssigneeID(email)] = email
+	for _, inv := range invited {
+		pendingByID[inv[0]] = inv[1]
 	}
 	out := &assignees{userIDs: []string{}, pendingEmails: []string{}}
 	seen := map[string]bool{}
@@ -114,20 +136,22 @@ func resolveAssignees(ctx context.Context, q querier, projectID string, requeste
 	return out, nil
 }
 
-func setAssignees(ctx context.Context, tx db.Tx, projectID, taskID string, a *assignees) error {
+// setAssignees replaces a task's or milestone's assignees (kind "task" or
+// "milestone").
+func setAssignees(ctx context.Context, tx db.Tx, kind, projectID, id string, a *assignees) error {
 	now := db.Now()
-	for _, q := range []string{`DELETE FROM task_assignments WHERE task_id = ?`, `DELETE FROM pending_task_assignments WHERE task_id = ?`} {
-		if _, err := tx.ExecContext(ctx, q, taskID); err != nil {
+	for _, table := range []string{kind + "_assignments", "pending_" + kind + "_assignments"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE `+kind+`_id = ?`, id); err != nil {
 			return err
 		}
 	}
-	for _, id := range a.userIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_assignments (project_id, task_id, user_id, created_at) VALUES (?, ?, ?, ?)`, projectID, taskID, id, now); err != nil {
+	for _, user := range a.userIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO `+kind+`_assignments (project_id, `+kind+`_id, user_id, created_at) VALUES (?, ?, ?, ?)`, projectID, id, user, now); err != nil {
 			return err
 		}
 	}
 	for _, email := range a.pendingEmails {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_task_assignments (project_id, task_id, email, created_at) VALUES (?, ?, ?, ?)`, projectID, taskID, email, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pending_`+kind+`_assignments (project_id, `+kind+`_id, email, created_at) VALUES (?, ?, ?, ?)`, projectID, id, email, now); err != nil {
 			return err
 		}
 	}
@@ -178,6 +202,22 @@ func resolvePredecessors(ctx context.Context, q querier, projectID, taskID strin
 	return preds, nil
 }
 
+// requireSeen refuses predecessors a member who sees only their part can't
+// see. To them those tasks don't exist, so the answer is the one for an
+// unknown id.
+func requireSeen(ctx context.Context, q querier, userID string, requested []string) error {
+	for _, id := range requested {
+		ok, err := inPart(ctx, q, userID, "task", id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return invalid("Every predecessor must be a task in this project")
+		}
+	}
+	return nil
+}
+
 func setPredecessors(ctx context.Context, tx db.Tx, projectID, taskID string, preds []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ?`, taskID); err != nil {
 		return err
@@ -210,11 +250,27 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 	var t *Task
 	var notices []Notice
 	err := s.db.Tx(ctx, func(tx db.Tx) error {
-		if _, err := requirePerm(ctx, tx, in.ProjectID, userID, PermTasks); err != nil {
+		grant, err := requirePerm(ctx, tx, in.ProjectID, userID, PermTasks, PermPlan)
+		if err != nil {
 			return err
 		}
 		if err := requireMilestone(ctx, tx, in.ProjectID, in.MilestoneID); err != nil {
 			return err
+		}
+		// A planning member adds tasks only under a milestone of theirs, for themselves.
+		if !grant.can(PermTasks) {
+			if err := requirePlannable(ctx, tx, userID, in.MilestoneID); err != nil {
+				return err
+			}
+			if slices.ContainsFunc(in.AssigneeUserIDs, func(id string) bool { return id != userID }) {
+				return errAssignees
+			}
+			in.AssigneeUserIDs = []string{userID}
+		}
+		if !grant.can(PermSeeAll) {
+			if err := requireSeen(ctx, tx, userID, in.PredecessorTaskIDs); err != nil {
+				return err
+			}
 		}
 		a, err := resolveAssignees(ctx, tx, in.ProjectID, in.AssigneeUserIDs)
 		if err != nil {
@@ -235,16 +291,16 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 		if err != nil {
 			return err
 		}
-		if err := errors.Join(setAssignees(ctx, tx, in.ProjectID, id, a), setPredecessors(ctx, tx, in.ProjectID, id, preds),
+		if err := errors.Join(setAssignees(ctx, tx, "task", in.ProjectID, id, a), setPredecessors(ctx, tx, in.ProjectID, id, preds),
 			syncMilestoneDeadline(ctx, tx, in.MilestoneID)); err != nil {
 			return err
 		}
-		n, err := s.assignedNotice(ctx, tx, userID, id, nil, a.userIDs)
+		n, err := s.assignedNotice(ctx, tx, userID, "task", id, nil, a.userIDs)
 		if err != nil {
 			return err
 		}
 		notices = append(notices, n)
-		t, err = fullTask(ctx, tx, id)
+		t, err = fullTask(ctx, tx, id, userID, grant)
 		return err
 	})
 	if err == nil {
@@ -253,8 +309,22 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 	return t, err
 }
 
-// errStatusOnly answers a viewer who changes more than the status of their own work.
-var errStatusOnly = fail(403, "You can only change the status of your own tasks")
+var (
+	// errStatusOnly answers a member without the plans switch who changes
+	// more than the status of their own work.
+	errStatusOnly = fail(403, "You can only change the status of your own tasks")
+	errAssignees  = fail(403, "Only owners and managers choose who does the work")
+)
+
+// requirePlannable checks that a planning member may add a task to the
+// milestone: it is theirs (mineMilestone).
+func requirePlannable(ctx context.Context, q querier, userID, milestoneID string) error {
+	ok, err := inPart(ctx, q, userID, "milestone", milestoneID)
+	if err == nil && !ok {
+		err = fail(403, "You can only plan under a milestone of yours")
+	}
+	return err
+}
 
 func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch) (*Task, error) {
 	name, err := optText("Task name", in.Name, 1, 200)
@@ -277,18 +347,33 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		if err != nil {
 			return err
 		}
-		_, role, err := requireWork(ctx, tx, userID, "task", id)
+		// A member works only on their part; with plans on they edit a task
+		// that is directly theirs, except who is assigned and its milestone.
+		_, grant, err := requireWork(ctx, tx, userID, "task", id)
 		if err != nil {
 			return err
 		}
-		if !can(role, PermTasks) && (in.ProjectID != nil || in.MilestoneID != nil || in.Name != nil || in.Owner != nil || in.Due != nil ||
-			in.Priority != nil || in.AssigneeUserIDs != nil || in.PredecessorTaskIDs != nil) {
-			return errStatusOnly
+		member := !grant.can(PermTasks)
+		if member {
+			direct, err := isDirect(ctx, tx, userID, id)
+			if err != nil {
+				return err
+			}
+			if grant.level(true, direct) != LevelEdit && (in.ProjectID != nil || in.MilestoneID != nil || in.Name != nil || in.Owner != nil || in.Due != nil ||
+				in.Priority != nil || in.AssigneeUserIDs != nil || in.PredecessorTaskIDs != nil) {
+				return errStatusOnly
+			}
+		}
+		if member && in.AssigneeUserIDs != nil {
+			return errAssignees
 		}
 		if in.ProjectID != nil && *in.ProjectID != cur.ProjectID {
 			return invalid("A task cannot move projects")
 		}
 		milestoneID := or(in.MilestoneID, cur.MilestoneID)
+		if member && milestoneID != cur.MilestoneID {
+			return fail(403, "Only owners and managers move a task to another milestone")
+		}
 		if in.MilestoneID != nil {
 			if err := requireMilestone(ctx, tx, cur.ProjectID, milestoneID); err != nil {
 				return err
@@ -302,7 +387,21 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		}
 		var preds []string
 		if in.PredecessorTaskIDs != nil {
-			if preds, err = resolvePredecessors(ctx, tx, cur.ProjectID, id, *in.PredecessorTaskIDs); err != nil {
+			requested := *in.PredecessorTaskIDs
+			// A member who sees only their part links only to tasks they
+			// see, and never sees links outside it, so their edit keeps those.
+			if !grant.can(PermSeeAll) {
+				if err := requireSeen(ctx, tx, userID, requested); err != nil {
+					return err
+				}
+				hidden, err := list(ctx, tx, scanString, `SELECT d.predecessor_task_id FROM task_dependencies d JOIN tasks x ON x.id = d.predecessor_task_id, `+meFrom+`
+					WHERE d.task_id = ? AND NOT `+mineTask("x", "me.id"), userID, id)
+				if err != nil {
+					return err
+				}
+				requested = append(slices.Clone(requested), hidden...)
+			}
+			if preds, err = resolvePredecessors(ctx, tx, cur.ProjectID, id, requested); err != nil {
 				return err
 			}
 		}
@@ -330,15 +429,26 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 		if err != nil {
 			return err
 		}
+		by := change{userID, in.Via}
+		if status != cur.Status {
+			if err := taskEvent(ctx, tx, by, cur.ProjectID, id, "status", cur.Status, status); err != nil {
+				return err
+			}
+		}
+		if due != cur.Due {
+			if err := taskEvent(ctx, tx, by, cur.ProjectID, id, "due", cur.Due, due); err != nil {
+				return err
+			}
+		}
 		if a != nil {
 			before, err := list(ctx, tx, scanString, `SELECT user_id FROM task_assignments WHERE task_id = ?`, id)
 			if err != nil {
 				return err
 			}
-			if err := setAssignees(ctx, tx, cur.ProjectID, id, a); err != nil {
+			if err := setAssignees(ctx, tx, "task", cur.ProjectID, id, a); err != nil {
 				return err
 			}
-			n, err := s.assignedNotice(ctx, tx, userID, id, before, a.userIDs)
+			n, err := s.assignedNotice(ctx, tx, userID, "task", id, before, a.userIDs)
 			if err != nil {
 				return err
 			}
@@ -368,7 +478,7 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 				return err
 			}
 		}
-		t, err = fullTask(ctx, tx, id)
+		t, err = fullTask(ctx, tx, id, userID, grant)
 		return err
 	})
 	if err == nil {
@@ -442,7 +552,7 @@ func (s *Store) CreateSubtask(ctx context.Context, userID string, in SubtaskInpu
 	if in.CrewLabel, err = text("Crew or trade", in.CrewLabel, 0, 160); err != nil {
 		return nil, err
 	}
-	if in.OwnerAssigneeID, err = text("Owner", in.OwnerAssigneeID, 1, 100); err != nil {
+	if in.OwnerAssigneeID, err = text("Owner", in.OwnerAssigneeID, 0, 100); err != nil {
 		return nil, err
 	}
 	in.Status = cmp.Or(in.Status, "Not started")
@@ -455,8 +565,22 @@ func (s *Store) CreateSubtask(ctx context.Context, userID string, in SubtaskInpu
 		if err != nil {
 			return err
 		}
-		if _, err := requirePerm(ctx, tx, t.ProjectID, userID, PermTasks); err != nil {
+		grant, err := requirePerm(ctx, tx, t.ProjectID, userID, PermTasks, PermPlan)
+		if err != nil {
 			return err
+		}
+		// A planning member adds subtasks to tasks directly theirs, and owns them.
+		if !grant.can(PermTasks) {
+			if theirs, err := isDirect(ctx, tx, userID, t.ID); err != nil || !theirs {
+				return cmp.Or(err, errForbidden)
+			}
+			if in.OwnerAssigneeID != "" && in.OwnerAssigneeID != userID {
+				return errAssignees
+			}
+			in.OwnerAssigneeID = userID
+		}
+		if in.OwnerAssigneeID == "" {
+			return invalid("Owner is required")
 		}
 		if _, err := resolveAssignees(ctx, tx, t.ProjectID, []string{in.OwnerAssigneeID}); err != nil {
 			return err
@@ -467,7 +591,7 @@ func (s *Store) CreateSubtask(ctx context.Context, userID string, in SubtaskInpu
 		if err != nil {
 			return err
 		}
-		if err := syncTaskDeadline(ctx, tx, t.ID); err != nil {
+		if err := syncTaskDeadline(ctx, tx, t.ID, &change{userID: userID}); err != nil {
 			return err
 		}
 		st, err = getSubtask(ctx, tx, id)
@@ -498,12 +622,16 @@ func (s *Store) UpdateSubtask(ctx context.Context, userID, id string, in Subtask
 		if err != nil {
 			return err
 		}
-		_, role, err := requireWork(ctx, tx, userID, "subtask", id)
+		_, grant, err := requireWork(ctx, tx, userID, "subtask", id)
 		if err != nil {
 			return err
 		}
-		if !can(role, PermTasks) && (in.Name != nil || in.Due != nil || in.OwnerAssigneeID != nil || in.CrewLabel != nil) {
+		member := !grant.can(PermTasks)
+		if member && grant.level(true, true) != LevelEdit && (in.Name != nil || in.Due != nil || in.OwnerAssigneeID != nil || in.CrewLabel != nil) {
 			return errStatusOnly
+		}
+		if member && owner != nil && *owner != or(cur.OwnerAssigneeID, "") {
+			return errAssignees
 		}
 		ownerID := cur.OwnerAssigneeID
 		if owner != nil {
@@ -528,7 +656,7 @@ func (s *Store) UpdateSubtask(ctx context.Context, userID, id string, in Subtask
 			return err
 		}
 		if in.Due != nil {
-			if err := syncTaskDeadline(ctx, tx, cur.TaskID); err != nil {
+			if err := syncTaskDeadline(ctx, tx, cur.TaskID, &change{userID: userID}); err != nil {
 				return err
 			}
 		}
@@ -555,7 +683,7 @@ func (s *Store) DeleteSubtask(ctx context.Context, userID, id string) error {
 				return err
 			}
 		}
-		return syncTaskDeadline(ctx, tx, st.TaskID)
+		return syncTaskDeadline(ctx, tx, st.TaskID, &change{userID: userID})
 	})
 }
 
@@ -576,7 +704,9 @@ func latestDue(ctx context.Context, q querier, query, id, planned string) (strin
 	return planned, nil
 }
 
-func syncTaskDeadline(ctx context.Context, tx db.Tx, taskID string) error {
+// syncTaskDeadline rolls a task's due date up from its subtasks. A change
+// is recorded as by's, unless by is nil (the seed).
+func syncTaskDeadline(ctx context.Context, tx db.Tx, taskID string, by *change) error {
 	t, err := getTask(ctx, tx, taskID)
 	if isNotFound(err) {
 		return nil // deleted in this transaction
@@ -591,6 +721,11 @@ func syncTaskDeadline(ctx context.Context, tx db.Tx, taskID string) error {
 	if due != t.Due {
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET due = ?, version = version + 1, updated_at = ? WHERE id = ?`, due, db.Now(), taskID); err != nil {
 			return err
+		}
+		if by != nil {
+			if err := taskEvent(ctx, tx, *by, t.ProjectID, taskID, "due", t.Due, due); err != nil {
+				return err
+			}
 		}
 	}
 	return syncMilestoneDeadline(ctx, tx, t.MilestoneID)

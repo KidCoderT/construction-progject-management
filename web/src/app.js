@@ -82,11 +82,18 @@ import { leaveSystem, renderSystem } from './system.js';
 
   const projectFor = (projectId) => data.projects.find((item) => item.id === projectId);
   const isArchived = (projectId) => Boolean(projectFor(projectId)?.archivedAt);
-  // perm is one of the server's permissions: tasks, delete, milestones, project, members, owners, archive.
+  // perm is one of the server's permissions: seeAll, plan, tasks, delete, milestones, project, members, owners, archive, coOwners.
   // An archived project is read-only, so the only change left is unarchiving it.
   const can = (projectId, perm) => Boolean(projectFor(projectId)?.permissions.includes(perm)) && (perm === 'archive' || !isArchived(projectId));
-  // Viewers see only their own tasks; everyone else sees all of them, archived or not.
-  const seesAll = (projectId) => Boolean(projectFor(projectId)?.permissions.includes('tasks'));
+  // Members who see only their part get their own tasks; everyone else sees all of them, archived or not.
+  const seesAll = (projectId) => Boolean(projectFor(projectId)?.permissions.includes('seeAll'));
+  // The server says what the caller may do to each task and subtask: edit, update (status, notes, files) or read.
+  const canEdit = (item) => item?.access === 'edit';
+  const canUpdate = (item) => item?.access === 'edit' || item?.access === 'update';
+  // A member who plans adds tasks only under milestones the server marks canAddTasks.
+  const canAddTask = (projectId) => can(projectId, 'tasks') || projectMilestones(projectId).some((milestone) => milestone.canAddTasks);
+  const switchesLabel = ({ seesAll: all, plans }) => [all ? 'sees the whole project' : 'sees their part', plans ? 'plans their work' : 'updates their work'].join(', ');
+  const roleLabel = (grant) => (grant.role === 'member' ? `member · ${switchesLabel(grant)}` : grant.role);
   // A workspace owner creates projects against the slots their payments bought.
   const ownedWorkspaces = () => data.workspaces.filter((workspace) => workspace.owned);
   const slotsLeft = (workspace) => workspace.slotsBought - workspace.slotsUsed;
@@ -123,6 +130,7 @@ import { leaveSystem, renderSystem } from './system.js';
     $('#taskForm').elements.milestoneId.replaceChildren();
     $('#subtaskForm').reset();
     $('#assigneeOptions').replaceChildren();
+    $('#milestoneAssigneeOptions').replaceChildren();
     $('#membersList').replaceChildren();
     contacts = [];
     $('#contactOptions').replaceChildren();
@@ -176,6 +184,13 @@ import { leaveSystem, renderSystem } from './system.js';
     }).filter(Boolean);
     return [task.owner, ...assigned].filter(Boolean).join(' · ') || 'Unassigned';
   }
+
+  // Names for a milestone's assignees; a member who sees only their part gets just themselves.
+  const peopleLabel = (projectId, ids) => ids.map((id) => {
+    if (id === currentUser?.id) return 'You';
+    const member = findMember(projectId, id);
+    return member ? memberLabel(member) : id.startsWith('pending:') ? 'Pending invitation' : 'Project member';
+  }).join(', ');
 
   function subtaskOwnerLabel(subtask) {
     if (!subtask.ownerAssigneeId) return 'Unassigned';
@@ -246,8 +261,8 @@ import { leaveSystem, renderSystem } from './system.js';
   const workspaceUsage = (workspace) => `<div class="panel workspace-usage">${usageBar(workspace)}<div class="usage-action">${slotsLeft(workspace) > 0 ? `<button type="button" class="button primary" data-new-project="${escapeHtml(workspace.id)}">＋ New project</button>` : `<p class="muted">${NO_SLOT}</p>`}</div></div>`;
 
   function renderOverview() {
-    const hasViewerProjects = data.projects.some((project) => !seesAll(project.id));
-    const allViewerProjects = data.projects.length > 0 && data.projects.every((project) => !seesAll(project.id));
+    const hasPartProjects = data.projects.some((project) => !seesAll(project.id));
+    const allPartProjects = data.projects.length > 0 && data.projects.every((project) => !seesAll(project.id));
     const active = data.projects.filter((project) => project.stage === 'In progress').length;
     const open = data.tasks.filter((task) => task.status !== 'Done');
     const dueSoon = open.filter((task) => daysUntil(task.due) >= 0 && daysUntil(task.due) <= 7).length;
@@ -255,23 +270,23 @@ import { leaveSystem, renderSystem } from './system.js';
     const nextMilestones = data.milestones.filter((milestone) => milestone.status !== 'Complete').sort((a, b) => a.due.localeCompare(b.due)).slice(0, 5);
     const projectRow = (project) => {
       const nameCell = `<td><button type="button" class="text-button" data-open-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button>${project.archivedAt ? ' <span class="badge gray">Archived</span>' : ''}${!seesAll(project.id) ? '' : `<span class="secondary">${escapeHtml(project.location || 'Location not set')}</span>`}</td>`;
-      if (allViewerProjects) return `<tr>${nameCell}<td>${progressBar(progress(project.id))}</td></tr>`;
-      if (!seesAll(project.id)) return `<tr>${nameCell}<td colspan="3" class="muted">Assigned tasks only</td><td>${progressBar(progress(project.id))}</td></tr>`;
+      if (allPartProjects) return `<tr>${nameCell}<td>${progressBar(progress(project.id))}</td></tr>`;
+      if (!seesAll(project.id)) return `<tr>${nameCell}<td colspan="3" class="muted">Your part only</td><td>${progressBar(progress(project.id))}</td></tr>`;
       return `<tr>${nameCell}<td>${badge(project.stage)}</td><td>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</td><td>${formatDate(project.end)}</td><td>${progressBar(progress(project.id))}</td></tr>`;
     };
-    const projectTable = (projects) => `<table><thead><tr><th>Project</th>${allViewerProjects ? '' : '<th>Stage</th><th>Lead</th><th>Target finish</th>'}<th>${allViewerProjects ? 'My progress' : 'Progress'}</th></tr></thead><tbody>${projects.map(projectRow).join('')}</tbody></table>`;
+    const projectTable = (projects) => `<table><thead><tr><th>Project</th>${allPartProjects ? '' : '<th>Stage</th><th>Lead</th><th>Target finish</th>'}<th>${allPartProjects ? 'My progress' : 'Progress'}</th></tr></thead><tbody>${projects.map(projectRow).join('')}</tbody></table>`;
     // Projects grouped by workspace; an owner's workspace shows even before its first project.
     const groups = data.workspaces
       .map((workspace) => ({ workspace, projects: data.projects.filter((project) => project.workspaceId === workspace.id) }))
       .filter((group) => group.workspace.owned || group.projects.length);
     const workspaceSections = groups.map(({ workspace, projects }) => `<div class="workspace-group"><div class="section-heading"><h3>${escapeHtml(workspace.name)}</h3><span>${workspace.owned ? 'Your workspace · ' : ''}${projects.length} ${projects.length === 1 ? 'project' : 'projects'}</span></div>
       ${workspace.owned ? workspaceUsage(workspace) : ''}
-      <div class="panel table-wrap stack-sm ${allViewerProjects ? 'viewer-table' : ''}">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>${slotsLeft(workspace) > 0 ? 'Create your first project to start tracking work.' : ''}</div>`}</div></div>`).join('');
+      <div class="panel table-wrap stack-sm ${allPartProjects ? 'part-table' : ''}">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>${slotsLeft(workspace) > 0 ? 'Create your first project to start tracking work.' : ''}</div>`}</div></div>`).join('');
     const noWorkspace = ownedWorkspaces().length ? '' : `<p class="contact-note">${NO_WORKSPACE}</p>`;
     $('#view').innerHTML = `<div class="content">
       <div class="page-title-row"><div><p class="eyebrow">Site overview</p><h1>Good ${new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'}.</h1><p class="subhead">A clear view of your active work and upcoming dates.</p></div></div>
-      <section class="overview-intro"><div class="intro-copy"><p class="eyebrow">Current workload</p><h2>${hasViewerProjects ? `${data.projects.length} projects in your workspace` : `${active} active ${active === 1 ? 'project' : 'projects'} across your sites`}</h2><p>${hasViewerProjects ? 'Track the work available to you and keep upcoming dates in view.' : 'Keep deadlines visible, resolve blocked work, and track each project from planning through completion.'}</p></div><div class="intro-right"><div><strong>${open.length}</strong><span>open tasks to move forward</span></div></div></section>
-      <section class="stats" aria-label="Summary"><div class="stat"><span>Total projects</span><strong>${data.projects.length}</strong><small>Available to you</small></div><div class="stat"><span>${hasViewerProjects ? 'Visible tasks' : 'Active projects'}</span><strong>${hasViewerProjects ? data.tasks.length : active}</strong><small>${hasViewerProjects ? 'In your workspace' : 'In progress now'}</small></div><div class="stat"><span>Due in 7 days</span><strong>${dueSoon}</strong><small>Open tasks</small></div><div class="stat"><span>Overdue tasks</span><strong>${overdue}</strong><small>Needs attention</small></div></section>
+      <section class="overview-intro"><div class="intro-copy"><p class="eyebrow">Current workload</p><h2>${hasPartProjects ? `${data.projects.length} projects in your workspace` : `${active} active ${active === 1 ? 'project' : 'projects'} across your sites`}</h2><p>${hasPartProjects ? 'Track the work available to you and keep upcoming dates in view.' : 'Keep deadlines visible, resolve blocked work, and track each project from planning through completion.'}</p></div><div class="intro-right"><div><strong>${open.length}</strong><span>open tasks to move forward</span></div></div></section>
+      <section class="stats" aria-label="Summary"><div class="stat"><span>Total projects</span><strong>${data.projects.length}</strong><small>Available to you</small></div><div class="stat"><span>${hasPartProjects ? 'Visible tasks' : 'Active projects'}</span><strong>${hasPartProjects ? data.tasks.length : active}</strong><small>${hasPartProjects ? 'In your workspace' : 'In progress now'}</small></div><div class="stat"><span>Due in 7 days</span><strong>${dueSoon}</strong><small>Open tasks</small></div><div class="stat"><span>Overdue tasks</span><strong>${overdue}</strong><small>Needs attention</small></div></section>
       <div class="section-heading"><h2>Projects</h2><span><label class="archived-filter"><input type="checkbox" id="archivedFilter" ${showArchived ? 'checked' : ''}> Archived</label> ${data.projects.length} total</span></div>${noWorkspace}
       ${workspaceSections || '<div class="panel"><div class="empty"><strong>No projects yet</strong>You will see a project here once someone adds you to it.</div></div>'}
       <div class="section-heading"><h2>Upcoming milestones</h2><span>Across all projects</span></div><div class="panel">${nextMilestones.length ? `<div class="mini-list">${nextMilestones.map((milestone) => milestoneRow(milestone, true)).join('')}</div>` : `<div class="empty"><strong>No upcoming milestones</strong>Add a milestone within a project to see it here.</div>`}</div>
@@ -283,16 +298,16 @@ import { leaveSystem, renderSystem } from './system.js';
     const project = data.projects.find((item) => item.id === milestone.projectId);
     const taskCount = data.tasks.filter((task) => task.milestoneId === milestone.id).length;
     const selected = selectedProjectId === milestone.projectId && taskMilestoneFilter === milestone.id;
-    return `<div class="milestone ${selected ? 'selected' : ''}"><div class="date-tile"><b>${date.toLocaleDateString(undefined, { month: 'short' })}</b><strong>${date.getDate()}</strong></div><div class="milestone-info"><button class="milestone-select" type="button" data-select-milestone="${escapeHtml(milestone.id)}" aria-pressed="${selected}" title="Show tasks for ${escapeHtml(milestone.name)}">${escapeHtml(milestone.name)}</button><span>${showProject ? escapeHtml(project?.name || 'Unknown project') : formatDate(milestone.due)} · ${taskCount} ${taskCount === 1 ? 'task' : 'tasks'}</span></div>${badge(milestone.status)}${!showProject ? `<div class="row-actions">${filesLink('milestone', milestone.id)}${can(milestone.projectId, 'milestones') ? `<button class="icon-button" type="button" data-edit-milestone="${escapeHtml(milestone.id)}" aria-label="Edit ${escapeHtml(milestone.name)}">⋯</button>` : ''}</div>` : ''}</div>`;
+    const assigned = milestone.assigneeUserIds?.length ? `<span class="milestone-people">Assigned: ${escapeHtml(peopleLabel(milestone.projectId, milestone.assigneeUserIds))}</span>` : '';
+    return `<div class="milestone ${selected ? 'selected' : ''}"><div class="date-tile"><b>${date.toLocaleDateString(undefined, { month: 'short' })}</b><strong>${date.getDate()}</strong></div><div class="milestone-info"><button class="milestone-select" type="button" data-select-milestone="${escapeHtml(milestone.id)}" aria-pressed="${selected}" title="Show tasks for ${escapeHtml(milestone.name)}">${escapeHtml(milestone.name)}</button><span>${showProject ? escapeHtml(project?.name || 'Unknown project') : formatDate(milestone.due)} · ${taskCount} ${taskCount === 1 ? 'task' : 'tasks'}</span>${showProject ? '' : assigned}</div>${badge(milestone.status)}${!showProject ? `<div class="row-actions">${filesLink('milestone', milestone.id)}${can(milestone.projectId, 'milestones') ? `<button class="icon-button" type="button" data-edit-milestone="${escapeHtml(milestone.id)}" aria-label="Edit ${escapeHtml(milestone.name)}">⋯</button>` : ''}</div>` : ''}</div>`;
   }
 
   function taskRow(task, milestones) {
-    // Everyone who sees a task or subtask may change its status and add notes;
-    // only those with the tasks permission edit the rest.
-    const editable = can(task.projectId, 'tasks');
-    const locked = isArchived(task.projectId);
-    const controls = `<div class="row-actions">${itemLinks('task', task.id)}<input class="task-check" type="checkbox" data-toggle-task="${escapeHtml(task.id)}" ${task.status === 'Done' ? 'checked' : ''} ${locked ? 'disabled' : ''} aria-label="Mark ${escapeHtml(task.name)} done">${editable ? `<button class="icon-button" type="button" data-edit-task="${escapeHtml(task.id)}" aria-label="Edit ${escapeHtml(task.name)}">⋯</button>` : ''}</div>`;
-    const status = editable || locked ? badge(task.status) : `<select class="status-select" data-task-status="${escapeHtml(task.id)}" aria-label="Status of ${escapeHtml(task.name)}">${['Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === task.status ? 'selected' : ''}>${option}</option>`).join('')}</select>`;
+    // The server's access on each item decides: edit opens the dialog, update
+    // changes the status and adds notes and files, read only looks.
+    const editable = canEdit(task);
+    const controls = `<div class="row-actions">${itemLinks('task', task.id)}<input class="task-check" type="checkbox" data-toggle-task="${escapeHtml(task.id)}" ${task.status === 'Done' ? 'checked' : ''} ${canUpdate(task) ? '' : 'disabled'} aria-label="Mark ${escapeHtml(task.name)} done">${editable ? `<button class="icon-button" type="button" data-edit-task="${escapeHtml(task.id)}" aria-label="Edit ${escapeHtml(task.name)}">⋯</button>` : ''}</div>`;
+    const status = task.access !== 'update' ? badge(task.status) : `<select class="status-select" data-task-status="${escapeHtml(task.id)}" aria-label="Status of ${escapeHtml(task.name)}">${['Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === task.status ? 'selected' : ''}>${option}</option>`).join('')}</select>`;
     const preds = task.predecessorTaskIds
       .map((predId) => data.tasks.find((candidate) => candidate.id === predId))
       .filter(Boolean);
@@ -301,7 +316,7 @@ import { leaveSystem, renderSystem } from './system.js';
       : '';
     const children = data.subtasks.filter((subtask) => subtask.taskId === task.id);
     const doneCount = children.filter((subtask) => subtask.status === 'Done').length;
-    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state"><input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} ${locked ? 'disabled' : ''} aria-label="Mark ${escapeHtml(subtask.name)} done"></span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${editable ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
+    const childRows = children.map((subtask) => `<div class="subtask-item" role="listitem"><span class="subtask-state"><input class="task-check" type="checkbox" data-toggle-subtask="${escapeHtml(subtask.id)}" ${subtask.status === 'Done' ? 'checked' : ''} ${canUpdate(subtask) ? '' : 'disabled'} aria-label="Mark ${escapeHtml(subtask.name)} done"></span><span class="subtask-body"><span class="subtask-name ${subtask.status === 'Done' ? 'done' : ''}">${escapeHtml(subtask.name)}</span><small>Owner: ${escapeHtml(subtaskOwnerLabel(subtask))}${subtask.crewLabel ? ` · ${escapeHtml(subtask.crewLabel)}` : ''} · ${escapeHtml(formatDue(subtask.due || task.due, subtask.status))}</small></span>${badge(subtask.status)}${itemLinks('subtask', subtask.id, { files: false })}${canEdit(subtask) ? `<button class="icon-button" type="button" data-edit-subtask="${escapeHtml(subtask.id)}" aria-label="Edit subtask ${escapeHtml(subtask.name)}">⋯</button>` : ''}</div>`).join('');
     const childList = children.length ? `<div class="subtask-list"><span class="subtask-summary">Subtasks · ${doneCount}/${children.length} done</span><div role="list">${childRows}</div></div>` : '';
     const addSubtask = editable ? `<button class="text-button add-subtask" type="button" data-add-subtask="${escapeHtml(task.id)}">＋ Add subtask</button>` : '';
     return `<tr><td><strong>${escapeHtml(task.name)}</strong>${task.blocked ? ' <span class="badge red">Blocked</span>' : ''}<span class="secondary">Milestone: ${escapeHtml(milestones.find((milestone) => milestone.id === task.milestoneId)?.name || 'Unknown milestone')}</span><span class="secondary priority ${escapeHtml(task.priority.toLowerCase())}">${escapeHtml(task.priority)} priority</span>${depLine}${childList}${addSubtask}</td><td>${escapeHtml(taskOwnerLabel(task))}</td><td><span class="${isOverdue(task.due) && task.status !== 'Done' ? 'due-overdue' : ''}">${escapeHtml(formatDue(task.due, task.status))}</span>${children.length ? '<span class="secondary">From subtasks</span>' : ''}${task.status === 'Done' && task.completedAt ? `<span class="secondary">Finished ${escapeHtml(formatDate(task.completedAt.slice(0, 10)))}</span>` : ''}</td><td>${status}</td><td>${controls}</td></tr>`;
@@ -362,12 +377,12 @@ import { leaveSystem, renderSystem } from './system.js';
     const ordered = sortTasks(filtered);
     const filtersActive = taskMilestoneFilter !== 'all' || taskFilter !== 'All tasks' || taskOwnerFilter !== 'all' || taskSearch;
     const emptyTaskTitle = !tasks.length ? !seesAll(project.id) ? 'No tasks assigned to you yet' : 'No tasks yet' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? 'No tasks under this milestone' : 'No tasks match this view';
-    const emptyTaskDetail = !tasks.length ? !seesAll(project.id) ? 'Your project editor can assign a task to you.' : milestones.length ? 'Add the first task for this project.' : 'Create a milestone before adding tasks.' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? can(project.id, 'tasks') ? 'Add a task to this milestone or show all tasks.' : 'Show all tasks or ask an editor for an assignment.' : 'Change the search or filters.';
+    const emptyTaskDetail = !tasks.length ? !seesAll(project.id) ? 'A project manager can assign work to you.' : milestones.length ? 'Add the first task for this project.' : 'Create a milestone before adding tasks.' : selectedMilestone && !tasks.some((task) => task.milestoneId === selectedMilestone.id) ? selectedMilestone.canAddTasks ? 'Add a task to this milestone or show all tasks.' : 'Show all tasks or ask a manager for an assignment.' : 'Change the search or filters.';
     const milestoneContextHtml = selectedMilestone ? `<div class="milestone-context">Showing tasks for <strong>${escapeHtml(selectedMilestone.name)}</strong><button type="button" data-clear-milestone="true">Show all tasks</button></div>` : '';
     const sortHtml = `<select id="taskSort" aria-label="Sort tasks">${[['due-asc', 'Due soonest'], ['due-desc', 'Due latest'], ['completed-desc', 'Recently finished'], ['priority', 'Priority']].map(([value, label]) => `<option value="${value}" ${taskSort === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
-    $('#view').innerHTML = `<div class="content"><div class="page-title-row"><div><p class="eyebrow">Project workspace</p><h1>${escapeHtml(project.name)}</h1><p class="subhead">${!seesAll(project.id) ? 'Assigned tasks only' : `${escapeHtml(project.location || 'Location not set')} &nbsp;•&nbsp; ${badge(project.stage)}`} <span class="role-label">${escapeHtml(project.role)}</span></p></div><div class="title-actions">${can(project.id, 'members') ? `<button class="button subtle" type="button" data-manage-members="${escapeHtml(project.id)}">People & access</button>` : ''}${can(project.id, 'project') ? `<button class="button subtle" type="button" data-edit-project="${escapeHtml(project.id)}">Edit project</button>` : ''}${can(project.id, 'project') && !project.archivedAt ? `<button class="button subtle" type="button" data-complete-project="${escapeHtml(project.id)}">${project.stage === 'Completed' ? 'Reopen' : 'Mark complete'}</button>` : ''}${can(project.id, 'archive') ? `<button class="button subtle" type="button" data-archive-project="${escapeHtml(project.id)}">${project.archivedAt ? 'Unarchive' : 'Archive'}</button>` : ''}</div></div>${project.archivedAt ? `<div class="archived-banner" role="status"><strong>Archived ${escapeHtml(new Date(project.archivedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))}.</strong> This project is read-only${can(project.id, 'archive') ? '. Unarchive it to make changes.' : '.'}</div>` : ''}
-      <section class="project-hero ${!seesAll(project.id) ? 'viewer-project-hero' : ''}">${!seesAll(project.id) ? '' : `<div class="hero-meta"><div><p>Project lead</p><strong>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</strong></div><div><p>Start date</p><strong>${formatDate(project.start)}</strong></div><div><p>Target finish</p><strong>${formatDate(project.end)}</strong></div></div>`}<div class="hero-progress"><p>${!seesAll(project.id) ? 'My task progress' : 'Task progress'}</p><strong>${progress(project.id)}%</strong>${progressBar(progress(project.id)).split('<div class="progress-label">')[0]}</div></section>
-      <div class="two-columns"><section id="tasksSection"><div class="section-heading"><h2>Tasks <span class="muted">(${filtersActive ? filtered.length + " of " + tasks.length : tasks.length})</span></h2>${can(project.id, 'tasks') ? '<button class="button primary" type="button" data-add="task">＋ Add task</button>' : ''}</div><div class="panel"><div class="panel-footer filter-row"><input class="search-input" id="taskSearch" type="search" placeholder="Search tasks" aria-label="Search tasks" value="${escapeHtml(taskSearch)}">${milestoneFilterHtml}<select id="taskFilter" aria-label="Filter tasks">${['All tasks', 'Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === taskFilter ? 'selected' : ''}>${option}</option>`).join('')}</select>${ownerFilterHtml}${sortHtml}</div>${milestoneContextHtml}<div class="table-wrap">${filtered.length ? `<table><thead><tr><th>Task</th><th>Owner / assignees</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${ordered.map((task) => taskRow(task, milestones)).join('')}</tbody></table>` : `<div class="empty"><strong>${emptyTaskTitle}</strong>${emptyTaskDetail}</div>`}</div></div>${deletedSection(project.id)}</section>
+    $('#view').innerHTML = `<div class="content"><div class="page-title-row"><div><p class="eyebrow">Project workspace</p><h1>${escapeHtml(project.name)}</h1><p class="subhead">${!seesAll(project.id) ? 'Your part only' : `${escapeHtml(project.location || 'Location not set')} &nbsp;•&nbsp; ${badge(project.stage)}`} <span class="role-label">${escapeHtml(roleLabel(project))}</span></p></div><div class="title-actions">${can(project.id, 'members') ? `<button class="button subtle" type="button" data-manage-members="${escapeHtml(project.id)}">People & access</button>` : ''}${can(project.id, 'project') ? `<button class="button subtle" type="button" data-edit-project="${escapeHtml(project.id)}">Edit project</button>` : ''}${can(project.id, 'project') && !project.archivedAt ? `<button class="button subtle" type="button" data-complete-project="${escapeHtml(project.id)}">${project.stage === 'Completed' ? 'Reopen' : 'Mark complete'}</button>` : ''}${can(project.id, 'archive') ? `<button class="button subtle" type="button" data-archive-project="${escapeHtml(project.id)}">${project.archivedAt ? 'Unarchive' : 'Archive'}</button>` : ''}</div></div>${project.archivedAt ? `<div class="archived-banner" role="status"><strong>Archived ${escapeHtml(new Date(project.archivedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }))}.</strong> This project is read-only${can(project.id, 'archive') ? '. Unarchive it to make changes.' : '.'}</div>` : ''}
+      <section class="project-hero ${!seesAll(project.id) ? 'part-project-hero' : ''}">${!seesAll(project.id) ? '' : `<div class="hero-meta"><div><p>Project lead</p><strong>${escapeHtml(project.leadName || project.lead || 'Unassigned')}</strong></div><div><p>Start date</p><strong>${formatDate(project.start)}</strong></div><div><p>Target finish</p><strong>${formatDate(project.end)}</strong></div></div>`}<div class="hero-progress"><p>${!seesAll(project.id) ? 'My task progress' : 'Task progress'}</p><strong>${progress(project.id)}%</strong>${progressBar(progress(project.id)).split('<div class="progress-label">')[0]}</div></section>
+      <div class="two-columns"><section id="tasksSection"><div class="section-heading"><h2>Tasks <span class="muted">(${filtersActive ? filtered.length + " of " + tasks.length : tasks.length})</span></h2>${canAddTask(project.id) ? '<button class="button primary" type="button" data-add="task">＋ Add task</button>' : ''}</div><div class="panel"><div class="panel-footer filter-row"><input class="search-input" id="taskSearch" type="search" placeholder="Search tasks" aria-label="Search tasks" value="${escapeHtml(taskSearch)}">${milestoneFilterHtml}<select id="taskFilter" aria-label="Filter tasks">${['All tasks', 'Not started', 'In progress', 'Blocked', 'Done'].map((option) => `<option ${option === taskFilter ? 'selected' : ''}>${option}</option>`).join('')}</select>${ownerFilterHtml}${sortHtml}</div>${milestoneContextHtml}<div class="table-wrap">${filtered.length ? `<table><thead><tr><th>Task</th><th>Owner / assignees</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>${ordered.map((task) => taskRow(task, milestones)).join('')}</tbody></table>` : `<div class="empty"><strong>${emptyTaskTitle}</strong>${emptyTaskDetail}</div>`}</div></div>${deletedSection(project.id)}</section>
       <section><div class="section-heading"><h2>Milestones <span class="muted">(${milestones.length})</span></h2>${can(project.id, 'milestones') ? '<button class="button" type="button" data-add="milestone">＋ Add</button>' : ''}</div><div class="panel">${milestones.length ? `<div class="mini-list">${milestones.map((milestone) => milestoneRow(milestone)).join('')}</div>` : `<div class="empty"><strong>No milestones yet</strong>${can(project.id, 'milestones') ? 'Add a target date to map the schedule.' : ''}</div>`}</div></section></div></div>`;
   }
 
@@ -414,7 +429,9 @@ import { leaveSystem, renderSystem } from './system.js';
     if (type === 'project' && !item && !canCreateProjects()) { toast(NO_SLOT); return; }
     if (type === 'project' && item && !can(item.id, 'project')) return;
     if (type === 'milestone' && !can(projectId, 'milestones')) return;
-    if (type === 'task' && !can(projectId, 'tasks')) return;
+    if (type === 'task' && !(item ? canEdit(item) : canAddTask(projectId))) return;
+    // A member who plans edits their own tasks but never chooses who does them.
+    const planner = type === 'task' && !can(projectId, 'tasks');
     const dialog = $(`#${type}Dialog`);
     const form = $(`#${type}Form`);
     form.reset();
@@ -425,15 +442,17 @@ import { leaveSystem, renderSystem } from './system.js';
     form.elements.id.value = item?.id || '';
     if (type !== 'project') form.elements.projectId.value = item?.projectId || selectedProjectId;
     if (type === 'task') {
-      const milestones = projectMilestones(form.elements.projectId.value).sort((a, b) => a.due.localeCompare(b.due));
+      const milestones = projectMilestones(form.elements.projectId.value)
+        // A member adds tasks under milestones marked canAddTasks and never moves one.
+        .filter((milestone) => !planner || (item ? milestone.id === item.milestoneId : milestone.canAddTasks))
+        .sort((a, b) => a.due.localeCompare(b.due));
       form.elements.milestoneId.innerHTML = `<option value="">Select milestone</option>${milestones.map((milestone) => `<option value="${escapeHtml(milestone.id)}">${escapeHtml(milestone.name)}</option>`).join('')}`;
-      try {
-        const members = await ensureMembers(form.elements.projectId.value);
-        const assigned = new Set(item?.assigneeUserIds || []);
-        $('#assigneeOptions').innerHTML = members.length
-          ? members.map((member) => `<label class="assignee-option"><input type="checkbox" name="assigneeUserIds" value="${escapeHtml(member.userId)}" ${assigned.has(member.userId) ? 'checked' : ''}><span>${escapeHtml(memberName(member))}<small>${member.pending ? 'Invited · ' : ''}${escapeHtml(member.role)}</small></span></label>`).join('')
-          : '<p class="muted">Invite someone to assign them tasks.</p>';
-      } catch (error) { toast(error.message); return; }
+      $('#assigneeOptions').closest('fieldset').hidden = planner;
+      if (planner) $('#assigneeOptions').replaceChildren();
+      else {
+        try { $('#assigneeOptions').innerHTML = assigneeChecks(await ensureMembers(form.elements.projectId.value), item?.assigneeUserIds, 'tasks'); }
+        catch (error) { toast(error.message); return; }
+      }
       const otherTasks = projectTasks(form.elements.projectId.value)
         .filter((candidate) => candidate.id !== item?.id)
         .sort((a, b) => a.due.localeCompare(b.due) || a.name.localeCompare(b.name));
@@ -442,13 +461,17 @@ import { leaveSystem, renderSystem } from './system.js';
         ? otherTasks.map((candidate) => `<label class="assignee-option"><input type="checkbox" name="predecessorTaskIds" value="${escapeHtml(candidate.id)}" ${predecessorSet.has(candidate.id) ? 'checked' : ''}><span>${escapeHtml(candidate.name)}<small>${escapeHtml(candidate.status)} · ${escapeHtml(formatDue(candidate.due, candidate.status))}</small></span></label>`).join('')
         : '<p class="muted">No other tasks in this project yet.</p>';
     }
+    if (type === 'milestone') {
+      try { $('#milestoneAssigneeOptions').innerHTML = assigneeChecks(await ensureMembers(form.elements.projectId.value), item?.assigneeUserIds, 'milestones'); }
+      catch (error) { toast(error.message); return; }
+    }
     if (item) Object.keys(item).forEach((key) => { if (key !== 'assigneeUserIds' && key !== 'predecessorTaskIds' && form.elements[key]) form.elements[key].value = item[key]; });
     else if (type === 'project') { form.elements.start.value = localDate(); form.elements.end.value = localDate(90); }
     else form.elements.due.value = localDate(7);
     if (type === 'task' && !item && taskMilestoneFilter !== 'all') form.elements.milestoneId.value = taskMilestoneFilter;
-    // Changing the lead makes a co-owner, so only owners may; the field is sent only when it changed.
+    // Naming a lead makes a co-owner, so only the primary owner may; the field is sent only when it changed.
     if (type === 'project') {
-      form.elements.leadEmail.readOnly = Boolean(item) && !can(item.id, 'owners');
+      form.elements.leadEmail.readOnly = Boolean(item) && !can(item.id, 'coOwners');
       form.dataset.leadEmail = form.elements.leadEmail.value;
       // A new project takes a slot in a workspace you own; the choice shows only when there are several.
       const open = ownedWorkspaces().filter((workspace) => slotsLeft(workspace) > 0);
@@ -481,8 +504,18 @@ import { leaveSystem, renderSystem } from './system.js';
     form.querySelector('input[name="name"]').focus();
   }
 
+  // Checkboxes for assigning people (and pending invitations) to a task or milestone.
+  function assigneeChecks(members, assigneeIds = [], what) {
+    const assigned = new Set(assigneeIds);
+    return members.length
+      ? members.map((member) => `<label class="assignee-option"><input type="checkbox" name="assigneeUserIds" value="${escapeHtml(member.userId)}" ${assigned.has(member.userId) ? 'checked' : ''}><span>${escapeHtml(memberName(member))}<small>${member.pending ? 'Invited · ' : ''}${escapeHtml(member.role)}</small></span></label>`).join('')
+      : `<p class="muted">Invite someone to assign them ${what}.</p>`;
+  }
+
   async function openSubtaskDialog(task, item = null) {
-    if (!task || !can(task.projectId, 'tasks') || (item && item.taskId !== task.id)) return;
+    if (!task || !canEdit(item || task) || (item && item.taskId !== task.id)) return;
+    // A member who plans adds and edits subtasks; the ones they add are theirs.
+    const planner = !can(task.projectId, 'tasks');
     const form = $('#subtaskForm');
     form.reset();
     const error = form.querySelector('.form-error');
@@ -491,11 +524,17 @@ import { leaveSystem, renderSystem } from './system.js';
     form.elements.taskId.value = task.id;
     form.elements.name.value = item?.name || '';
     form.elements.due.value = item?.due || task.due;
-    try {
-      const members = await ensureMembers(task.projectId);
-      form.elements.ownerAssigneeId.innerHTML = `<option value="">Select owner</option>${members.map((member) => `<option value="${escapeHtml(member.userId)}">${escapeHtml(memberLabel(member))}</option>`).join('')}`;
-      form.elements.ownerAssigneeId.value = item?.ownerAssigneeId || '';
-    } catch (error) { toast(error.message); return; }
+    const owner = form.elements.ownerAssigneeId;
+    owner.closest('label').hidden = planner;
+    owner.required = !planner;
+    if (planner) owner.replaceChildren();
+    else {
+      try {
+        const members = await ensureMembers(task.projectId);
+        owner.innerHTML = `<option value="">Select owner</option>${members.map((member) => `<option value="${escapeHtml(member.userId)}">${escapeHtml(memberLabel(member))}</option>`).join('')}`;
+        owner.value = item?.ownerAssigneeId || '';
+      } catch (error) { toast(error.message); return; }
+    }
     form.elements.crewLabel.value = item?.crewLabel || '';
     form.elements.status.value = item?.status || 'Not started';
     $('#subtaskParent').textContent = `Under ${task.name}`;
@@ -527,7 +566,7 @@ import { leaveSystem, renderSystem } from './system.js';
     dialog.dataset.parentType = parentType;
     dialog.dataset.parentId = parentId;
     renderNotes(parentType, parentId);
-    $('#noteForm').hidden = isArchived(item.projectId);
+    $('#noteForm').hidden = !canUpdate(item);
     $('#notesDialogTitle').textContent = `Notes · ${item.name}`;
     dialog.showModal();
   }
@@ -562,7 +601,7 @@ import { leaveSystem, renderSystem } from './system.js';
     dialog.dataset.parentId = parentId;
     renderFiles(parentType, parentId);
     $('#filesDialogTitle').textContent = `Files · ${item.name}`;
-    $('#fileForm').hidden = isArchived(item.projectId) || (parentType === 'milestone' && !can(item.projectId, 'tasks'));
+    $('#fileForm').hidden = parentType === 'milestone' ? !can(item.projectId, 'tasks') : !canUpdate(item);
     dialog.showModal();
   }
 
@@ -582,13 +621,19 @@ import { leaveSystem, renderSystem } from './system.js';
     await refreshWorkspace(`${type[0].toUpperCase() + type.slice(1)} saved`);
   }
 
+  // A member's two switches as plain toggles, disabled where the caller can't change them.
+  const SWITCHES = [['seesAll', 'Sees the whole project'], ['plans', 'Can plan their own work']];
+  const switchToggles = (id, grant, enabled) => `<div class="member-switches">${SWITCHES.map(([key, label]) => `<label class="switch"><input type="checkbox" data-member-switch="${id}" data-switch="${key}" ${grant[key] ? 'checked' : ''} ${enabled ? '' : 'disabled'}><span>${label}</span></label>`).join('')}</div>`;
+
   function renderMembers(projectId, response) {
     membersByProject.set(projectId, assignableMembers(response));
     const primaryId = projectFor(projectId)?.primaryOwnerId;
-    const roles = ['viewer', 'editor', ...(can(projectId, 'owners') ? ['manager', 'owner'] : [])];
+    // Managers change members; owners make managers too; only the primary owner makes co-owners.
+    const roles = ['member', ...(can(projectId, 'owners') ? ['manager'] : []), ...(can(projectId, 'coOwners') ? ['owner'] : [])];
     const title = (role) => role[0].toUpperCase() + role.slice(1);
     const tag = (label) => `<span class="badge blue">${label}</span>`;
-    const rows = response.members.map(({ userId, role, ...member }) => {
+    const rows = response.members.map(({ userId, ...member }) => {
+      const { role } = member;
       const name = escapeHtml(memberName(member));
       const id = escapeHtml(userId);
       // The same rules as memberChange on the server.
@@ -597,10 +642,11 @@ import { leaveSystem, renderSystem } from './system.js';
       if (userId === primaryId) controls = tag('Primary owner');
       else if (role === 'owner' && userId === currentUser?.id) controls = `${tag('Owner')}<button class="button subtle" type="button" data-step-down="${id}">Step down</button>`;
       else if (!changeable) controls = tag(title(role));
-      else controls = `<select data-member-role="${id}" data-member-name="${name}" aria-label="Role for ${name}">${roles.map((value) => `<option value="${value}" ${role === value ? 'selected' : ''}>${title(value)}</option>`).join('')}</select><button class="icon-button" type="button" data-remove-member="${id}" aria-label="Remove ${name}">×</button>`;
-      return `<div class="member-row"><div><strong>${name}</strong><span>@${escapeHtml(member.username)}${member.email ? ` · ${escapeHtml(member.email)}` : ''}</span></div><div class="member-controls">${controls}</div></div>`;
+      else controls = `<select data-member-role="${id}" data-member-name="${name}" aria-label="Role for ${name}">${[...new Set([...roles, role])].map((value) => `<option value="${value}" ${role === value ? 'selected' : ''}>${title(value)}</option>`).join('')}</select><button class="icon-button" type="button" data-remove-member="${id}" aria-label="Remove ${name}">×</button>`;
+      const switches = role === 'member' ? switchToggles(id, member, changeable && userId !== currentUser?.id) : '';
+      return `<div class="member-row"><div><strong>${name}</strong><span>@${escapeHtml(member.username)}${member.email ? ` · ${escapeHtml(member.email)}` : ''}</span>${switches}</div><div class="member-controls">${controls}</div></div>`;
     });
-    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.email)}</strong><span>Invitation pending</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span>${!needsOwner(invite.role) || can(projectId, 'owners') ? `<button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button>` : ''}</div></div>`);
+    const invitations = response.invitations.map((invite) => `<div class="member-row"><div><strong>${escapeHtml(invite.email)}</strong><span>Invitation pending${invite.role === 'member' ? ` · ${escapeHtml(switchesLabel(invite))}` : ''}</span></div><div class="member-controls"><span class="badge amber">${escapeHtml(invite.role)}</span>${!needsOwner(invite.role) || can(projectId, 'owners') ? `<button class="button subtle" type="button" data-revoke-invitation="${escapeHtml(invite.id)}">Cancel</button>` : ''}</div></div>`);
     $('#membersList').innerHTML = `<h3>Project members</h3>${rows.length ? rows.join('') : '<p class="muted">No members yet.</p>'}${invitations.length ? `<h3>Invitations</h3>${invitations.join('')}` : ''}`;
     $('#membersDialog').dataset.projectId = projectId;
   }
@@ -624,6 +670,8 @@ import { leaveSystem, renderSystem } from './system.js';
     try { contacts = (await api.contacts(projectId)).contacts; } catch { contacts = []; }
     $('#contactOptions').innerHTML = contacts.map((contact) => `<option value="${escapeHtml(contact.email)}">${escapeHtml(contact.name)}</option>`).join('');
   }
+  // The switches apply only to a member.
+  const showInviteSwitches = () => { $('#inviteSwitches').hidden = $('#inviteForm').elements.role.value !== 'member'; };
   const showInviteHint = () => {
     const email = $('#inviteForm').elements.email.value.trim().toLowerCase();
     const contact = contacts.find((item) => item.email === email);
@@ -636,6 +684,7 @@ import { leaveSystem, renderSystem } from './system.js';
       const [response] = await Promise.all([api.members(projectId), loadContacts(projectId)]);
       renderMembers(projectId, response);
       $('#inviteForm').reset();
+      showInviteSwitches();
       const manager = $('#inviteForm').elements.role.querySelector('option[value="manager"]');
       manager.hidden = manager.disabled = !can(projectId, 'owners');
       showInviteHint();
@@ -669,7 +718,7 @@ import { leaveSystem, renderSystem } from './system.js';
     }
     if (target.dataset.clearMilestone) { taskMilestoneFilter = 'all'; resetTaskRefinements(); render(); return; }
     if (target.dataset.add) {
-      if (target.dataset.add === 'task' && !can(selectedProjectId, 'tasks')) return;
+      if (target.dataset.add === 'task' && !canAddTask(selectedProjectId)) return;
       if (target.dataset.add === 'milestone' && !can(selectedProjectId, 'milestones')) return;
       if (target.dataset.add === 'task' && !projectMilestones(selectedProjectId).length) {
         toast(can(selectedProjectId, 'milestones') ? 'Create a milestone before adding tasks' : 'Ask a project manager to create a milestone first');
@@ -743,7 +792,7 @@ import { leaveSystem, renderSystem } from './system.js';
     if (target.dataset.stepDown) {
       const projectId = $('#membersDialog').dataset.projectId;
       if (!confirm('Step down to manager? Another owner can make you an owner again.')) return;
-      return memberAction(projectId, () => api.updateMember(projectId, target.dataset.stepDown, 'manager'), 'You are now a manager');
+      return memberAction(projectId, () => api.updateMember(projectId, target.dataset.stepDown, { role: 'manager' }), 'You are now a manager');
     }
     if (target.dataset.removeMember) {
       const projectId = $('#membersDialog').dataset.projectId;
@@ -801,8 +850,17 @@ import { leaveSystem, renderSystem } from './system.js';
         select.value = [...select.options].find((option) => option.defaultSelected).value;
         return;
       }
-      await memberAction(projectId, () => api.updateMember(projectId, select.dataset.memberRole, select.value), 'Role updated');
+      await memberAction(projectId, () => api.updateMember(projectId, select.dataset.memberRole, { role: select.value }), 'Role updated');
     }
+    if (event.target.dataset.memberSwitch) {
+      const projectId = $('#membersDialog').dataset.projectId;
+      if (!can(projectId, 'members')) return;
+      const userId = event.target.dataset.memberSwitch;
+      const grant = { role: 'member' };
+      document.querySelectorAll(`[data-member-switch="${CSS.escape(userId)}"]`).forEach((input) => { grant[input.dataset.switch] = input.checked; });
+      await memberAction(projectId, () => api.updateMember(projectId, userId, grant), 'Access updated');
+    }
+    if (event.target === $('#inviteForm').elements.role) showInviteSwitches();
   });
   // toggle doesn't bubble, so listen in the capture phase.
   document.addEventListener('toggle', async (event) => {
@@ -827,10 +885,10 @@ import { leaveSystem, renderSystem } from './system.js';
     $(`#${type}Form`).addEventListener('submit', async (event) => {
       event.preventDefault();
       const values = Object.fromEntries(new FormData(event.target));
-      if (type === 'task') {
-        values.assigneeUserIds = new FormData(event.target).getAll('assigneeUserIds');
-        values.predecessorTaskIds = new FormData(event.target).getAll('predecessorTaskIds');
-      }
+      if (type === 'task' || type === 'milestone') values.assigneeUserIds = new FormData(event.target).getAll('assigneeUserIds');
+      if (type === 'task') values.predecessorTaskIds = new FormData(event.target).getAll('predecessorTaskIds');
+      // Only owners and managers choose who does the work.
+      if (type === 'task' && !can(values.projectId, 'tasks')) delete values.assigneeUserIds;
       if (type === 'project' && values.leadEmail === event.target.dataset.leadEmail) delete values.leadEmail;
       if (type === 'project' && values.end < values.start) { showFormError(event.target, 'Target finish must be after start date'); return; }
       if (type === 'task' && !data.milestones.some((milestone) => milestone.id === values.milestoneId && milestone.projectId === values.projectId)) {
@@ -875,7 +933,9 @@ import { leaveSystem, renderSystem } from './system.js';
     const form = event.target;
     const { id, taskId, name, due, ownerAssigneeId, crewLabel, status } = Object.fromEntries(new FormData(form));
     const task = data.tasks.find((item) => item.id === taskId);
-    if (!task || !can(task.projectId, 'tasks')) return;
+    if (!task || !canEdit(task)) return;
+    // A member who plans owns the subtasks they add, so the owner isn't sent.
+    const owner = can(task.projectId, 'tasks') ? { ownerAssigneeId } : {};
     const button = form.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
@@ -883,10 +943,10 @@ import { leaveSystem, renderSystem } from './system.js';
         const subtask = data.subtasks.find((item) => item.id === id && item.taskId === taskId);
         if (!subtask) throw new Error('Subtask changed elsewhere. Refresh and try again');
         await runMutation(() => api.update('subtask', id, {
-          name, due, ownerAssigneeId, crewLabel, status, version: subtask.version,
+          name, due, ...owner, crewLabel, status, version: subtask.version,
         }), 'Subtask saved');
       } else {
-        await runMutation(() => api.create('subtask', { taskId, name, due, ownerAssigneeId, crewLabel, status }), 'Subtask added');
+        await runMutation(() => api.create('subtask', { taskId, name, due, ...owner, crewLabel, status }), 'Subtask added');
       }
       $('#subtaskDialog').close();
     } catch (error) { showFormError(form, error.message); }
@@ -944,14 +1004,16 @@ import { leaveSystem, renderSystem } from './system.js';
     event.preventDefault();
     const projectId = $('#membersDialog').dataset.projectId;
     if (!can(projectId, 'members')) return;
-    const values = Object.fromEntries(new FormData(event.target));
+    const { email, role, seesAll, plans } = Object.fromEntries(new FormData(event.target));
+    const values = { email, role, seesAll: role === 'member' && Boolean(seesAll), plans: role === 'member' && Boolean(plans) };
     const button = event.target.querySelector('button[type="submit"]');
     button.disabled = true;
     try {
-      const invite = await api.invite(projectId, values);
+      await api.invite(projectId, values);
       const [response] = await Promise.all([api.members(projectId), loadContacts(projectId)]);
       renderMembers(projectId, response);
       event.target.reset();
+      showInviteSwitches();
       showInviteHint();
       toast(`Invitation sent to ${values.email.trim()}`);
     } catch (error) { showFormError(event.target, error.message); }

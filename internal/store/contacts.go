@@ -22,8 +22,8 @@ func (s *Store) Contacts(ctx context.Context, userID, projectID string) ([]Conta
 	err := s.db.Read(ctx, func(tx db.Tx) error {
 		scope, scopeArg := ownedBy, userID
 		if projectID != "" {
-			role, err := projectRole(ctx, tx, projectID, userID)
-			if err != nil || !can(role, PermMembers) {
+			a, err := projectAccess(ctx, tx, projectID, userID)
+			if err != nil || !a.can(PermMembers) {
 				return err
 			}
 			scope, scopeArg = `SELECT id FROM projects WHERE workspace_id = (SELECT workspace_id FROM projects WHERE id = ?)`, projectID
@@ -33,7 +33,7 @@ func (s *Store) Contacts(ctx context.Context, userID, projectID string) ([]Conta
 			`SELECT DISTINCT u.email, u.name FROM project_memberships mine
 			JOIN project_memberships m ON m.project_id = mine.project_id
 			JOIN users u ON u.id = m.user_id
-			WHERE mine.user_id = ? AND mine.role IN (`+rolesWith(PermMembers)+`) AND m.user_id <> ?
+			WHERE mine.user_id = ? AND `+holds("mine", PermMembers)+` AND m.user_id <> ?
 				AND mine.project_id IN (`+scope+`)
 				AND m.user_id NOT IN (SELECT user_id FROM project_memberships WHERE project_id = ?)
 			ORDER BY u.name, u.email`, userID, userID, scopeArg, projectID)

@@ -53,7 +53,7 @@ type seedTask struct {
 	ms, name, crew string
 	due            int
 	status, prio   string
-	assign         []string // "owner", "editor", "viewer"
+	assign         []string // "owner", "planner", "crew"
 	preds          []string // names of earlier tasks
 	doneAgo        int
 }
@@ -84,13 +84,16 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		}
 		err = nil
 		owner = users[0][1]
+		// The planner is a member who sees the whole project and plans their
+		// part; the crew member sees and updates only their part.
 		people := map[string]string{"owner": users[0][0]}
 		if len(users) > 1 {
-			people["editor"] = users[1][0]
+			people["planner"] = users[1][0]
 		}
 		if len(users) > 2 {
-			people["viewer"] = users[2][0]
+			people["crew"] = users[2][0]
 		}
+		planner, crew := Grant{Role: MemberRole, SeesAll: true, Plans: true}, Grant{Role: MemberRole}
 		if workspaceID == "" {
 			workspaceID = db.NewID()
 			if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (id, name, owner_user_id, created_at) VALUES (?, ?, ?, ?)`, workspaceID, demoWorkspace, people["owner"], db.Now()); err != nil {
@@ -128,14 +131,14 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 			exec(`INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				db.NewID(), projectID, parentType, parentID, body, people["owner"], now)
 		}
-		project := func(name, location, lead string, start, end int, stage string, members map[string]Role) string {
+		project := func(name, location, lead string, start, end int, stage string, members map[string]Grant) string {
 			id := db.NewID()
 			exec(`INSERT INTO projects (id, workspace_id, name, location, lead, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, workspaceID, name, location, lead, day(start), day(end), stage, people["owner"], people["owner"], now, now)
 			exec(`INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)`, id, people["owner"], now)
-			for who, role := range members {
+			for who, g := range members {
 				if people[who] != "" {
-					exec(`INSERT INTO project_memberships (project_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`, id, people[who], role, now)
+					exec(`INSERT INTO project_memberships (project_id, user_id, role, sees_all, plans, created_at) VALUES (?, ?, ?, ?, ?, ?)`, id, people[who], g.Role, g.SeesAll, g.Plans, now)
 				}
 			}
 			return id
@@ -184,13 +187,13 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		}
 
 		// Riverside Medical Centre
-		p1 := project("Riverside Medical Centre", "Lagos", "Eng. Ada", -60, 120, "In progress", map[string]Role{"editor": Editor})
+		p1 := project("Riverside Medical Centre", "Lagos", "Eng. Ada", -60, 120, "In progress", map[string]Grant{"planner": planner})
 		m1 := milestones(p1, [3]any{"Site preparation", -35, "Complete"}, [3]any{"Foundation", 5, "At risk"}, [3]any{"Structure", 45, "Upcoming"}, [3]any{"Handover", 105, "Upcoming"})
 		t1 := tasks(p1, m1,
 			seedTask{ms: "Site preparation", name: "Clear and level site", crew: "Earthworks", due: -36, status: "Done", prio: "Critical", assign: []string{"owner"}, doneAgo: -33},
 			seedTask{ms: "Site preparation", name: "Set up site office", crew: "Logistics", due: -32, status: "Done", prio: "Normal", doneAgo: -30},
 			seedTask{ms: "Site preparation", name: "Site safety induction", crew: "HSE", due: -30, status: "Done", prio: "High", doneAgo: -28},
-			seedTask{ms: "Foundation", name: "Excavate footings", crew: "Earthworks", due: 8, status: "In progress", prio: "Critical", assign: []string{"owner", "editor"}},
+			seedTask{ms: "Foundation", name: "Excavate footings", crew: "Earthworks", due: 8, status: "In progress", prio: "Critical", assign: []string{"owner", "planner"}},
 			seedTask{ms: "Foundation", name: "Pour foundation concrete", crew: "Concrete", due: 12, status: "Blocked", prio: "High", preds: []string{"Excavate footings"}},
 			seedTask{ms: "Foundation", name: "Apply tanking / waterproofing", crew: "Waterproofing", due: 16, status: "Not started", prio: "Normal", preds: []string{"Pour foundation concrete"}},
 			seedTask{ms: "Structure", name: "Erect structural columns", crew: "Steel", due: 45, status: "Not started", prio: "High"},
@@ -201,7 +204,7 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		)
 		excavate := t1["Excavate footings"]
 		subtask(p1, excavate, "Mark out grid lines", -4, "owner", "Survey", "Done")
-		machine := subtask(p1, excavate, "Machine excavation", 4, "editor", "Earthworks", "In progress")
+		machine := subtask(p1, excavate, "Machine excavation", 4, "planner", "Earthworks", "In progress")
 		subtask(p1, excavate, "Hand-dig service trenches", 8, "owner", "Groundworks", "Not started")
 		note(p1, "task", excavate, "Ground water encountered at 2.1m — pump installed and running.")
 		note(p1, "task", excavate, "Engineer sign-off required before pouring concrete.")
@@ -213,11 +216,15 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		file(p1, "task", t1["Roof slab pour"], "roof-slab-notes.txt", "text/plain", []byte("Roof slab pour notes\n- 120m3 C35/45\n- Cure 7 days\n"))
 
 		// Harbour Bridge Retrofit
-		p2 := project("Harbour Bridge Retrofit", "Port", "M. Okoro", -90, 80, "In progress", map[string]Role{"viewer": Viewer})
+		p2 := project("Harbour Bridge Retrofit", "Port", "M. Okoro", -90, 80, "In progress", map[string]Grant{"crew": crew})
 		m2 := milestones(p2, [3]any{"Survey & design", -70, "Complete"}, [3]any{"Deck repairs", 20, "At risk"}, [3]any{"Cable replacement", 65, "Upcoming"})
-		jointsAssignee := "viewer"
-		if people["viewer"] == "" {
+		jointsAssignee := "crew"
+		if people["crew"] == "" {
 			jointsAssignee = "owner"
+		}
+		// The crew member has the cable replacement: every task under it is theirs.
+		if people["crew"] != "" {
+			exec(`INSERT INTO milestone_assignments (project_id, milestone_id, user_id, created_at) VALUES (?, ?, ?, ?)`, p2, m2["Cable replacement"], people["crew"], now)
 		}
 		t2 := tasks(p2, m2,
 			seedTask{ms: "Survey & design", name: "Topographic survey", crew: "Survey", due: -62, status: "Done", prio: "Normal", doneAgo: -60},
@@ -235,14 +242,14 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		file(p2, "task", joints, "bridge-joint-photo.png", "image/png", png1px)
 
 		// Northgate Apartments
-		northgateGuest := map[string]Role{"viewer": Viewer}
-		if people["viewer"] == "" {
-			northgateGuest = map[string]Role{"editor": Viewer}
+		northgateGuest := map[string]Grant{"crew": crew}
+		if people["crew"] == "" {
+			northgateGuest = map[string]Grant{"planner": crew}
 		}
 		p3 := project("Northgate Apartments", "Northgate", "S. Patel", 10, 300, "Planning", northgateGuest)
 		m3 := milestones(p3, [3]any{"Planning & permits", 15, "Upcoming"}, [3]any{"Groundworks", 75, "Upcoming"})
 		t3 := tasks(p3, m3,
-			seedTask{ms: "Planning & permits", name: "Submit planning application", crew: "Consultants", due: 12, status: "Not started", prio: "High", assign: []string{"viewer"}},
+			seedTask{ms: "Planning & permits", name: "Submit planning application", crew: "Consultants", due: 12, status: "Not started", prio: "High", assign: []string{"crew"}},
 			seedTask{ms: "Planning & permits", name: "Geotechnical survey", crew: "Survey", due: 18, status: "Not started", prio: "Normal"},
 			seedTask{ms: "Planning & permits", name: "Appoint main contractor", crew: "Procurement", due: 30, status: "Not started", prio: "High", preds: []string{"Submit planning application"}},
 			seedTask{ms: "Groundworks", name: "Piling works", crew: "Groundworks", due: 75, status: "Not started", prio: "Critical", preds: []string{"Submit planning application"}},
@@ -252,14 +259,14 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		file(p3, "task", planning, "planning-application.txt", "text/plain", []byte("Planning application draft\n"))
 
 		// City Library Renovation
-		p4 := project("City Library Renovation", "City Centre", "L. Chen", -120, -10, "On hold", map[string]Role{"viewer": Viewer})
+		p4 := project("City Library Renovation", "City Centre", "L. Chen", -120, -10, "On hold", map[string]Grant{"crew": crew})
 		m4 := milestones(p4, [3]any{"Strip-out", -95, "Complete"}, [3]any{"Fit-out", -15, "Complete"})
 		t4 := tasks(p4, m4,
 			seedTask{ms: "Strip-out", name: "Strip out shelving", crew: "Demolition", due: -97, status: "Done", prio: "Normal", doneAgo: -90},
 			seedTask{ms: "Strip-out", name: "Asbestos survey & removal", crew: "Specialist", due: -88, status: "Done", prio: "Critical", doneAgo: -85},
 			seedTask{ms: "Fit-out", name: "Install raised flooring", crew: "Fit-out", due: -32, status: "Done", prio: "Normal", doneAgo: -30},
 			seedTask{ms: "Fit-out", name: "Install new shelving", crew: "Joinery", due: -20, status: "Done", prio: "High", doneAgo: -18},
-			seedTask{ms: "Fit-out", name: "Install signage", crew: "Fit-out", due: -5, status: "Blocked", prio: "Normal", assign: []string{"viewer"}},
+			seedTask{ms: "Fit-out", name: "Install signage", crew: "Fit-out", due: -5, status: "Blocked", prio: "Normal", assign: []string{"crew"}},
 		)
 		note(p4, "task", t4["Install signage"], "Signage artwork pending client approval.")
 		file(p4, "task", t4["Install signage"], "signage-layout.png", "image/png", png1px)
@@ -290,7 +297,7 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		taskIDs, err := list(ctx, tx, scanString, `SELECT id FROM tasks`)
 		for _, id := range taskIDs {
 			if err == nil {
-				err = syncTaskDeadline(ctx, tx, id)
+				err = syncTaskDeadline(ctx, tx, id, nil) // the demo data has no history
 			}
 		}
 		return err

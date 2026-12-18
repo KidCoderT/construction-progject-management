@@ -55,7 +55,8 @@ export const api = {
   members: (projectId) => request(`/projects/${segment(projectId)}/members`),
   invite: (projectId, values) => request(`/projects/${segment(projectId)}/invitations`, { method: 'POST', body: values }),
   revokeInvitation: (projectId, invitationId) => request(`/projects/${segment(projectId)}/invitations/${segment(invitationId)}`, { method: 'DELETE' }),
-  updateMember: (projectId, userId, role) => request(`/projects/${segment(projectId)}/members/${segment(userId)}`, { method: 'PATCH', body: { role } }),
+  // grant is { role, seesAll, plans }; the switches matter only for a member.
+  updateMember: (projectId, userId, grant) => request(`/projects/${segment(projectId)}/members/${segment(userId)}`, { method: 'PATCH', body: grant }),
   removeMember: (projectId, userId) => request(`/projects/${segment(projectId)}/members/${segment(userId)}`, { method: 'DELETE' }),
   contacts: (projectId) => request(`/contacts${projectId ? `?project=${segment(projectId)}` : ''}`),
   invitation: (token) => request(`/invitations/${segment(token)}`),

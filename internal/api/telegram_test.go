@@ -32,10 +32,11 @@ func TestTelegram(t *testing.T) {
 	h.clients("raj@example.test")
 	raj, ed, vee := h.signIn("raj"), h.signIn("eddie"), h.signIn("vee")
 	projectID := str(h.expect(201, "POST", "/projects", J{"name": "Tower B", "start": "2026-01-01", "end": "2026-06-01"}, raj).body, "id")
-	h.join(projectID, "ed@example.test", "editor", raj, ed)
-	h.join(projectID, "vee@example.test", "viewer", raj, vee)
+	h.join(projectID, "ed@example.test", seesAllPlans, raj, ed)
+	h.join(projectID, "vee@example.test", partOnly, raj, vee)
 	milestone := h.expect(201, "POST", "/milestones", J{"projectId": projectID, "name": "Foundation", "due": "2026-06-01", "status": "Upcoming"}, raj).body
-	task := h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": "Pour footings", "due": "2026-05-01", "assigneeUserIds": []string{}}, raj).body
+	task := h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": "Pour footings", "due": "2026-05-01", "assigneeUserIds": []string{ids["eddie"]}}, raj).body
+	h.drain() // Ed is assigned; members change only their own tasks
 
 	bot := &telegram.Client{Store: h.store}
 	Reply := func(m telegram.Message) string { return bot.Reply(ctx, m) }
@@ -81,9 +82,9 @@ func TestTelegram(t *testing.T) {
 	code = str(h.expect(200, "POST", "/telegram/link", nil, raj).body, "code")
 	Reply(msg(code, 303, "private"))
 
-	// Done goes to owners and managers plus the task's assignees. The
-	// viewer isn't assigned, so can't see it, and the actor (ed) is never
-	// told about their own change.
+	// Done goes to owners and managers plus the task's assignees. Vee, who
+	// sees only her part, isn't assigned, so can't see it, and the actor (ed)
+	// is never told about their own change.
 	taskID := str(task, "id")
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, ed).body
 	n := next(ids["raj"])
@@ -96,11 +97,11 @@ func TestTelegram(t *testing.T) {
 	check(t, strings.Contains(next(ids["vee"]).Text, "Raj assigned you to Pour footings"), "assignment notice")
 	task = h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "assigneeUserIds": []string{ids["vee"], ids["eddie"]}}, raj).body
 	next(ids["eddie"])
-	// Now assigned, the viewer hears about Done too.
+	// Now assigned, Vee hears about Done too.
 	h.expect(200, "PATCH", "/tasks/"+taskID, J{"version": num(task, "version"), "status": "Done"}, ed)
 	next(ids["vee"], ids["raj"])
 
-	// Milestones go to owners and editors.
+	// Milestones go to everyone who sees the whole project.
 	var version int // task edits re-sync the milestone deadline and bump its version
 	h.db.W.QueryRow(`SELECT version FROM milestones WHERE id = ?`, str(milestone, "id")).Scan(&version)
 	h.expect(200, "PATCH", "/milestones/"+str(milestone, "id"), J{"version": version, "status": "Complete"}, raj)
@@ -111,15 +112,16 @@ func TestTelegram(t *testing.T) {
 		return str(h.expect(201, "POST", "/tasks", J{"projectId": projectID, "milestoneId": str(milestone, "id"), "name": name, "due": "2026-05-10",
 			"assigneeUserIds": assignees, "predecessorTaskIds": preds}, raj).body, "id")
 	}
-	rebar, forms := newTask("Tie rebar", []string{}), newTask("Set formwork", []string{})
+	rebar, forms := newTask("Tie rebar", []string{}), newTask("Set formwork", []string{ids["eddie"]})
+	next(ids["eddie"]) // assigned
 	newTask("Pour slab", []string{ids["raj"], ids["eddie"], ids["vee"]}, rebar, forms)
 	next(ids["eddie"], ids["vee"]) // assigned
 	h.expect(200, "PATCH", "/tasks/"+rebar, J{"version": 1, "status": "Done"}, raj)
-	quiet() // no assignees, so the editor isn't told; formwork is still open
+	quiet() // no assignees, so Ed isn't told; formwork is still open
 	h.expect(200, "PATCH", "/tasks/"+forms, J{"version": 1, "status": "Done"}, ed)
 	next(ids["raj"])
 	n = next(ids["vee"], ids["raj"])
-	check(t, n.Text == "🔓 Set formwork is done, so Pour slab can start\nTower B\n"+h.origin+"/projects/", "unblocked: %q", n.Text)
+	check(t, n.Text == "🔓 Pour slab can start: everything before it is done\nTower B\n"+h.origin+"/projects/", "unblocked: %q", n.Text)
 
 	// Reminders: once a day from 08:00, each linked assignee gets their open
 	// tasks due tomorrow.
@@ -164,12 +166,12 @@ func TestTelegram(t *testing.T) {
 	got = Reply(msg("/done strip forms, all stacked", 101, "private"))
 	check(t, got == "✅ Strip forms is done", "/done: %q", got)
 	check(t, strings.Contains(next(ids["raj"]).Text, "Strip forms is done"), "done notice")
-	// A viewer works only on tasks assigned to them.
+	// A member works only on their part.
 	got = Reply(msg("/done Cure slab", 202, "private"))
-	check(t, strings.HasPrefix(got, "No open task you can edit"), "viewer /done on someone else's task: %q", got)
+	check(t, strings.HasPrefix(got, "No open task you can edit"), "a member's /done on someone else's task: %q", got)
 	var status string
 	h.db.W.QueryRow(`SELECT status FROM tasks WHERE name = 'Cure slab'`).Scan(&status)
-	check(t, status == "Not started", "viewer changed the task: %s", status)
+	check(t, status == "Not started", "a member changed the task: %s", status)
 	quiet()
 
 	// A captioned photo lands on the task its caption names, plus a note.
@@ -197,7 +199,7 @@ func TestTelegram(t *testing.T) {
 	quiet()
 
 	// Notes and files on a task or its subtasks go to owners, managers and
-	// assignees, except whoever added them. The viewer isn't assigned.
+	// assignees, except whoever added them. Vee isn't assigned.
 	h.expect(201, "POST", "/tasks/"+backfill+"/notes", J{"body": "Compaction test passed"}, raj)
 	check(t, strings.HasPrefix(next(ids["eddie"]).Text, "💬 Raj added a note to Backfill\n“Compaction test passed”\n"), "note notice")
 	check(t, h.upload("/tasks/"+backfill+"/files", "report.png", png, raj).status == 201, "upload")
@@ -207,9 +209,9 @@ func TestTelegram(t *testing.T) {
 	check(t, strings.HasPrefix(next(ids["raj"]).Text, "💬 Ed added a note to Moisture check (Backfill)\n“Dry”\n"), "subtask note notice")
 	quiet()
 	photo.Chat.ID, photo.Caption = 202, "Pour slab, forms checked"
-	check(t, Reply(photo) == "📷 Added to Pour slab", "viewer photo on their task")
-	check(t, strings.Contains(next(ids["eddie"], ids["raj"]).Text, "Vee added telegram-photo.jpg to Pour slab"), "viewer photo notice")
-	check(t, Reply(msg("/done Pour slab", 202, "private")) == "✅ Pour slab is done", "viewer /done on their task")
+	check(t, Reply(photo) == "📷 Added to Pour slab", "a member's photo on their task")
+	check(t, strings.Contains(next(ids["eddie"], ids["raj"]).Text, "Vee added telegram-photo.jpg to Pour slab"), "photo notice")
+	check(t, Reply(msg("/done Pour slab", 202, "private")) == "✅ Pour slab is done", "a member's /done on their task")
 	check(t, strings.Contains(next(ids["eddie"], ids["raj"]).Text, "Pour slab is done"), "done notice")
 	photo.Caption = ""
 	check(t, strings.Contains(Reply(photo), "caption"), "a photo needs a caption")
