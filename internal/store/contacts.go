@@ -2,7 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
+
+	"fieldline/internal/db"
 )
 
 type Contact struct {
@@ -16,7 +17,7 @@ type Contact struct {
 // difference never reveals its members.
 func (s *Store) Contacts(ctx context.Context, userID, projectID string) ([]Contact, error) {
 	out := []Contact{}
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Read(ctx, func(tx db.Tx) error {
 		if projectID != "" {
 			role, err := projectRole(ctx, tx, projectID, userID)
 			if err != nil || !can(role, PermMembers) {

@@ -16,8 +16,6 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
-	"golang.org/x/crypto/scrypt"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -55,17 +53,9 @@ func HashPassword(password string) (string, error) {
 		argon2.Version, argonMemory, argonTime, argonThreads, b64.EncodeToString(salt), b64.EncodeToString(key)), nil
 }
 
-// VerifyPassword checks a password against an argon2id hash or a legacy
-// Better Auth scrypt hash. rehash is true when the caller should store a
-// fresh argon2id hash (legacy format or outdated parameters).
+// VerifyPassword checks a password against an argon2id hash. rehash is true
+// when the caller should store a fresh hash (outdated parameters).
 func VerifyPassword(encoded, password string) (ok, rehash bool) {
-	if strings.HasPrefix(encoded, "$argon2id$") {
-		return verifyArgon(encoded, password)
-	}
-	return verifyBetterAuthScrypt(encoded, password), true
-}
-
-func verifyArgon(encoded, password string) (ok, rehash bool) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 {
 		return false, false
@@ -88,21 +78,6 @@ func verifyArgon(encoded, password string) (ok, rehash bool) {
 	got := argon2.IDKey([]byte(password), salt, passes, memory, threads, uint32(len(want)))
 	ok = subtle.ConstantTimeCompare(got, want) == 1
 	return ok, ok && (memory != argonMemory || passes != argonTime || threads != argonThreads)
-}
-
-// verifyBetterAuthScrypt matches @better-auth/utils: "hex(salt):hex(key)",
-// key = scrypt(NFKC(password), salt as its hex *string*, N=16384, r=16, p=1, 64 bytes).
-func verifyBetterAuthScrypt(encoded, password string) bool {
-	saltHex, keyHex, found := strings.Cut(encoded, ":")
-	if !found || saltHex == "" {
-		return false
-	}
-	want, err := hex.DecodeString(keyHex)
-	if err != nil || len(want) != 64 {
-		return false
-	}
-	got, err := scrypt.Key([]byte(norm.NFKC.String(password)), []byte(saltHex), 16384, 16, 1, 64)
-	return err == nil && subtle.ConstantTimeCompare(got, want) == 1
 }
 
 // dummyHash is verified when a sign-in names an unknown account, so the

@@ -51,7 +51,7 @@ func (s *Store) TelegramChats(ctx context.Context, userIDs []string) ([]int64, e
 	if len(userIDs) == 0 {
 		return nil, nil
 	}
-	return list(ctx, s.db.R, func(r scanner) (id int64, err error) { return id, r.Scan(&id) },
+	return list(ctx, s.db, func(r scanner) (id int64, err error) { return id, r.Scan(&id) },
 		`SELECT l.chat_id FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
 		WHERE l.user_id IN (?`+strings.Repeat(", ?", len(userIDs)-1)+`)`, anys(userIDs)...)
 }
@@ -61,7 +61,7 @@ func (s *Store) Emails(ctx context.Context, userIDs []string) ([]string, error) 
 	if len(userIDs) == 0 {
 		return nil, nil
 	}
-	return list(ctx, s.db.R, scanString, `SELECT email FROM users WHERE disabled_at IS NULL
+	return list(ctx, s.db, scanString, `SELECT email FROM users WHERE disabled_at IS NULL
 		AND id IN (?`+strings.Repeat(", ?", len(userIDs)-1)+`)`, anys(userIDs)...)
 }
 
@@ -185,7 +185,7 @@ func (s *Store) DueReminders(ctx context.Context, day string) ([]Notice, error) 
 	type row struct {
 		user, task, project string
 	}
-	rows, err := list(ctx, s.db.R, func(r scanner) (x row, err error) { return x, r.Scan(&x.user, &x.task, &x.project) },
+	rows, err := list(ctx, s.db, func(r scanner) (x row, err error) { return x, r.Scan(&x.user, &x.task, &x.project) },
 		`SELECT l.user_id, t.name, p.name FROM telegram_links l JOIN users u ON u.id = l.user_id AND u.disabled_at IS NULL
 		JOIN task_assignments a ON a.user_id = l.user_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
 		WHERE t.due = ? AND t.status <> 'Done' AND p.archived_at IS NULL ORDER BY l.user_id, p.name, t.name`, day)
@@ -216,14 +216,14 @@ func scanTaskRef(r scanner) (t TaskRef, err error) {
 
 // ChatUser returns the enabled account linked to chatID.
 func (s *Store) ChatUser(ctx context.Context, chatID int64) (*User, error) {
-	u, err := scanUser(s.db.R.QueryRowContext(ctx, `SELECT `+userCols+` FROM telegram_links l JOIN users u ON u.id = l.user_id
+	u, err := scanUser(s.db.QueryRowContext(ctx, `SELECT `+userCols+` FROM telegram_links l JOIN users u ON u.id = l.user_id
 		WHERE l.chat_id = ? AND u.disabled_at IS NULL`, chatID).Scan)
 	return u, notFoundIf(err, "This chat isn't connected to Fieldline. Send /start for how to connect.")
 }
 
 // OpenTasks lists the user's assigned tasks that aren't Done, soonest first.
 func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error) {
-	return list(ctx, s.db.R, scanTaskRef, taskRefFrom+` JOIN task_assignments a ON a.task_id = t.id AND a.user_id = ?
+	return list(ctx, s.db, scanTaskRef, taskRefFrom+` JOIN task_assignments a ON a.task_id = t.id AND a.user_id = ?
 		WHERE t.status <> 'Done' ORDER BY t.due, t.name`, userID)
 }
 
@@ -234,7 +234,7 @@ func (s *Store) OpenTasks(ctx context.Context, userID string) ([]TaskRef, error)
 // LIKE escaping and Unicode case out of SQL. Move it into SQL if that list
 // gets large.
 func (s *Store) MatchTasks(ctx context.Context, userID, text string) ([]TaskRef, error) {
-	open, err := list(ctx, s.db.R, scanTaskRef, taskRefFrom+memberOf("t.project_id", false)+` WHERE t.status <> 'Done' AND (pm.role IN (`+rolesWith(PermTasks)+`)
+	open, err := list(ctx, s.db, scanTaskRef, taskRefFrom+memberOf("t.project_id", false)+` WHERE t.status <> 'Done' AND (pm.role IN (`+rolesWith(PermTasks)+`)
 		OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = pm.user_id)
 		OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = pm.user_id)) ORDER BY t.due, t.name`, userID)
 	if err != nil {
@@ -271,7 +271,7 @@ func NormalizeTelegramCode(s string) string {
 func (s *Store) NewTelegramCode(ctx context.Context, userID string) (string, error) {
 	code := rand.Text()[:8]
 	now := time.Now()
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_link_codes WHERE user_id = ? OR expires_at <= ?`, userID, db.Time(now)); err != nil {
 			return err
 		}
@@ -286,7 +286,7 @@ func (s *Store) NewTelegramCode(ctx context.Context, userID string) (string, err
 // earlier link of that account or of that chat.
 func (s *Store) LinkTelegram(ctx context.Context, code string, chatID int64) (*User, error) {
 	var u *User
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		var err error
 		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM telegram_link_codes c JOIN users u ON u.id = c.user_id
 			WHERE c.code_hash = ? AND c.expires_at > ? AND u.disabled_at IS NULL`, auth.HashToken(NormalizeTelegramCode(code)), db.Now())
@@ -312,13 +312,13 @@ func (s *Store) LinkTelegram(ctx context.Context, code string, chatID int64) (*U
 // TelegramLinked reports whether the user has a linked chat.
 func (s *Store) TelegramLinked(ctx context.Context, userID string) (bool, error) {
 	var n int
-	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM telegram_links WHERE user_id = ?`, userID).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM telegram_links WHERE user_id = ?`, userID).Scan(&n)
 	return n > 0, err
 }
 
 // UnlinkTelegram removes the user's link.
 func (s *Store) UnlinkTelegram(ctx context.Context, userID string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if ok, err := changed(tx.ExecContext(ctx, `DELETE FROM telegram_links WHERE user_id = ?`, userID)); err != nil || !ok {
 			return err
 		}
@@ -330,7 +330,7 @@ func (s *Store) UnlinkTelegram(ctx context.Context, userID string) error {
 // blocked the bot). It reports whether there was one.
 func (s *Store) UnlinkTelegramChat(ctx context.Context, chatID int64) (bool, error) {
 	var userID string
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		if err := tx.QueryRowContext(ctx, `DELETE FROM telegram_links WHERE chat_id = ? RETURNING user_id`, chatID).Scan(&userID); err != nil {
 			return err
 		}
@@ -347,7 +347,7 @@ func (s *Store) UnlinkTelegramChat(ctx context.Context, chatID int64) (bool, err
 // Setting reads a server-wide value; a missing key is "".
 func (s *Store) Setting(ctx context.Context, key string) (string, error) {
 	var v string
-	err := s.db.R.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -355,7 +355,7 @@ func (s *Store) Setting(ctx context.Context, key string) (string, error) {
 }
 
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
 		return err
 	})

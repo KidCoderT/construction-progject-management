@@ -68,7 +68,7 @@ func (s *Store) HasAccount(ctx context.Context, email string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	err = s.db.R.QueryRowContext(ctx, `SELECT 1 FROM users WHERE email = ?`, email).Scan(new(int))
+	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM users WHERE email = ?`, email).Scan(new(int))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -114,7 +114,7 @@ func (s *Store) CreateUser(ctx context.Context, in NewUser) (*User, error) {
 		return nil, err
 	}
 	var u *User
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		u, err = createUser(ctx, tx, in, hash)
 		if err != nil {
 			return err
@@ -127,7 +127,7 @@ func (s *Store) CreateUser(ctx context.Context, in NewUser) (*User, error) {
 	return u, err
 }
 
-func createUser(ctx context.Context, tx *sql.Tx, in NewUser, hash string) (*User, error) {
+func createUser(ctx context.Context, tx db.Tx, in NewUser, hash string) (*User, error) {
 	var taken string
 	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN email = ? THEN 'email' ELSE 'username' END FROM users WHERE email = ? OR username = ? LIMIT 1`,
 		in.Email, in.Email, in.Username).Scan(&taken)
@@ -147,7 +147,7 @@ func createUser(ctx context.Context, tx *sql.Tx, in NewUser, hash string) (*User
 }
 
 func (s *Store) CountUsers(ctx context.Context) (n int, err error) {
-	err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&n)
+	err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM users`).Scan(&n)
 	return n, err
 }
 
@@ -163,7 +163,7 @@ func (s *Store) Authenticate(ctx context.Context, identifier, password string) (
 	}
 	var hash string
 	var disabled *string
-	row := s.db.R.QueryRowContext(ctx, `SELECT `+userCols+`, u.password_hash, u.disabled_at FROM users u WHERE u.`+column+` = ?`, identifier)
+	row := s.db.QueryRowContext(ctx, `SELECT `+userCols+`, u.password_hash, u.disabled_at FROM users u WHERE u.`+column+` = ?`, identifier)
 	u, err := scanUser(row.Scan, &hash, &disabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		auth.BurnTime(password)
@@ -177,10 +177,10 @@ func (s *Store) Authenticate(ctx context.Context, identifier, password string) (
 		return nil, errBadLogin
 	}
 	if rehash {
-		// Upgrade legacy scrypt hashes to argon2id. Best effort: a failure
+		// Rehash with the current argon2id parameters. Best effort: a failure
 		// here must not block a correct sign-in; it retries next time.
 		if fresh, err := auth.HashPassword(password); err == nil {
-			s.db.W.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, fresh, db.Now(), u.ID)
+			s.db.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, fresh, db.Now(), u.ID)
 		}
 	}
 	return u, nil
@@ -194,7 +194,7 @@ func (s *Store) SetPassword(ctx context.Context, identifier, password string) (*
 	}
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var u *User
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM users u WHERE u.username = ? OR u.email = ?`, identifier, identifier)
 		if u, err = scanUser(row.Scan); err != nil {
 			return notFoundIf(err, "No account with that username or email")
@@ -209,7 +209,7 @@ func (s *Store) SetPassword(ctx context.Context, identifier, password string) (*
 
 // setPassword replaces the hash, signs the account out everywhere and voids
 // any reset links.
-func setPassword(ctx context.Context, tx *sql.Tx, userID, hash string) error {
+func setPassword(ctx context.Context, tx db.Tx, userID, hash string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, hash, db.Now(), userID); err != nil {
 		return err
 	}
@@ -234,7 +234,7 @@ func (s *Store) CreateSession(ctx context.Context, userID, ip, userAgent string)
 	if len(userAgent) > 300 {
 		userAgent = userAgent[:300]
 	}
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO sessions (token_hash, user_id, ip, user_agent, created_at, last_seen_at, expires_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`, auth.HashToken(token), userID, ip, userAgent, db.Time(now), db.Time(now), db.Time(now.Add(SessionMaxAge))); err != nil {
 			return err
@@ -254,7 +254,7 @@ func (s *Store) SessionUser(ctx context.Context, token string) (*User, error) {
 	now := time.Now()
 	hash := auth.HashToken(token)
 	var lastSeen string
-	row := s.db.R.QueryRowContext(ctx, `SELECT `+userCols+`, s.last_seen_at FROM sessions s JOIN users u ON u.id = s.user_id
+	row := s.db.QueryRowContext(ctx, `SELECT `+userCols+`, s.last_seen_at FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND s.last_seen_at > ? AND u.disabled_at IS NULL`,
 		hash, db.Time(now), db.Time(now.Add(-sessionIdle)))
 	u, err := scanUser(row.Scan, &lastSeen)
@@ -265,7 +265,7 @@ func (s *Store) SessionUser(ctx context.Context, token string) (*User, error) {
 		return nil, err
 	}
 	if lastSeen < db.Time(now.Add(-sessionTouchGap)) {
-		s.db.Tx(ctx, func(tx *sql.Tx) error { // best effort, like the touch itself
+		s.db.Tx(ctx, func(tx db.Tx) error { // best effort, like the touch itself
 			tx.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, db.Time(now), hash)
 			_, err := tx.ExecContext(ctx, `UPDATE users SET last_seen_at = ? WHERE id = ?`, db.Time(now), u.ID)
 			return err
@@ -275,6 +275,6 @@ func (s *Store) SessionUser(ctx context.Context, token string) (*User, error) {
 }
 
 func (s *Store) DeleteSession(ctx context.Context, token string) error {
-	_, err := s.db.W.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, auth.HashToken(token))
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, auth.HashToken(token))
 	return err
 }

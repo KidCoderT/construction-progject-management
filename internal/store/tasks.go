@@ -114,7 +114,7 @@ func resolveAssignees(ctx context.Context, q querier, projectID string, requeste
 	return out, nil
 }
 
-func setAssignees(ctx context.Context, tx *sql.Tx, projectID, taskID string, a *assignees) error {
+func setAssignees(ctx context.Context, tx db.Tx, projectID, taskID string, a *assignees) error {
 	now := db.Now()
 	for _, q := range []string{`DELETE FROM task_assignments WHERE task_id = ?`, `DELETE FROM pending_task_assignments WHERE task_id = ?`} {
 		if _, err := tx.ExecContext(ctx, q, taskID); err != nil {
@@ -178,7 +178,7 @@ func resolvePredecessors(ctx context.Context, q querier, projectID, taskID strin
 	return preds, nil
 }
 
-func setPredecessors(ctx context.Context, tx *sql.Tx, projectID, taskID string, preds []string) error {
+func setPredecessors(ctx context.Context, tx db.Tx, projectID, taskID string, preds []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ?`, taskID); err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (s *Store) CreateTask(ctx context.Context, userID string, in TaskInput) (*T
 	}
 	var t *Task
 	var notices []Notice
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := requirePerm(ctx, tx, in.ProjectID, userID, PermTasks); err != nil {
 			return err
 		}
@@ -272,7 +272,7 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 	}
 	var t *Task
 	var notices []Notice
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		cur, err := getTask(ctx, tx, id)
 		if err != nil {
 			return err
@@ -379,7 +379,7 @@ func (s *Store) UpdateTask(ctx context.Context, userID, id string, in TaskPatch)
 
 func (s *Store) DeleteTask(ctx context.Context, userID, id string) error {
 	var files []string
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		t, err := getTask(ctx, tx, id)
 		if err != nil {
 			return err
@@ -450,7 +450,7 @@ func (s *Store) CreateSubtask(ctx context.Context, userID string, in SubtaskInpu
 		return nil, err
 	}
 	var st *Subtask
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		t, err := getTask(ctx, tx, in.TaskID)
 		if err != nil {
 			return err
@@ -493,7 +493,7 @@ func (s *Store) UpdateSubtask(ctx context.Context, userID, id string, in Subtask
 		return nil, err
 	}
 	var st *Subtask
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		cur, err := getSubtask(ctx, tx, id)
 		if err != nil {
 			return err
@@ -539,7 +539,7 @@ func (s *Store) UpdateSubtask(ctx context.Context, userID, id string, in Subtask
 }
 
 func (s *Store) DeleteSubtask(ctx context.Context, userID, id string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		st, err := getSubtask(ctx, tx, id)
 		if err != nil {
 			return err
@@ -576,7 +576,7 @@ func latestDue(ctx context.Context, q querier, query, id, planned string) (strin
 	return planned, nil
 }
 
-func syncTaskDeadline(ctx context.Context, tx *sql.Tx, taskID string) error {
+func syncTaskDeadline(ctx context.Context, tx db.Tx, taskID string) error {
 	t, err := getTask(ctx, tx, taskID)
 	if isNotFound(err) {
 		return nil // deleted in this transaction
@@ -596,7 +596,7 @@ func syncTaskDeadline(ctx context.Context, tx *sql.Tx, taskID string) error {
 	return syncMilestoneDeadline(ctx, tx, t.MilestoneID)
 }
 
-func syncMilestoneDeadline(ctx context.Context, tx *sql.Tx, milestoneID string) error {
+func syncMilestoneDeadline(ctx context.Context, tx db.Tx, milestoneID string) error {
 	m, err := getMilestone(ctx, tx, milestoneID)
 	if isNotFound(err) {
 		return nil

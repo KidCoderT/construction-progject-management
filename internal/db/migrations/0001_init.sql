@@ -1,6 +1,5 @@
--- Fieldline schema. Portable on purpose (see docs/go-rewrite-plan.md §2):
--- the app writes every timestamp as RFC 3339 UTC text, dates as YYYY-MM-DD,
--- and nothing here relies on rowid, strftime or other SQLite-only features.
+-- Fieldline schema for PostgreSQL. The app writes every timestamp as RFC 3339
+-- UTC text (fixed width, so text order is time order) and dates as YYYY-MM-DD.
 
 CREATE TABLE users (
   id            TEXT PRIMARY KEY,
@@ -11,7 +10,9 @@ CREATE TABLE users (
   platform_role TEXT NOT NULL DEFAULT 'member' CHECK (platform_role IN ('superadmin', 'admin', 'member')),
   disabled_at   TEXT,
   created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
+  updated_at    TEXT NOT NULL,
+  -- Sessions are deleted on sign-out, so "last active" lives on the account.
+  last_seen_at  TEXT
 );
 
 -- Only the SHA-256 of the session token is stored.
@@ -26,6 +27,11 @@ CREATE TABLE sessions (
 );
 CREATE INDEX sessions_user_idx ON sessions (user_id);
 
+-- primary_owner_id is always one of the project's owners. It is NULL only
+-- when a project has no owner left; `fieldline project set-owner` fixes that.
+-- lead is the free-text label for older projects, and holds the email while
+-- the lead's invitation is open; lead_user_id is the lead as a person.
+-- An archived project (archived_at) is read-only.
 CREATE TABLE projects (
   id                 TEXT PRIMARY KEY,
   name               TEXT NOT NULL,
@@ -37,14 +43,17 @@ CREATE TABLE projects (
   created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   version            INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
   created_at         TEXT NOT NULL,
-  updated_at         TEXT NOT NULL
+  updated_at         TEXT NOT NULL,
+  primary_owner_id   TEXT REFERENCES users(id) ON DELETE SET NULL,
+  lead_user_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+  archived_at        TEXT
 );
 
 -- Every grant, including ownership, is a membership row. A project may have several owners.
 CREATE TABLE project_memberships (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role       TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'manager', 'editor', 'viewer')),
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_id, user_id)
 );
@@ -111,13 +120,14 @@ CREATE TABLE task_assignments (
 );
 CREATE INDEX task_assignments_user_idx ON task_assignments (user_id, project_id);
 
--- Tokens are stored only as SHA-256 hashes.
+-- Tokens are stored only as SHA-256 hashes. 'owner' is only for a project
+-- lead who has not signed up yet.
 CREATE TABLE invitations (
   id                  TEXT PRIMARY KEY,
   project_id          TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   email               TEXT NOT NULL CHECK (email = lower(trim(email))),
   name                TEXT NOT NULL DEFAULT '',
-  role                TEXT NOT NULL CHECK (role IN ('editor', 'viewer')),
+  role                TEXT NOT NULL CHECK (role IN ('owner', 'manager', 'editor', 'viewer')),
   token_hash          TEXT NOT NULL UNIQUE,
   invited_by_user_id  TEXT REFERENCES users(id) ON DELETE SET NULL,
   expires_at          TEXT NOT NULL,
@@ -143,29 +153,34 @@ CREATE TABLE pending_task_assignments (
 );
 CREATE INDEX pending_task_assignments_email_idx ON pending_task_assignments (project_id, email);
 
+-- Deleted notes and files stay restorable for 3 days before a purge removes them.
 CREATE TABLE notes (
-  id             TEXT PRIMARY KEY,
-  project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  parent_type    TEXT NOT NULL CHECK (parent_type IN ('task', 'subtask')),
-  parent_id      TEXT NOT NULL,
-  body           TEXT NOT NULL CHECK (length(trim(body)) > 0),
-  author_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  created_at     TEXT NOT NULL
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  parent_type        TEXT NOT NULL CHECK (parent_type IN ('task', 'subtask')),
+  parent_id          TEXT NOT NULL,
+  body               TEXT NOT NULL CHECK (length(trim(body)) > 0),
+  author_user_id     TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at         TEXT NOT NULL,
+  deleted_at         TEXT,
+  deleted_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE INDEX notes_parent_idx ON notes (parent_type, parent_id);
 CREATE INDEX notes_project_idx ON notes (project_id);
 
 -- The row id is also the on-disk file name; original_name is display-only.
 CREATE TABLE attachments (
-  id               TEXT PRIMARY KEY,
-  project_id       TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  parent_type      TEXT NOT NULL CHECK (parent_type IN ('task', 'milestone')),
-  parent_id        TEXT NOT NULL,
-  original_name    TEXT NOT NULL,
-  mime_type        TEXT NOT NULL,
-  size_bytes       INTEGER NOT NULL CHECK (size_bytes >= 0),
-  uploaded_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  created_at       TEXT NOT NULL
+  id                 TEXT PRIMARY KEY,
+  project_id         TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  parent_type        TEXT NOT NULL CHECK (parent_type IN ('task', 'milestone')),
+  parent_id          TEXT NOT NULL,
+  original_name      TEXT NOT NULL,
+  mime_type          TEXT NOT NULL,
+  size_bytes         BIGINT NOT NULL CHECK (size_bytes >= 0),
+  uploaded_user_id   TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at         TEXT NOT NULL,
+  deleted_at         TEXT,
+  deleted_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE INDEX attachments_parent_idx ON attachments (parent_type, parent_id);
 CREATE INDEX attachments_project_idx ON attachments (project_id);
@@ -181,3 +196,51 @@ CREATE TABLE task_dependencies (
   FOREIGN KEY (project_id, predecessor_task_id) REFERENCES tasks (project_id, id) ON DELETE CASCADE
 );
 CREATE INDEX task_dependencies_predecessor_idx ON task_dependencies (project_id, predecessor_task_id);
+
+-- Who did what, for the admin panel. `summary` is written at the time of the
+-- action so it still reads correctly after a project is deleted.
+-- actor_user_id is NULL for the command line. The id gives a total order,
+-- which timestamps can't. project_id is the project the entry is about, NULL
+-- for account-level actions; no foreign key, so it outlives the project.
+CREATE TABLE audit_log (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  at            TEXT NOT NULL,
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  action        TEXT NOT NULL,
+  summary       TEXT NOT NULL,
+  project_id    TEXT
+);
+CREATE INDEX audit_log_project_idx ON audit_log (project_id);
+
+-- One-time "forgot password" links. Only the token's SHA-256 is stored. A
+-- password change from any path deletes the account's rows, so a link works
+-- once and dies when the password changes some other way.
+CREATE TABLE password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX password_resets_user_idx ON password_resets (user_id);
+
+-- A user's Telegram chat for notifications. One chat per account and one
+-- account per chat; linking again replaces the old row.
+CREATE TABLE telegram_links (
+  user_id   TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  chat_id   BIGINT NOT NULL UNIQUE,
+  linked_at TEXT NOT NULL
+);
+
+-- One-time "Connect Telegram" codes. Only the code's SHA-256 is stored.
+CREATE TABLE telegram_link_codes (
+  code_hash  TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX telegram_link_codes_user_idx ON telegram_link_codes (user_id);
+
+-- Small server-wide values, e.g. the chat that receives developer alerts.
+CREATE TABLE settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

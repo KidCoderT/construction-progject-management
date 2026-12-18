@@ -21,7 +21,7 @@ func (s *Store) RequestPasswordReset(ctx context.Context, identifier string) (*U
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var u *User
 	token := auth.NewToken()
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		var err error
 		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM users u WHERE (u.username = ? OR u.email = ?) AND u.disabled_at IS NULL`, identifier, identifier)
 		if u, err = scanUser(row.Scan); err != nil {
@@ -57,7 +57,7 @@ func (s *Store) ResetPassword(ctx context.Context, token, password string) (*Use
 		return nil, badLink
 	}
 	var u *User
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		row := tx.QueryRowContext(ctx, `SELECT `+userCols+` FROM password_resets r JOIN users u ON u.id = r.user_id
 			WHERE r.token_hash = ? AND r.expires_at > ? AND u.disabled_at IS NULL`, auth.HashToken(token), db.Now())
 		if u, err = scanUser(row.Scan); errors.Is(err, sql.ErrNoRows) {

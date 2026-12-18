@@ -19,21 +19,6 @@ func TestPasswords(t *testing.T) {
 	if _, err := HashPassword("short"); err == nil {
 		t.Fatal("short password accepted")
 	}
-
-	// Hashes produced by @better-auth/utils 0.4.2 (the old Node server).
-	// The second password is full-width with a ligature, so it only matches after NFKC.
-	legacy := []struct{ hash, password string }{
-		{"09e3b82fcfc1e3ee94702c8b4d1c4236:62cbae7cd131c14de95d8c35d211da40d9dfb36112d0d3e7a0e8bf389da00256d71a06f7f223b15a8eac692db1af8c31f4123f2fc8fe69027c8cdee468aaf64d", "CorrectHorseBatteryStaple42!"},
-		{"2b0aec9af7dbf78ae3782773bb30b779:3dbb0dd8ccf0118f735270389e61405c437b35eb6f3660d8fda492116a0d878e261946b38139b21b7c9b33150b8b5cc55551340a2d5050709634987cd74f2cf1", "Ｐａｓｓｗｏｒｄ-ﬁ-12345"},
-	}
-	for _, c := range legacy {
-		if ok, rehash := VerifyPassword(c.hash, c.password); !ok || !rehash {
-			t.Fatalf("legacy verify %q: ok=%v rehash=%v", c.password, ok, rehash)
-		}
-		if ok, _ := VerifyPassword(c.hash, c.password+"x"); ok {
-			t.Fatal("legacy: wrong password accepted")
-		}
-	}
 	if ok, _ := VerifyPassword("garbage", "anything-long-enough"); ok {
 		t.Fatal("malformed hash accepted")
 	}

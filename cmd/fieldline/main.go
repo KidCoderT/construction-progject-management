@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,22 +38,21 @@ const usage = `Usage: fieldline <command>
   project set-owner <project> <username|email>
                                               Make someone a project's primary owner (by project id or name)
   seed                                        Fill the database with demo projects (re-runnable)
-  import --from <old.sqlite>                  Copy data from the previous Node/Better Auth database
   mail test <to-address>                      Send one test email with the configured Gmail account
   telegram connect-ops                        Link your Telegram chat to the developer alerts bot
 
 Configuration comes from the environment or a .env file:
-  HOST, PORT, APP_ORIGIN, DATABASE_PATH, FILES_DIR, FILES_MAX_BYTES
+  HOST, PORT, APP_ORIGIN, DATABASE_URL, FILES_DIR, FILES_MAX_BYTES
   GMAIL_ACCOUNT, APP_PASSWORD (invitation and assignment email; unset disables sending)
   TELEGRAM_BOT_TOKEN (client notifications bot), TELEGRAM_OPS_TOKEN (developer alerts bot)
   TZ (local time zone for the 08:00 reminders, e.g. Asia/Kolkata)
 `
 
 type config struct {
-	host, port, origin, databasePath, filesDir string
-	filesMaxBytes                              int64
-	gmailAccount, appPassword                  string
-	telegramToken, opsToken, ipHeader          string
+	host, port, origin, databaseURL, filesDir string
+	filesMaxBytes                             int64
+	gmailAccount, appPassword                 string
+	telegramToken, opsToken, ipHeader         string
 }
 
 func loadConfig() (config, error) {
@@ -63,7 +61,7 @@ func loadConfig() (config, error) {
 		host:          env("HOST", "127.0.0.1"),
 		port:          env("PORT", "3000"),
 		origin:        strings.TrimRight(env("APP_ORIGIN", "http://localhost:5173"), "/"),
-		databasePath:  env("DATABASE_PATH", "./data/fieldline.db"),
+		databaseURL:   env("DATABASE_URL", "postgres://postgres@127.0.0.1:5432/fieldline?sslmode=disable"),
 		filesDir:      env("FILES_DIR", "./data/files"),
 		gmailAccount:  env("GMAIL_ACCOUNT", ""),
 		appPassword:   env("APP_PASSWORD", ""),
@@ -128,19 +126,12 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := os.MkdirAll(filepath.Dir(cfg.databasePath), 0o750); err != nil {
-		return err
-	}
-	database, err := db.Open(cfg.databasePath)
+	database, err := db.Open(cfg.databaseURL)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
 	st := store.New(database, cfg.filesDir, cfg.origin)
-	if args[0] != "import" && database.IsLegacy(ctx) {
-		return fmt.Errorf("%s was written by the old Node server; import it into a new file instead:\n"+
-			"  set DATABASE_PATH to a new path, run `fieldline migrate`, then `fieldline import --from %s`", cfg.databasePath, cfg.databasePath)
-	}
 
 	switch args[0] {
 	case "serve":
@@ -191,20 +182,6 @@ func run(args []string) error {
 			return err
 		}
 		summary, err := st.SeedDemo(ctx)
-		if err == nil {
-			fmt.Println(summary)
-		}
-		return err
-	case args[0] == "import":
-		fs := flag.NewFlagSet("import", flag.ContinueOnError)
-		from := fs.String("from", "", "path to the old database")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if *from == "" {
-			return errors.New("usage: fieldline import --from <old.sqlite>")
-		}
-		summary, err := st.ImportLegacy(ctx, *from)
 		if err == nil {
 			fmt.Println(summary)
 		}

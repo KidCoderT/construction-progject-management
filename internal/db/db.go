@@ -1,7 +1,6 @@
-// Package db opens the SQLite database and applies the embedded migrations.
+// Package db opens the PostgreSQL database and applies the embedded migrations.
 //
-// Nothing outside this package imports the driver, so moving to Postgres is
-// a change here plus the SQL dialect (see docs/go-rewrite-plan.md §2).
+// Queries are written with ? placeholders; DB and Tx rewrite them to $1..$n.
 package db
 
 import (
@@ -9,83 +8,121 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"embed"
-	"errors"
 	"fmt"
 	"io/fs"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// DB holds a single writer connection and a pool of read-only connections.
-// SQLite allows one writer at a time; funnelling writes through one connection
-// with BEGIN IMMEDIATE avoids SQLITE_BUSY lock upgrades under load.
-type DB struct {
-	W *sql.DB
-	R *sql.DB
-}
+// DB is a connection pool. Its query methods take ? placeholders.
+type DB struct{ pool *sql.DB }
 
-// foreign_keys must be on for every connection: the composite-key cascades
-// (task → subtasks, assignments, dependencies) depend on it.
-const pragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+// Tx is a transaction whose query methods take ? placeholders.
+type Tx struct{ *sql.Tx }
 
-func Open(path string) (*DB, error) {
-	w, err := sql.Open("sqlite", path+"?"+pragmas+"&_txlock=immediate")
+func Open(url string) (*DB, error) {
+	pool, err := sql.Open("pgx", url)
 	if err != nil {
 		return nil, err
 	}
-	w.SetMaxOpenConns(1)
-	w.SetConnMaxIdleTime(0)
-	if err := w.Ping(); err != nil {
-		w.Close()
-		return nil, fmt.Errorf("open %s: %w", path, err)
+	if err := pool.Ping(); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("open database: %w", err)
 	}
-	r, err := sql.Open("sqlite", path+"?"+pragmas+"&_pragma=query_only(1)")
-	if err != nil {
-		w.Close()
-		return nil, err
-	}
-	r.SetMaxOpenConns(max(4, runtime.NumCPU()))
-	return &DB{W: w, R: r}, nil
+	return &DB{pool: pool}, nil
 }
 
-func (d *DB) Close() error {
-	return errors.Join(d.R.Close(), d.W.Close())
+func (d *DB) Close() error { return d.pool.Close() }
+
+func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return d.pool.ExecContext(ctx, rebind(query, args), args...)
 }
+
+func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return d.pool.QueryContext(ctx, rebind(query, args), args...)
+}
+
+func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return d.pool.QueryRowContext(ctx, rebind(query, args), args...)
+}
+
+func (t Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.Tx.ExecContext(ctx, rebind(query, args), args...)
+}
+
+func (t Tx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.Tx.QueryContext(ctx, rebind(query, args), args...)
+}
+
+func (t Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.Tx.QueryRowContext(ctx, rebind(query, args), args...)
+}
+
+// rebind turns each ? outside a single-quoted literal into $1, $2, ….
+// A query without arguments is left alone (it may be a migration whose
+// comments hold apostrophes).
+func rebind(query string, args []any) string {
+	if len(args) == 0 {
+		return query
+	}
+	var b strings.Builder
+	n, quoted := 0, false
+	for _, r := range query {
+		switch {
+		case r == '\'':
+			quoted = !quoted // '' toggles twice, so escaped quotes work
+		case r == '?' && !quoted:
+			n++
+			b.WriteString("$" + strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// writeLock is the advisory lock every write transaction holds.
+const writeLock = 7_311_202_401
 
 // Tx runs fn in a write transaction and commits when fn returns nil.
-func (d *DB) Tx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := d.W.BeginTx(ctx, nil)
+func (d *DB) Tx(ctx context.Context, fn func(Tx) error) error {
+	tx, err := d.pool.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := fn(tx); err != nil {
+	// ponytail: one write at a time for the whole app, as under SQLite. Read
+	// committed, so each writer sees the one before it. Per-project locks
+	// if writes ever queue.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, writeLock); err != nil {
+		return err
+	}
+	if err := fn(Tx{tx}); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // Read runs fn in a read-only snapshot.
-func (d *DB) Read(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := d.R.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+func (d *DB) Read(ctx context.Context, fn func(Tx) error) error {
+	tx, err := d.pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	return fn(tx)
+	return fn(Tx{tx})
 }
 
 // Migrate applies every embedded migration that has not run yet, in order.
 func (d *DB) Migrate(ctx context.Context) (applied []string, err error) {
-	if _, err := d.W.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+	if _, err := d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
 		return nil, err
 	}
 	names, err := fs.Glob(migrations, "migrations/*.sql")
@@ -103,7 +140,7 @@ func (d *DB) Migrate(ctx context.Context) (applied []string, err error) {
 		if err != nil {
 			return applied, err
 		}
-		err = d.Tx(ctx, func(tx *sql.Tx) error {
+		err = d.Tx(ctx, func(tx Tx) error {
 			var exists int
 			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version = ?`, version).Scan(&exists); err != nil || exists > 0 {
 				return err
@@ -124,11 +161,10 @@ func (d *DB) Migrate(ctx context.Context) (applied []string, err error) {
 	return applied, nil
 }
 
-// Size is the database's size in bytes, counted in pages so it doesn't
-// depend on whether the WAL has been checkpointed.
+// Size is the database's size in bytes.
 func (d *DB) Size(ctx context.Context) (int64, error) {
 	var n int64
-	err := d.R.QueryRowContext(ctx, `SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()`).Scan(&n)
+	err := d.QueryRowContext(ctx, `SELECT pg_database_size(current_database())`).Scan(&n)
 	return n, err
 }
 
@@ -136,18 +172,11 @@ func (d *DB) Size(ctx context.Context) (int64, error) {
 func (d *DB) Pending(ctx context.Context) (bool, error) {
 	names, _ := fs.Glob(migrations, "migrations/*.sql")
 	var count int
-	err := d.R.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count)
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count)
 	if err != nil {
 		return true, nil // table missing: nothing applied yet
 	}
 	return count < len(names), nil
-}
-
-// IsLegacy reports a database created by the old Node/Better Auth server.
-func (d *DB) IsLegacy(ctx context.Context) bool {
-	var n int
-	d.R.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'`).Scan(&n)
-	return n > 0
 }
 
 const timeLayout = "2006-01-02T15:04:05Z"

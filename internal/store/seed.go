@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -58,7 +57,7 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 	day := func(offset int) string { return time.Now().AddDate(0, 0, offset).Format("2006-01-02") }
 	stamp := func(offset int) string { return db.Time(time.Now().AddDate(0, 0, offset)) }
 	var owner string
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		users, err := list(ctx, tx, scanPair, `SELECT id, username FROM users WHERE disabled_at IS NULL
 			ORDER BY CASE platform_role WHEN 'superadmin' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at`)
 		if err != nil {

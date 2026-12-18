@@ -73,7 +73,7 @@ func (s *Store) CreateProject(ctx context.Context, u *User, in ProjectInput) (*P
 	if err := checkProject(p); err != nil {
 		return nil, err
 	}
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO projects (id, name, location, start_date, end_date, stage, created_by_user_id, primary_owner_id, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Name, p.Location, p.Start, p.End, p.Stage, u.ID, u.ID, now, now)
 		if err != nil {
@@ -124,7 +124,7 @@ func getProject(ctx context.Context, q querier, id string) (*Project, error) {
 // other than the actor becomes a co-owner: at once if they have an account,
 // otherwise when they accept the owner invitation this returns. A lead with
 // an account is told by notice and email.
-func (s *Store) setLead(ctx context.Context, tx *sql.Tx, actorID string, p *Project, email string) (*InviteResult, []Notice, error) {
+func (s *Store) setLead(ctx context.Context, tx db.Tx, actorID string, p *Project, email string) (*InviteResult, []Notice, error) {
 	p.Lead, p.LeadUserID = "", nil
 	if email == "" {
 		return nil, nil, audit(ctx, tx, actorID, p.ID, "project.lead", "Removed the lead of %s", projectName(ctx, tx, p.ID))
@@ -173,7 +173,7 @@ func (s *Store) UpdateProject(ctx context.Context, userID, id string, in Project
 	}
 	var p *Project
 	var notices []Notice
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		role, err := requirePerm(ctx, tx, id, userID, PermProject)
 		if err != nil {
 			return err
@@ -227,7 +227,7 @@ func (s *Store) DeleteProject(ctx context.Context, actor *User, id string) error
 		return err
 	}
 	var files []string
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		at, err := archivedAt(ctx, tx, id)
 		if err != nil {
 			return err
@@ -252,7 +252,7 @@ func (s *Store) DeleteProject(ctx context.Context, actor *User, id string) error
 
 // ArchiveProject makes a project read-only, for owners.
 func (s *Store) ArchiveProject(ctx context.Context, userID, id string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := requirePerm(ctx, tx, id, userID, PermArchive); err != nil {
 			return err
 		}
@@ -265,7 +265,7 @@ func (s *Store) ArchiveProject(ctx context.Context, userID, id string) error {
 
 // UnarchiveProject is the one change an archived project accepts, from owners.
 func (s *Store) UnarchiveProject(ctx context.Context, userID, id string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := requireRole(ctx, tx, id, userID, PermArchive); err != nil {
 			return err
 		}
@@ -312,7 +312,7 @@ func (s *Store) CreateMilestone(ctx context.Context, userID string, in Milestone
 	now := db.Now()
 	m := &Milestone{ID: db.NewID(), ProjectID: in.ProjectID, Name: in.Name, Due: in.Due, PlannedDue: &in.Due,
 		Status: in.Status, Version: 1, CreatedAt: now, UpdatedAt: now}
-	return m, s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return m, s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := requirePerm(ctx, tx, in.ProjectID, userID, PermMilestones); err != nil {
 			return err
 		}
@@ -332,7 +332,7 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 	}
 	var m *Milestone
 	var notices []Notice
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		var err error
 		if m, err = getMilestone(ctx, tx, id); err != nil {
 			return err
@@ -377,7 +377,7 @@ func (s *Store) UpdateMilestone(ctx context.Context, userID, id string, in Miles
 
 func (s *Store) DeleteMilestone(ctx context.Context, userID, id string) error {
 	var files []string
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		m, err := getMilestone(ctx, tx, id)
 		if err != nil {
 			return err
@@ -432,7 +432,7 @@ type Members struct {
 
 func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Members, error) {
 	out := &Members{}
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Read(ctx, func(tx db.Tx) error {
 		role, err := requireRole(ctx, tx, projectID, userID, PermTasks)
 		if err != nil {
 			return err
@@ -469,7 +469,7 @@ func (s *Store) ListMembers(ctx context.Context, userID, projectID string) (*Mem
 //   - only the primary owner changes other co-owners;
 //   - only owners make or change managers and owners;
 //   - managers and owners change editors and viewers.
-func memberChange(ctx context.Context, tx *sql.Tx, userID, projectID, memberID string, role Role) error {
+func memberChange(ctx context.Context, tx db.Tx, userID, projectID, memberID string, role Role) error {
 	actor, err := requirePerm(ctx, tx, projectID, userID, PermMembers)
 	if err != nil {
 		return err
@@ -508,7 +508,7 @@ func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID s
 	if err := oneOf("Role", string(role), string(Owner), string(Manager), string(Editor), string(Viewer)); err != nil {
 		return nil, err
 	}
-	return &Membership{ProjectID: projectID, Role: role}, s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return &Membership{ProjectID: projectID, Role: role}, s.db.Tx(ctx, func(tx db.Tx) error {
 		if err := memberChange(ctx, tx, userID, projectID, memberID, role); err != nil {
 			return err
 		}
@@ -522,7 +522,7 @@ func (s *Store) SetMemberRole(ctx context.Context, userID, projectID, memberID s
 // SetPrimaryOwner hands the primary owner's title to a co-owner. The old
 // primary owner stays on as a co-owner.
 func (s *Store) SetPrimaryOwner(ctx context.Context, userID, projectID, memberID string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := projectRole(ctx, tx, projectID, userID); err != nil {
 			return err
 		}
@@ -564,7 +564,7 @@ func (s *Store) RecoverOwner(ctx context.Context, actor *User, project, identifi
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var p *Project
 	var u *User
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		ids, err := list(ctx, tx, scanString, `SELECT id FROM projects WHERE id = ? OR name = ?`, project, project)
 		switch {
 		case err != nil:
@@ -598,7 +598,7 @@ func (s *Store) RecoverOwner(ctx context.Context, actor *User, project, identifi
 
 // RemoveMember also drops the member's task assignments and subtask ownership.
 func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if err := memberChange(ctx, tx, userID, projectID, memberID, ""); err != nil {
 			return err
 		}
@@ -617,7 +617,7 @@ func (s *Store) RemoveMember(ctx context.Context, userID, projectID, memberID st
 	})
 }
 
-func clearSubtaskOwner(ctx context.Context, tx *sql.Tx, projectID, ownerID string) error {
+func clearSubtaskOwner(ctx context.Context, tx db.Tx, projectID, ownerID string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE subtasks SET owner_assignee_id = NULL, version = version + 1, updated_at = ?
 		WHERE project_id = ? AND owner_assignee_id = ?`, db.Now(), projectID, ownerID)
 	return err

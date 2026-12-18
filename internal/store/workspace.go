@@ -2,7 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
+
+	"fieldline/internal/db"
 )
 
 type Project struct {
@@ -180,7 +181,7 @@ func set(list []string) map[string]bool {
 // such a task. Archived projects are left out unless withArchived.
 func (s *Store) Workspace(ctx context.Context, userID string, withArchived bool) (*Workspace, error) {
 	ws := &Workspace{}
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Read(ctx, func(tx db.Tx) error {
 		roles := map[string]Role{}
 		var err error
 		ws.Memberships, err = list(ctx, tx, func(r scanner) (m Membership, err error) { return m, r.Scan(&m.ProjectID, &m.Role) }, `SELECT p.id, pm.role FROM projects p`+memberOf("p.id", withArchived)+` ORDER BY pm.created_at, p.id`, userID)

@@ -42,7 +42,7 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 		return nil, err
 	}
 	res := &InviteResult{Email: email, Role: in.Role}
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		if err := requireInviter(ctx, tx, projectID, inviter.ID, in.Role); err != nil {
 			return err
 		}
@@ -72,7 +72,7 @@ func (s *Store) Invite(ctx context.Context, inviter *User, projectID string, in 
 
 // newInvitation creates a one-time link for res.Email, which has no account
 // yet, filling in res.
-func (s *Store) newInvitation(ctx context.Context, tx *sql.Tx, inviterID, projectID string, res *InviteResult) error {
+func (s *Store) newInvitation(ctx context.Context, tx db.Tx, inviterID, projectID string, res *InviteResult) error {
 	now := time.Now()
 	// An expired invite keeps its row for audit but frees the slot, so it
 	// can be reissued. Work pre-assigned to the email carries over.
@@ -101,7 +101,7 @@ func (s *Store) newInvitation(ctx context.Context, tx *sql.Tx, inviterID, projec
 
 // requireInviter checks that userID may invite people as role, or revoke
 // such an invitation: managers invite editors and viewers, owners anyone.
-func requireInviter(ctx context.Context, tx *sql.Tx, projectID, userID string, role Role) error {
+func requireInviter(ctx context.Context, tx db.Tx, projectID, userID string, role Role) error {
 	actor, err := requirePerm(ctx, tx, projectID, userID, PermMembers)
 	if err == nil && can(role, PermMembers) && !can(actor, PermOwners) {
 		return fail(403, "Only owners can make or change managers and owners")
@@ -110,7 +110,7 @@ func requireInviter(ctx context.Context, tx *sql.Tx, projectID, userID string, r
 }
 
 func (s *Store) RevokeInvitation(ctx context.Context, userID, projectID, invitationID string) error {
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := requirePerm(ctx, tx, projectID, userID, PermMembers); err != nil {
 			return err
 		}
@@ -166,7 +166,7 @@ func openInvitation(ctx context.Context, q querier, token string) (*openInvite, 
 }
 
 func (s *Store) Invitation(ctx context.Context, token string) (*InvitationInfo, error) {
-	inv, err := openInvitation(ctx, s.db.R, token)
+	inv, err := openInvitation(ctx, s.db, token)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +184,7 @@ type AcceptInput struct {
 // project and every other project with an open invitation for the same email,
 // all in one transaction.
 func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, error) {
-	inv, err := openInvitation(ctx, s.db.R, in.Token)
+	inv, err := openInvitation(ctx, s.db, in.Token)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +194,7 @@ func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, er
 		return nil, err
 	}
 	var u *User
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		if _, err := openInvitation(ctx, tx, in.Token); err != nil {
 			return err
 		}
@@ -211,7 +211,7 @@ func (s *Store) AcceptInvitation(ctx context.Context, in AcceptInput) (*User, er
 
 // acceptOpenInvitations turns every open invitation for u's email into a
 // membership. Invitations to archived projects stay open.
-func acceptOpenInvitations(ctx context.Context, tx *sql.Tx, u *User) (int, error) {
+func acceptOpenInvitations(ctx context.Context, tx db.Tx, u *User) (int, error) {
 	now := db.Now()
 	open, err := list(ctx, tx, func(r scanner) (inv [3]string, err error) { return inv, r.Scan(&inv[0], &inv[1], &inv[2]) },
 		`SELECT i.id, i.project_id, i.role FROM invitations i JOIN projects p ON p.id = i.project_id AND p.archived_at IS NULL
@@ -232,7 +232,7 @@ func acceptOpenInvitations(ctx context.Context, tx *sql.Tx, u *User) (int, error
 
 // joinProject adds the membership and hands over work that was assigned to
 // the email while the invitation was pending.
-func joinProject(ctx context.Context, tx *sql.Tx, projectID, email, userID string, role Role) error {
+func joinProject(ctx context.Context, tx db.Tx, projectID, email, userID string, role Role) error {
 	now := db.Now()
 	steps := []struct {
 		query string

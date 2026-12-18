@@ -9,6 +9,9 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -36,7 +39,7 @@ type J = map[string]any
 type harness struct {
 	t       *testing.T
 	origin  string
-	db      *db.DB
+	db      testDB
 	store   *store.Store
 	mail    chan mail.Message // emails the server sent
 	notices chan store.Notice // notices the store emitted, as Telegram gets them
@@ -62,17 +65,71 @@ type resp struct {
 	header http.Header
 }
 
-func newHarness(t *testing.T) *harness {
+// testDB lets tests query the database directly, with ? placeholders.
+type testDB struct {
+	*db.DB
+	R, W testConn
+}
+
+type testConn struct{ *db.DB }
+
+func (c testConn) Exec(query string, args ...any) (sql.Result, error) {
+	return c.ExecContext(context.Background(), query, args...)
+}
+
+func (c testConn) Query(query string, args ...any) (*sql.Rows, error) {
+	return c.QueryContext(context.Background(), query, args...)
+}
+
+func (c testConn) QueryRow(query string, args ...any) *sql.Row {
+	return c.QueryRowContext(context.Background(), query, args...)
+}
+
+// testDatabase opens a fresh, migrated schema in TEST_DATABASE_URL and drops
+// it when the test ends.
+func testDatabase(t *testing.T) *db.DB {
 	t.Helper()
-	dir := t.TempDir()
-	d, err := db.Open(filepath.Join(dir, "test.sqlite"))
+	base := os.Getenv("TEST_DATABASE_URL")
+	if base == "" {
+		base = "postgres://postgres@127.0.0.1:5432/fieldline_test?sslmode=disable"
+	}
+	admin, err := db.Open(base)
+	if err != nil {
+		t.Fatalf("test database %s is unreachable (start PostgreSQL or set TEST_DATABASE_URL): %v", base, err)
+	}
+	b := make([]byte, 8)
+	rand.Read(b)
+	schema := "test_" + hex.EncodeToString(b)
+	ctx := context.Background()
+	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.ExecContext(ctx, `DROP SCHEMA `+schema+` CASCADE`)
+		admin.Close()
+	})
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	d, err := db.Open(u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
-	if _, err := d.Migrate(context.Background()); err != nil {
+	if _, err := d.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	return d
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	d := testDatabase(t)
 	files := filepath.Join(dir, "files")
 	os.MkdirAll(files, 0o750)
 	srv := httptest.NewUnstartedServer(nil)
@@ -102,7 +159,7 @@ func newHarness(t *testing.T) *harness {
 		TelegramBot: "fieldline_test_bot", CheckMailDomain: checkDomain})
 	srv.Start()
 	t.Cleanup(srv.Close)
-	return &harness{t: t, origin: origin, db: d, store: st, mail: sent, notices: notices, domains: domains}
+	return &harness{t: t, origin: origin, db: testDB{d, testConn{d}, testConn{d}}, store: st, mail: sent, notices: notices, domains: domains}
 }
 
 func (h *harness) request(method, path string, body any, cookie string) resp {

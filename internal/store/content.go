@@ -3,7 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +27,7 @@ func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body
 	n := &Note{ID: db.NewID(), ParentType: parentType, ParentID: parentID, Body: body,
 		AuthorUserID: &u.ID, AuthorUsername: &u.Username, CreatedAt: db.Now()}
 	var notice Notice
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		var err error
 		if n.ProjectID, _, err = requireWork(ctx, tx, u.ID, parentType, parentID); err != nil {
 			return err
@@ -45,7 +44,7 @@ func (s *Store) AddNote(ctx context.Context, u *User, parentType, parentID, body
 	return n, err
 }
 
-func insertNote(ctx context.Context, tx *sql.Tx, n *Note) error {
+func insertNote(ctx context.Context, tx db.Tx, n *Note) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO notes (id, project_id, parent_type, parent_id, body, author_user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		n.ID, n.ProjectID, n.ParentType, n.ParentID, n.Body, n.AuthorUserID, n.CreatedAt)
 	return err
@@ -82,7 +81,7 @@ func (s *Store) setDeleted(ctx context.Context, userID, kind, id string, del boo
 	} else {
 		state, action, verb = "deleted_at IS NOT NULL", ".restore", "Restored"
 	}
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		var projectID, author, parentType, parentID, label string
 		err := tx.QueryRowContext(ctx, `SELECT project_id, coalesce(`+k.author+`, ''), parent_type, parent_id, `+k.label+` FROM `+k.table+` WHERE id = ? AND `+state, id).
 			Scan(&projectID, &author, &parentType, &parentID, &label)
@@ -119,7 +118,7 @@ type Deleted struct {
 // RestoreWindow, newest first, for managers and owners.
 func (s *Store) ListDeleted(ctx context.Context, userID, projectID string) ([]Deleted, error) {
 	var out []Deleted
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Read(ctx, func(tx db.Tx) error {
 		if _, err := requireRole(ctx, tx, projectID, userID, PermDelete); err != nil {
 			return err
 		}
@@ -143,7 +142,7 @@ func (s *Store) ListDeleted(ctx context.Context, userID, projectID string) ([]De
 func (s *Store) PurgeDeleted(ctx context.Context, before time.Time) error {
 	cutoff := db.Time(before)
 	var files []string
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		var err error
 		if files, err = list(ctx, tx, scanString, `SELECT id FROM attachments WHERE deleted_at < ?`, cutoff); err != nil {
 			return err
@@ -171,7 +170,7 @@ type Lost struct {
 // with it, for the confirm. It needs the permission the delete needs.
 func (s *Store) DeletePreview(ctx context.Context, userID, parentType, id string) (*Lost, error) {
 	var lost *Lost
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Read(ctx, func(tx db.Tx) error {
 		p := parents[parentType]
 		var projectID string
 		if err := tx.QueryRowContext(ctx, `SELECT project_id FROM `+p.table+` WHERE id = ?`, id).Scan(&projectID); err != nil {
@@ -228,7 +227,7 @@ func lostWith(ctx context.Context, q querier, parentType, id string) ([]lostItem
 
 // auditDelete records the delete of a task, subtask or milestone, naming
 // every file and note lost with it. Call it before the rows go.
-func auditDelete(ctx context.Context, tx *sql.Tx, userID, parentType, id, projectID string) error {
+func auditDelete(ctx context.Context, tx db.Tx, userID, parentType, id, projectID string) error {
 	items, err := lostWith(ctx, tx, parentType, id)
 	if err != nil {
 		return err
@@ -310,7 +309,7 @@ func requireWork(ctx context.Context, q querier, userID, parentType, parentID st
 // UploadTarget checks, before any bytes are read, that the user may attach a
 // file to the task or milestone, and returns its project.
 func (s *Store) UploadTarget(ctx context.Context, userID, parentType, parentID string) (projectID string, err error) {
-	err = s.db.Read(ctx, func(tx *sql.Tx) error {
+	err = s.db.Read(ctx, func(tx db.Tx) error {
 		projectID, _, err = requireWork(ctx, tx, userID, parentType, parentID)
 		return err
 	})
@@ -410,7 +409,7 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment,
 	}
 	a.UploadedUserID, a.CreatedAt = &userID, db.Now()
 	var notice Notice
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx db.Tx) error {
 		// Re-check inside the write: the parent or the grant may have gone
 		// while the upload streamed.
 		if _, _, err := requireWork(ctx, tx, userID, a.ParentType, a.ParentID); err != nil {
@@ -441,7 +440,7 @@ func (s *Store) AddAttachment(ctx context.Context, userID string, a *Attachment,
 // else is "not found".
 func (s *Store) Attachment(ctx context.Context, userID, id string) (*Attachment, error) {
 	var a *Attachment
-	err := s.db.Read(ctx, func(tx *sql.Tx) error {
+	err := s.db.Read(ctx, func(tx db.Tx) error {
 		var err error
 		a, err = scanAttachment(tx.QueryRowContext(ctx, `SELECT `+attachmentCols+` FROM attachments a WHERE a.id = ? AND a.deleted_at IS NULL`, id))
 		if err != nil {
@@ -491,7 +490,7 @@ func requireAuthorOr(ctx context.Context, q querier, projectID, userID, authorID
 
 // deleteAttachmentsOf deletes a parent's attachment rows and returns their
 // ids so the caller can remove the files after commit.
-func deleteAttachmentsOf(ctx context.Context, tx *sql.Tx, parentType, parentID string) ([]string, error) {
+func deleteAttachmentsOf(ctx context.Context, tx db.Tx, parentType, parentID string) ([]string, error) {
 	files, err := list(ctx, tx, scanString, `SELECT id FROM attachments WHERE parent_type = ? AND parent_id = ?`, parentType, parentID)
 	if err != nil {
 		return nil, err

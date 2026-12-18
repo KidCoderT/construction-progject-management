@@ -4,8 +4,8 @@ Fieldline tracks construction projects, milestones, and tasks in a shared web
 app. Beyond the schedule it records timestamped notes, file attachments,
 subtask checklists, task completion dates, and predecessor ("blocked by")
 links. The UI is vanilla JavaScript built with Vite. A single Go binary serves
-the API, the built UI, and uploaded files from one SQLite database. Data access
-is online only.
+the API, the built UI, and uploaded files, and keeps its data in PostgreSQL.
+Data access is online only.
 
 ## Access rules
 
@@ -69,13 +69,13 @@ is online only.
 
 ```
 .
-├─ cmd/fieldline/        # The binary: serve, migrate, admin create, user reset-password, seed, import
+├─ cmd/fieldline/        # The binary: serve, migrate, admin create, user reset-password, seed
 ├─ internal/
 │  ├─ api/               # HTTP handlers, routing, security headers, uploads, SPA serving + tests
-│  ├─ auth/              # Password hashing (argon2id; verifies old Better Auth scrypt), tokens, rate limits
-│  ├─ db/                # SQLite connection (one writer, read pool), embedded migrations
+│  ├─ auth/              # Password hashing (argon2id), tokens, rate limits
+│  ├─ db/                # PostgreSQL connection (pgx), ? to $n placeholders, embedded migrations
 │  │  └─ migrations/     # Plain SQL, applied in order
-│  └─ store/             # All data access and business rules (roles, deadlines, invitations, import)
+│  └─ store/             # All data access and business rules (roles, deadlines, invitations)
 ├─ web/                  # Frontend (Vite root)
 │  ├─ index.html
 │  ├─ src/               # app.js, api.js, auth-ui.js, styles
@@ -88,11 +88,14 @@ is online only.
 
 ## Local development
 
-You need Go (see `go.mod`) and Node.js 22 or newer for the Vite tooling. No C
-compiler is needed, because the SQLite driver is pure Go.
+You need Go (see `go.mod`), Node.js 22 or newer for the Vite tooling, and
+PostgreSQL with a `fieldline` database (and `fieldline_test` for the tests). No
+C compiler is needed, because the pgx driver is pure Go.
 
 ```sh
-cp .env.example .env
+createdb -U postgres fieldline
+createdb -U postgres fieldline_test
+cp .env.example .env   # DATABASE_URL points at the local fieldline database
 npm install            # Vite only
 go run ./cmd/fieldline migrate
 go run ./cmd/fieldline admin create your.username you@example.com   # prompts for a password
@@ -150,12 +153,11 @@ monitor (UptimeRobot, Healthchecks.io) at the site; both can message Telegram.
 | `fieldline admin create [--superadmin] [--name N] <username> <email>` | Create an admin. The first account is always a superadmin. Password is prompted, or read from stdin when piped. |
 | `fieldline user reset-password <username or email>` | Set a new password and sign that user out everywhere. |
 | `fieldline seed` | Demo data (development only). |
-| `fieldline import --from <old.sqlite>` | Copy a database from the previous Node server into an empty, migrated one. |
 | `fieldline mail test <address>` | Send one test email with the configured Gmail account. |
 | `fieldline telegram connect-ops` | Link your Telegram chat to the alerts bot (prints a link, waits for Start). |
 | `npm run dev:web` | Vite dev server on 5173. |
 | `npm run build` | Build the UI into `web/dist/` (embedded on the next `go build`). |
-| `go test ./...` | API parity suite (in-process, temp DB) and auth tests. |
+| `go test ./...` | API parity suite (in-process; each test gets its own schema in `TEST_DATABASE_URL`, default `postgres://postgres@127.0.0.1:5432/fieldline_test?sslmode=disable`) and auth tests. A test fails if that database is unreachable. |
 | `go vet ./...` | Static checks. |
 
 During development, `go run ./cmd/fieldline <command>` works the same as the
@@ -177,7 +179,7 @@ Set these in the environment or in a private `.env` next to the binary:
 | Variable | Value |
 | --- | --- |
 | `APP_ORIGIN` | The public origin, e.g. `https://iot.iquad.in`, without `/projects/`. Session cookies are `Secure` when it is `https`. |
-| `DATABASE_PATH` | An absolute path outside any public web directory. |
+| `DATABASE_URL` | The PostgreSQL connection URL, e.g. `postgres://fieldline:secret@127.0.0.1:5432/fieldline?sslmode=disable` (default: `postgres://postgres@127.0.0.1:5432/fieldline?sslmode=disable`). |
 | `FILES_DIR` | An absolute path outside any public web directory. `FILES_MAX_BYTES` caps uploads (default 25 MB). |
 | `HOST`, `PORT` | `127.0.0.1` and an unused local port. |
 | `GMAIL_ACCOUNT`, `APP_PASSWORD` | Optional. Invitation and password reset email. |
@@ -202,9 +204,7 @@ It shuts down gracefully on SIGTERM.
 
 To upgrade:
 
-1. Back up the database and `FILES_DIR`. Use SQLite's online backup or the
-   `sqlite3` `.backup` command; with WAL, copying only the main file can miss
-   recent writes.
+1. Back up the database (`pg_dump`) and `FILES_DIR`.
 2. Replace the binary.
 3. Run `./fieldline migrate`.
 4. Restart the service.
@@ -225,39 +225,15 @@ location /projects/ {
 
 The server trusts `X-Forwarded-For` only from loopback, for rate limiting.
 
-## Moving from the Node server
-
-The Go server uses its own schema. It will not open a database written by the
-old Node/Better Auth server; it stops with an error that explains the import
-step below.
-
-1. Stop the old server and back up its database and `FILES_DIR`.
-2. Point `DATABASE_PATH` at a new file, e.g. `./data/fieldline.db`.
-3. Run `fieldline migrate`.
-4. Run `fieldline import --from ./data/fieldline.sqlite`. The old file is only
-   read.
-5. Keep `FILES_DIR` pointing at the same folder, because file names are
-   unchanged.
-
-What the import carries over:
-
-- **Passwords keep working.** Old hashes are verified once and upgraded to
-  argon2id at the next sign-in.
-- **Open invitation links keep working.**
-- **Everyone signs in again once,** because sessions are not copied.
-- **Roles.** The first project owner becomes superadmin, other project owners
-  become admins, and everyone else becomes a member.
-
 ## Schema changes
 
 Add a numbered file under `internal/db/migrations/`. Migrations are applied in
 order and recorded in `schema_migrations`. Test against a copy of the database
 before production.
 
-Keep the SQL portable for the planned Postgres move:
-
-- timestamps as RFC 3339 UTC text
-- no SQLite-only functions in application queries
+Timestamps are stored as RFC 3339 UTC text and dates as `YYYY-MM-DD` text.
+Queries are written with `?` placeholders; `internal/db` rewrites them to `$1`,
+`$2`, … before they reach PostgreSQL.
 
 ## Roadmap
 
@@ -265,4 +241,3 @@ See [`docs/go-rewrite-plan.md`](docs/go-rewrite-plan.md). Next up:
 
 - a notifications outbox, with email and Telegram delivery
 - Telegram account linking and one-time sign-in codes
-- Postgres

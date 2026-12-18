@@ -18,8 +18,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /fieldline ./cmd/fieldl
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates tzdata
 COPY --from=app /fieldline /usr/local/bin/fieldline
-# Mount a volume here: the SQLite database and uploaded files live in it.
+# Mount a volume at /data for uploaded files. Set DATABASE_URL to the PostgreSQL database.
 # TZ sets when the morning Telegram reminders go out; stored times stay UTC.
-ENV HOST=0.0.0.0 PORT=8080 DATABASE_PATH=/data/fieldline.db FILES_DIR=/data/files TZ=Asia/Kolkata
+ENV HOST=0.0.0.0 PORT=8080 FILES_DIR=/data/files TZ=Asia/Kolkata
 EXPOSE 8080
 CMD ["sh", "-c", "fieldline migrate && exec fieldline serve"]

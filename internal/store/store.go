@@ -33,7 +33,7 @@ func New(d *db.DB, filesDir, origin string) *Store {
 
 // Ping checks that the database answers a query.
 func (s *Store) Ping(ctx context.Context) error {
-	return s.db.R.QueryRowContext(ctx, `SELECT 1`).Scan(new(int))
+	return s.db.QueryRowContext(ctx, `SELECT 1`).Scan(new(int))
 }
 
 // Error carries the HTTP status the API should answer with.
@@ -93,7 +93,7 @@ func rolesWith(perm Perm) string {
 	return strings.Join(out, ", ")
 }
 
-// querier is satisfied by *sql.DB and *sql.Tx.
+// querier is satisfied by *db.DB and db.Tx.
 type querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)

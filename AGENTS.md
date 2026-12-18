@@ -3,7 +3,7 @@
 Fieldline is a small construction project tracker. It has two parts:
 
 - **Backend.** One Go binary that serves the API, the embedded Vite build and
-  uploaded files, backed by a single SQLite database.
+  uploaded files, backed by one PostgreSQL database.
 - **Frontend.** Vanilla JS, built with Vite.
 
 The browser only talks to the same-origin server under `/projects/api/`.
@@ -11,9 +11,12 @@ The browser only talks to the same-origin server under `/projects/api/`.
 ## Toolchain
 
 - **Go.** The version is in `go.mod`.
-  - SQLite is `modernc.org/sqlite`, which is pure Go. There is **no cgo**: no
-    gcc, and no `-race`.
+  - The database driver is `github.com/jackc/pgx/v5/stdlib`, which is pure Go.
+    There is **no cgo**: no gcc, and no `-race`.
   - Data access is hand-written `database/sql`. There is no ORM and no sqlc.
+- **PostgreSQL.** Locally on `127.0.0.1:5432`, superuser `postgres` with no
+  password, databases `fieldline` (dev) and `fieldline_test` (tests). The
+  server reads `DATABASE_URL`.
 - **Node 22+.** Used for Vite only. `package.json` has a single dev dependency.
   - `package-lock.json` is the lockfile, so use `npm`.
   - The old pnpm/corepack shim on this machine is broken.
@@ -39,10 +42,6 @@ The browser only talks to the same-origin server under `/projects/api/`.
   Gmail credentials.
 - `go run ./cmd/fieldline telegram connect-ops` links the developer's chat to
   the ops bot (saved in the `settings` table).
-- `go run ./cmd/fieldline import --from <old.sqlite>` copies a database from the
-  old Node/Better Auth server into an empty, migrated database.
-  - The server refuses to open a legacy database directly. It detects one by its
-    `__drizzle_migrations` table.
 - `npm run dev:web` starts Vite on **5173, with `strictPort`**. Kill any earlier
   Vite first. It proxies `/projects/api` to `127.0.0.1:3000`.
 - `npm run build` writes `web/dist/`. **Run it before `go build`**, because the
@@ -50,16 +49,22 @@ The browser only talks to the same-origin server under `/projects/api/`.
   - A Vite plugin re-creates `web/dist/.gitkeep`, so the binary still builds on
     a clean checkout.
   - Without a build, `/projects/` returns 503.
-- `go test ./...` runs in-process API parity tests against a temp database
-  (about 1–2 s), plus auth tests.
+- `go test ./...` runs in-process API parity tests, plus auth tests. Each API
+  test creates its own schema in `TEST_DATABASE_URL` (default
+  `postgres://postgres@127.0.0.1:5432/fieldline_test?sslmode=disable`),
+  migrates it and drops it afterwards. An unreachable database fails the test;
+  it never skips.
 - `go vet ./...`, `gofmt -l .`
 
 ## Layout
 
 - `cmd/fieldline`: the CLI and config loading.
 - `internal/db`: the connection and migrations.
-  - One writer connection (`_txlock=immediate`) plus a read-only pool, in WAL
-    mode.
+  - One pool. Queries are written with `?`; `db.DB` and `db.Tx` rewrite them
+    to `$1..$n` (outside single-quoted literals). Store functions take `db.Tx`.
+  - `DB.Tx` takes `pg_advisory_xact_lock` first, so one write transaction
+    runs at a time across the app. `DB.Read` is a read-only repeatable-read
+    snapshot.
   - Migrations are embedded from `internal/db/migrations/*.sql` and recorded in
     `schema_migrations`.
 - `internal/store`: every query and business rule. Errors are `*store.Error{Status, Msg}`.
@@ -70,7 +75,7 @@ The browser only talks to the same-origin server under `/projects/api/`.
     the body limit is 100 KB.
 - `internal/auth`: password hashing, tokens and rate limiting.
   - Passwords use argon2id.
-  - Legacy Better Auth scrypt hashes are verified, then rehashed.
+  - A hash with outdated argon2id parameters is rehashed at sign-in.
   - Session tokens are opaque; only their SHA-256 hash is stored.
   - Rate limiting is an in-memory fixed window.
 - `web/`: the Vite root (`index.html`, `src/`) and `embed.go`.
@@ -193,8 +198,7 @@ The browser only talks to the same-origin server under `/projects/api/`.
     so no file is left on disk.
   - `serve` runs `Store.PurgeDeleted` at start and hourly, which removes the
     rows deleted more than 3 days ago and their files.
-- **Timestamps** are RFC 3339 UTC text. Keep SQL portable, because Postgres is
-  planned (see `docs/go-rewrite-plan.md`).
+- **Timestamps** are RFC 3339 UTC text, and dates `YYYY-MM-DD` text.
 
 ## Local quirks
 
@@ -233,5 +237,5 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - `APP_ORIGIN` must be the address the browser uses, which is
   `http://localhost:5173` with Vite.
 - `.env` and `data/` are git-ignored.
-- The old Node database is `./data/fieldline.sqlite`. The Go default is
-  `./data/fieldline.db`.
+- `DATABASE_URL` defaults to
+  `postgres://postgres@127.0.0.1:5432/fieldline?sslmode=disable`.

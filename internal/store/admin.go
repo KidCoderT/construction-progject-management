@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -39,7 +38,7 @@ func requireSuperadmin(u *User) error {
 
 // audit records an action in the same transaction as the change. actorID ""
 // means the command line; projectID "" means an account-level action.
-func audit(ctx context.Context, tx *sql.Tx, actorID, projectID, action, format string, args ...any) error {
+func audit(ctx context.Context, tx db.Tx, actorID, projectID, action, format string, args ...any) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO audit_log (at, actor_user_id, project_id, action, summary) VALUES (?, NULLIF(?, ''), NULLIF(?, ''), ?, ?)`,
 		db.Now(), actorID, projectID, action, fmt.Sprintf(format, args...))
 	return err
@@ -85,7 +84,7 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 		projectScope = ` WHERE p.id IN (` + ownedBy + `)`
 		args = append(args, actor.ID)
 	}
-	users, err := list(ctx, s.db.R, func(r scanner) (*AdminUser, error) {
+	users, err := list(ctx, s.db, func(r scanner) (*AdminUser, error) {
 		a := &AdminUser{Projects: []AdminProject{}}
 		var disabled *string
 		err := r.Scan(&a.ID, &a.Email, &a.Username, &a.Name, &a.PlatformRole, &disabled, &a.CreatedAt, &a.LastSeenAt)
@@ -101,7 +100,7 @@ func (s *Store) AdminUsers(ctx context.Context, actor *User) ([]*AdminUser, erro
 	for _, u := range users {
 		byID[u.ID] = u
 	}
-	rows, err := list(ctx, s.db.R, func(r scanner) (m [4]string, err error) { return m, r.Scan(&m[0], &m[1], &m[2], &m[3]) },
+	rows, err := list(ctx, s.db, func(r scanner) (m [4]string, err error) { return m, r.Scan(&m[0], &m[1], &m[2], &m[3]) },
 		`SELECT pm.user_id, p.id, p.name, pm.role FROM project_memberships pm JOIN projects p ON p.id = pm.project_id`+projectScope+` ORDER BY p.name`, args...)
 	if err != nil {
 		return nil, err
@@ -125,7 +124,7 @@ func (s *Store) AdminCreateUser(ctx context.Context, actor *User, in NewUser) (*
 		return nil, err
 	}
 	var u *User
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx db.Tx) error {
 		if u, err = createUser(ctx, tx, in, hash); err != nil {
 			return err
 		}
@@ -143,7 +142,7 @@ type AdminUserPatch struct {
 }
 
 // adminTarget loads an account the actor may change, inside the transaction.
-func adminTarget(ctx context.Context, tx *sql.Tx, actor *User, userID string) (*User, bool, error) {
+func adminTarget(ctx context.Context, tx db.Tx, actor *User, userID string) (*User, bool, error) {
 	if err := requireSuperadmin(actor); err != nil {
 		return nil, false, err
 	}
@@ -164,7 +163,7 @@ func (s *Store) AdminUpdateUser(ctx context.Context, actor *User, userID string,
 			return err
 		}
 	}
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		u, disabled, err := adminTarget(ctx, tx, actor, userID)
 		if err != nil {
 			return err
@@ -200,7 +199,7 @@ func (s *Store) AdminSetPassword(ctx context.Context, actor *User, userID, passw
 	if err != nil {
 		return invalid("%s", err.Error())
 	}
-	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+	return s.db.Tx(ctx, func(tx db.Tx) error {
 		u, _, err := adminTarget(ctx, tx, actor, userID)
 		if err != nil {
 			return err
@@ -254,7 +253,7 @@ func (s *Store) AuditLog(ctx context.Context, actor *User, q AuditQuery) ([]Audi
 	if q.Before > 0 {
 		where, args = append(where, "a.id < ?"), append(args, q.Before)
 	}
-	return list(ctx, s.db.R, func(r scanner) (e AuditEntry, err error) {
+	return list(ctx, s.db, func(r scanner) (e AuditEntry, err error) {
 		return e, r.Scan(&e.ID, &e.At, &e.Actor, &e.ProjectID, &e.Action, &e.Summary)
 	}, `SELECT a.id, a.at, u.name, a.project_id, a.action, a.summary FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY a.id DESC LIMIT ?`, append(args, q.Limit)...)
@@ -274,7 +273,7 @@ func (s *Store) Status(ctx context.Context, actor *User) (*Status, error) {
 		return nil, err
 	}
 	st := &Status{}
-	err := s.db.R.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM projects), (SELECT count(*) FROM attachments)`).
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM projects), (SELECT count(*) FROM attachments)`).
 		Scan(&st.Accounts, &st.Projects, &st.Files)
 	if err != nil {
 		return nil, err
@@ -311,7 +310,7 @@ func (s *Store) SystemProjects(ctx context.Context, actor *User) ([]SystemProjec
 	if err := requireSuperadmin(actor); err != nil {
 		return nil, err
 	}
-	return list(ctx, s.db.R, func(r scanner) (p SystemProject, err error) {
+	return list(ctx, s.db, func(r scanner) (p SystemProject, err error) {
 		return p, r.Scan(&p.ID, &p.Name, &p.Stage, &p.ArchivedAt, &p.PrimaryOwner, &p.Members, &p.Files)
 	}, `SELECT p.id, p.name, p.stage, p.archived_at,
 		coalesce((SELECT coalesce(nullif(u.name, ''), u.username) FROM users u WHERE u.id = p.primary_owner_id), ''),
