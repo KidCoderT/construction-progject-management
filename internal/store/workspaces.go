@@ -39,9 +39,10 @@ func (u *Usage) dest() []any {
 // WorkspaceInfo is a workspace as GET /workspace lists it. Usage is nil, and
 // left out of the JSON, unless the caller owns the workspace.
 type WorkspaceInfo struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Owned bool   `json:"owned"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Owned     bool   `json:"owned"`
+	OwnerName string `json:"ownerName"` // whose workspace it is; never their email
 	*Usage
 }
 
@@ -49,12 +50,12 @@ type WorkspaceInfo struct {
 func workspacesOf(ctx context.Context, q querier, userID string) ([]WorkspaceInfo, error) {
 	return list(ctx, q, func(r scanner) (w WorkspaceInfo, err error) {
 		u := &Usage{}
-		err = r.Scan(append([]any{&w.ID, &w.Name, &w.Owned}, u.dest()...)...)
+		err = r.Scan(append([]any{&w.ID, &w.Name, &w.Owned, &w.OwnerName}, u.dest()...)...)
 		if w.Owned {
 			w.Usage = u
 		}
 		return w, err
-	}, `SELECT w.id, w.name, w.owner_user_id = ?, `+usageCols+` FROM workspaces w
+	}, `SELECT w.id, w.name, w.owner_user_id = ?, u.name, `+usageCols+` FROM workspaces w JOIN users u ON u.id = w.owner_user_id
 		WHERE w.owner_user_id = ? OR w.id IN (SELECT p.workspace_id FROM projects p JOIN project_memberships pm ON pm.project_id = p.id WHERE pm.user_id = ?)
 		ORDER BY w.name, w.id`, userID, userID, userID)
 }

@@ -149,9 +149,16 @@ The browser only talks to the same-origin server under `/projects/api/`.
     primary owner of every project, archived ones too; the old owner stays a
     co-owner.
   - `GET /workspace` lists `workspaces` (those the caller owns or holds a
-    project in, each with `owned`) and tags each project with `workspaceId`.
-    Only the owner gets `slotsBought`, `slotsUsed`, `storageBytes` and
-    `storageUsed`.
+    project in, each with `owned` and `ownerName`, never the owner's email) and
+    tags each project with `workspaceId`. Only the owner gets `slotsBought`,
+    `slotsUsed`, `storageBytes` and `storageUsed`.
+  - The UI groups projects by workspace everywhere (`workspaceGroups` in
+    `web/src/app.js`): the sidebar, the Projects page, a project's heading and,
+    for someone in more than one workspace, each My work card. A workspace is
+    titled with its name and its owner's name, yours first. Everyone who isn't
+    a superadmin has a "Your workspace" group; for an account that owns no
+    workspace it is drawn empty by the UI (there is no row), and its New
+    project button opens the contact card.
   - The admin panel (`/admin/*` routes, `internal/store/admin.go`,
     `web/src/admin.js`, read-only) is the workspace owner's view: the projects
     in the workspaces they own (`ownedBy`), the people in them (without when
@@ -385,6 +392,9 @@ The browser only talks to the same-origin server under `/projects/api/`.
     shown on its own), and dialogs are full-screen sheets with sticky actions.
   - Inputs are 16 px and tap targets 44 px on phones and touch screens.
     Nothing scrolls sideways at any width.
+  - Everything the computer layout can do, the phone layout can do. The top
+    bar's actions live in the Account sheet on a phone; Connect Telegram also
+    stays in the phone header until the account is connected.
   - "My work" (`renderMyWork`) is the landing screen for anyone who owns no
     workspace, holds `tasks` in no project and isn't a superadmin. It lists
     their open tasks (assigned, under a milestone assigned to them, or

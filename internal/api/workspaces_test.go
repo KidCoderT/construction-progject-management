@@ -197,6 +197,9 @@ func TestWorkspaceView(t *testing.T) {
 		}
 	}
 	_ = pB1
+	// Whose workspace it is: the owner's name, never their email.
+	check(t, str(find(ws, "workspaces", "id", wsA), "ownerName") == a.Name && str(find(ws, "workspaces", "id", wsB), "ownerName") == b.Name, "workspaces name their owners: %v", ws)
+	check(t, !strings.Contains(fmt.Sprint(list(ws, "workspaces")), "@example.test"), "a workspace shows its owner's email: %v", ws)
 
 	mine := h.expect(200, "GET", "/workspace", nil, a.cookie).body
 	check(t, slices.Equal(idsOf(mine, "workspaces"), []string{wsA}), "a's workspaces: %v", mine)

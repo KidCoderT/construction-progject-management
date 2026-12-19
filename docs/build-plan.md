@@ -395,4 +395,10 @@ WhatsApp, a report builder, cost reports, per-user time zones, other languages.
 - Step 4: milestone assignees aren't added to a task's followers, so they
   aren't told when someone else finishes a task or adds a note under their
   milestone. Reminders (step 8) still go only to task assignees.
-- Whether crews need a language other than English.
+- Whether crews need a language other than English.- "Your workspace" for an account that owns none is drawn by the UI only;
+  there is no workspace row until a superadmin creates one. If every account
+  should hold a real, empty workspace from the day it is made, the rules that
+  ask "owns a workspace" (the Admin panel, the My work landing, the 403 on
+  creating a project) change with it.
+- The phone header and the grouped sidebar (19 Dec) were built and tested, but
+  not looked at on a screen by me. Tejas checks them in the local app.
