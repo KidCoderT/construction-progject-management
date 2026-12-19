@@ -43,7 +43,26 @@ The browser only talks to the same-origin server under `/projects/api/`.
 - `go run ./cmd/fieldline seed` loads demo data. It is re-runnable and replaces
   only the demo projects in the "Demo workspace" that the first superadmin
   owns (never another account's workspace of that name), creating it on the
-  first run. `comp` payments keep its paid slots at least `slots_used`.
+  first run. `comp` payments keep its paid slots at least `slots_used`. It
+  also removes the files of the projects it replaces.
+- `go run ./cmd/fieldline seed --demo-password <password>` also loads the
+  demo cast (`internal/store/seed_cast.go`), with every new account on that
+  password:
+  - The accounts are `anita` and `vikram` (clients), `ravi` (site manager),
+    and `imran`, `joseph`, `sunita`, `deepak` and `farah` (tradespeople, every
+    combination of switches between them), at `@demo.fieldline.test`.
+  - Anita's "Rao Constructions" holds two projects and Vikram's "Shah
+    Builders" one, with payments, tasks dated from the day of the run, notes,
+    `task_events` history, small PNG files and two open invitations.
+  - It knows its own data by those usernames, which are reused unchanged if
+    they exist, by the workspace names their owners hold, and by the project
+    names in those workspaces. A re-run replaces those projects and touches
+    nothing else.
+  - It writes directly, so it sends no notice, email or Telegram message.
+    The plain seed never draws its demo people from `@demo.fieldline.test`
+    accounts.
+  - The invitations expire a week after the run, so re-run it to bring the
+    invitation banner back.
 - `go run ./cmd/fieldline mail test <address>` sends one email to check the
   Gmail credentials.
 - `go run ./cmd/fieldline telegram connect-ops` links the developer's chat to

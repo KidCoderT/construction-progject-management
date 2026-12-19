@@ -22,6 +22,7 @@ import (
 	"golang.org/x/term"
 
 	"fieldline/internal/api"
+	"fieldline/internal/auth"
 	"fieldline/internal/db"
 	"fieldline/internal/mail"
 	"fieldline/internal/store"
@@ -43,7 +44,9 @@ const usage = `Usage: fieldline <command>
   workspace pay <workspace> --slots N --storage-gb N [--amount A] [--currency C]
                 [--method M] [--reference R] [--note N] [--received YYYY-MM-DD]
                                               Record a payment (by workspace id or name)
-  seed                                        Fill the database with demo projects (re-runnable)
+  seed [--demo-password P]                    Fill the database with demo projects (re-runnable); with
+                                              --demo-password, also the demo cast (anita, vikram, ravi,
+                                              imran, joseph, sunita, deepak, farah), all with password P
   mail test <to-address>                      Send one test email with the configured Gmail account
   telegram connect-ops                        Link your Telegram chat to the developer alerts bot
 
@@ -192,14 +195,7 @@ func run(args []string) error {
 		}
 		return err
 	case args[0] == "seed":
-		if err := os.MkdirAll(cfg.filesDir, 0o750); err != nil {
-			return err
-		}
-		summary, err := st.SeedDemo(ctx)
-		if err == nil {
-			fmt.Println(summary)
-		}
-		return err
+		return seed(ctx, cfg, st, args[1:])
 	}
 	fmt.Print(usage)
 	return fmt.Errorf("unknown command %q", strings.Join(args, " "))
@@ -352,6 +348,39 @@ func userCreate(ctx context.Context, st *store.Store, args []string) error {
 	u, err := st.CreateUser(ctx, store.NewUser{Username: fs.Arg(0), Email: fs.Arg(1), Name: cmp.Or(*name, fs.Arg(0)), Password: password, Role: role})
 	if err == nil {
 		fmt.Printf("Created %s (%s). Sign in at APP_ORIGIN/projects/.\n", u.Username, u.PlatformRole)
+	}
+	return err
+}
+
+// seed loads the demo projects and, with --demo-password, the demo cast.
+func seed(ctx context.Context, cfg config, st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("seed", flag.ContinueOnError)
+	demoPassword := fs.String("demo-password", "", "also create the demo cast of clients, managers and tradespeople, all with this password")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: fieldline seed [--demo-password <password>]")
+	}
+	if *demoPassword != "" {
+		if err := auth.ValidatePassword(*demoPassword); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(cfg.filesDir, 0o750); err != nil {
+		return err
+	}
+	summary, err := st.SeedDemo(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println(summary)
+	if *demoPassword == "" {
+		return nil
+	}
+	summary, err = st.SeedCast(ctx, *demoPassword)
+	if err == nil {
+		fmt.Println(summary)
 	}
 	return err
 }

@@ -66,9 +66,11 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 	day := func(offset int) string { return time.Now().AddDate(0, 0, offset).Format("2006-01-02") }
 	stamp := func(offset int) string { return db.Time(time.Now().AddDate(0, 0, offset)) }
 	var owner string
+	var stale []string // the last run's files, removed once their rows are gone
 	err := s.db.Tx(ctx, func(tx db.Tx) error {
-		users, err := list(ctx, tx, scanPair, `SELECT id, username FROM users WHERE disabled_at IS NULL
-			ORDER BY platform_role = 'superadmin' DESC, created_at, id`)
+		// The demo cast (SeedCast) has its own projects; it never fills these.
+		users, err := list(ctx, tx, scanPair, `SELECT id, username FROM users WHERE disabled_at IS NULL AND email NOT LIKE ?
+			ORDER BY platform_role = 'superadmin' DESC, created_at, id`, "%@"+castDomain)
 		if err != nil {
 			return err
 		}
@@ -109,6 +111,11 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		}
 
 		for _, name := range demoProjects {
+			files, err := list(ctx, tx, scanString, `SELECT a.id FROM attachments a JOIN projects p ON p.id = a.project_id WHERE p.name = ? AND p.workspace_id = ?`, name, workspaceID)
+			if err != nil {
+				return err
+			}
+			stale = append(stale, files...)
 			if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE name = ? AND workspace_id = ?`, name, workspaceID); err != nil {
 				return err
 			}
@@ -278,19 +285,11 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 		// project renamed since then keeps its slot, so the seed pays for any
 		// project the slots no longer cover.
 		exec(`UPDATE workspaces SET slots_used = greatest(slots_used, (SELECT count(*) FROM projects WHERE workspace_id = ?)) WHERE id = ?`, workspaceID, workspaceID)
+		if err == nil {
+			err = coverSlots(ctx, tx, workspaceID, demoWorkspace)
+		}
 		if err != nil {
 			return err
-		}
-		topUp := `INSERT INTO payments (id, workspace_id, currency, method, note, slots, storage_bytes, received_on, created_at)
-			SELECT ?, w.id, 'INR', 'comp', 'Demo data', w.slots_used - paid.slots, 0, ?, ? FROM workspaces w,
-				(SELECT coalesce(sum(slots), 0) AS slots FROM payments WHERE workspace_id = ?) paid
-			WHERE w.id = ? AND w.slots_used > paid.slots`
-		if paid, err := changed(tx.ExecContext(ctx, topUp, db.NewID(), day(0), db.Now(), workspaceID, workspaceID)); err != nil {
-			return err
-		} else if paid {
-			if err := auditWorkspace(ctx, tx, "", workspaceID, "payment.record", "Recorded a comp payment for workspace %q to cover the demo projects", demoWorkspace); err != nil {
-				return err
-			}
 		}
 
 		// Roll deadlines up from children, exactly as edits do.
@@ -305,5 +304,20 @@ func (s *Store) SeedDemo(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	s.removeFiles(stale)
 	return fmt.Sprintf("Seeded %d demo projects in %q, owned by %q.", len(demoProjects), demoWorkspace, owner), nil
+}
+
+// coverSlots records a comp payment for any project the workspace's paid
+// slots no longer cover, after a seed counted its projects in slots_used.
+func coverSlots(ctx context.Context, tx db.Tx, workspaceID, name string) error {
+	topUp := `INSERT INTO payments (id, workspace_id, currency, method, note, slots, storage_bytes, received_on, created_at)
+		SELECT ?, w.id, 'INR', 'comp', 'Demo data', w.slots_used - paid.slots, 0, ?, ? FROM workspaces w,
+			(SELECT coalesce(sum(slots), 0) AS slots FROM payments WHERE workspace_id = ?) paid
+		WHERE w.id = ? AND w.slots_used > paid.slots`
+	paid, err := changed(tx.ExecContext(ctx, topUp, db.NewID(), time.Now().Format("2006-01-02"), db.Now(), workspaceID, workspaceID))
+	if err != nil || !paid {
+		return err
+	}
+	return auditWorkspace(ctx, tx, "", workspaceID, "payment.record", "Recorded a comp payment for workspace %q to cover the demo projects", name)
 }

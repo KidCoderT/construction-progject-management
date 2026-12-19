@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"fieldline/internal/db"
 	"fieldline/internal/store"
 	"fieldline/internal/telegram"
 )
@@ -590,6 +592,261 @@ func TestSeedDemoWorkspace(t *testing.T) {
 		bought, used, _, _ = usage(h, ws)
 		check(t, bought == 5 && used == 5, "a third run pays nothing more: %d paid, %d used", bought, used)
 	})
+}
+
+// TestSeedCast: `fieldline seed --demo-password` adds a cast of clients, a
+// site manager and tradespeople, with their workspaces, payments and work,
+// in states the app itself could have produced.
+func TestSeedCast(t *testing.T) {
+	ctx := context.Background()
+	cast := []string{"anita", "vikram", "ravi", "imran", "joseph", "sunita", "deepak", "farah"}
+	castList := "'" + strings.Join(cast, "','") + "'"
+	seed := func(h *harness) {
+		h.t.Helper()
+		if _, err := h.store.SeedDemo(ctx); err != nil {
+			h.t.Fatal(err)
+		}
+		if _, err := h.store.SeedCast(ctx, password); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	count := func(h *harness, query string, args ...any) (n int64) {
+		h.t.Helper()
+		if err := h.db.R.QueryRow(query, args...).Scan(&n); err != nil {
+			h.t.Fatalf("%s: %v", query, err)
+		}
+		return n
+	}
+	column := func(h *harness, query string, args ...any) []string {
+		h.t.Helper()
+		rows, err := h.db.R.Query(query, args...)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		defer rows.Close()
+		out := []string{}
+		for rows.Next() {
+			var s string
+			rows.Scan(&s)
+			out = append(out, s)
+		}
+		return out
+	}
+
+	t.Run("without the flag nothing of the cast is created", func(t *testing.T) {
+		h := newHarness(t)
+		h.root()
+		if _, err := h.store.SeedDemo(ctx); err != nil {
+			t.Fatal(err)
+		}
+		users := count(h, `SELECT count(*) FROM users WHERE email LIKE '%@demo.fieldline.test' OR username IN (`+castList+`)`)
+		workspaces := count(h, `SELECT count(*) FROM workspaces WHERE name IN ('Rao Constructions', 'Shah Builders')`)
+		check(t, users == 0 && workspaces == 0, "cast without the flag: %d accounts, %d workspaces", users, workspaces)
+	})
+
+	t.Run("an unrelated account's workspace of the same name is left alone", func(t *testing.T) {
+		h := newHarness(t)
+		h.root()
+		client := h.newPerson(store.Member)
+		ws := h.workspace(client.Email, "Rao Constructions", 1, gb)
+		mine := h.project(client, "Rao Residence, Whitefield", nil)
+		seed(h)
+		seed(h)
+		projects := count(h, `SELECT count(*) FROM projects WHERE workspace_id = ?`, ws)
+		survived := count(h, `SELECT count(*) FROM projects WHERE id = ? AND primary_owner_id = ?`, mine, client.ID)
+		payments := count(h, `SELECT count(*) FROM payments WHERE workspace_id = ?`, ws)
+		named := count(h, `SELECT count(*) FROM workspaces WHERE name = 'Rao Constructions'`)
+		bought, used, _, _ := usage(h, ws)
+		check(t, projects == 1 && survived == 1 && payments == 1 && bought == 1 && used == 1 && named == 2,
+			"client's workspace: %d projects, survived %d, %d payments, %d paid, %d used, %d named alike", projects, survived, payments, bought, used, named)
+	})
+
+	h := newHarness(t)
+	h.root()
+	seed(h)
+	tables := []string{"users", "workspaces", "payments", "projects", "project_memberships", "milestones", "tasks", "subtasks",
+		"task_assignments", "milestone_assignments", "pending_task_assignments", "pending_milestone_assignments", "invitations",
+		"notes", "attachments", "task_dependencies", "task_events", "audit_log"}
+	counts := func() map[string]int64 {
+		out := map[string]int64{}
+		for _, table := range tables {
+			out[table] = count(h, `SELECT count(*) FROM `+table)
+		}
+		return out
+	}
+	first, files := counts(), h.filesOnDisk()
+	seed(h)
+	t.Run("a second run changes no row counts", func(t *testing.T) {
+		second := counts()
+		for _, table := range tables {
+			check(t, first[table] == second[table], "%s: %d rows, then %d", table, first[table], second[table])
+		}
+		check(t, h.filesOnDisk() == files && files > 0, "files on disk: %d, then %d", files, h.filesOnDisk())
+		check(t, first["users"] == 1+int64(len(cast)), "accounts: %d", first["users"])
+	})
+	quiet := func(t *testing.T) {
+		t.Helper()
+		check(t, len(h.notices) == 0 && len(h.mail) == 0, "the seed emitted %d notices and %d emails", len(h.notices), len(h.mail))
+	}
+	t.Run("no notice or email", quiet)
+
+	cookies := map[string]string{}
+	for _, username := range cast {
+		cookies[username] = h.signIn(username)
+	}
+	userID := func(username string) string { return column(h, `SELECT id FROM users WHERE username = ?`, username)[0] }
+	projectID := func(name string) string { return column(h, `SELECT id FROM projects WHERE name = ?`, name)[0] }
+
+	t.Run("deepak works for both clients and sees only his projects", func(t *testing.T) {
+		ws := h.expect(200, "GET", "/workspace", nil, cookies["deepak"]).body
+		var names []string
+		for _, w := range list(ws, "workspaces") {
+			names = append(names, str(w, "name"))
+		}
+		check(t, sameSet(names, []string{"Rao Constructions", "Shah Builders"}), "deepak's workspaces: %v", names)
+		his := column(h, `SELECT project_id FROM project_memberships WHERE user_id = ?`, userID("deepak"))
+		check(t, len(his) == 2 && sameSet(idsOf(ws, "projects"), his), "deepak's projects: %v, member of %v", idsOf(ws, "projects"), his)
+	})
+
+	t.Run("a member who sees only their part gets only their tasks", func(t *testing.T) {
+		p, deepak := projectID("Rao Residence, Whitefield"), userID("deepak")
+		want := column(h, `SELECT t.id FROM tasks t WHERE t.project_id = ? AND (
+			EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = ?)
+			OR EXISTS (SELECT 1 FROM milestone_assignments a WHERE a.milestone_id = t.milestone_id AND a.user_id = ?)
+			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = ?))`, p, deepak, deepak, deepak)
+		ws := h.expect(200, "GET", "/workspace", nil, cookies["deepak"]).body
+		var got []string
+		var blockwork any
+		for _, task := range list(ws, "tasks") {
+			if str(task, "projectId") == p {
+				got = append(got, str(task, "id"))
+			}
+			if str(task, "name") == "Blockwork, ground floor" {
+				blockwork = task
+			}
+		}
+		total := count(h, `SELECT count(*) FROM tasks WHERE project_id = ?`, p)
+		check(t, len(want) > 0 && int64(len(want)) < total && sameSet(got, want), "deepak's tasks: got %d, want %d of %d", len(got), len(want), total)
+		// Held through his subtask only: he updates it and sees only that subtask.
+		var subs int
+		for _, s := range list(ws, "subtasks") {
+			if str(s, "taskId") == str(blockwork, "id") {
+				subs++
+			}
+		}
+		check(t, str(blockwork, "access") == "update" && subs == 1, "blockwork: access %q, %d subtasks", str(blockwork, "access"), subs)
+	})
+
+	t.Run("sunita has an open invitation waiting", func(t *testing.T) {
+		invs := list(h.expect(200, "GET", "/invitations/mine", nil, cookies["sunita"]).body, "invitations")
+		check(t, len(invs) == 1 && str(invs[0], "projectName") == "Andheri Apartment Renovation", "sunita's invitations: %v", invs)
+		pending := count(h, `SELECT count(*) FROM invitations i WHERE i.accepted_at IS NULL AND i.revoked_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
+			AND EXISTS (SELECT 1 FROM subtasks s WHERE s.owner_assignee_id = i.assignee_id)
+			AND EXISTS (SELECT 1 FROM pending_task_assignments a WHERE a.project_id = i.project_id AND a.email = i.email)`)
+		check(t, pending == 1, "invitations to an address with no account, holding work: %d", pending)
+	})
+
+	t.Run("slots and storage add up", func(t *testing.T) {
+		for _, w := range []struct {
+			name, owner            string
+			slots, used, storageGB int64
+			payments               string
+		}{{"Rao Constructions", "anita", 2, 2, 5, "bank,bank"}, {"Shah Builders", "vikram", 3, 1, 3, "comp,upi"}} {
+			ws := column(h, `SELECT id FROM workspaces WHERE name = ? AND owner_user_id = ?`, w.name, userID(w.owner))
+			check(t, len(ws) == 1, "%s: %d workspaces", w.name, len(ws))
+			bought, used, storage, stored := usage(h, ws[0])
+			projects := count(h, `SELECT count(*) FROM projects WHERE workspace_id = ?`, ws[0])
+			methods := strings.Join(column(h, `SELECT method FROM payments WHERE workspace_id = ? ORDER BY method`, ws[0]), ",")
+			days := count(h, `SELECT count(DISTINCT received_on) FROM payments WHERE workspace_id = ?`, ws[0])
+			check(t, bought == w.slots && used == w.used && projects == used && storage == w.storageGB*gb && stored > 0 && stored < storage && methods == w.payments && days == 2,
+				"%s: %d paid, %d used, %d projects, %d of %d bytes, payments %s on %d days", w.name, bought, used, projects, stored, storage, methods, days)
+		}
+	})
+
+	t.Run("the data obeys the app's rules", func(t *testing.T) {
+		const member = `EXISTS (SELECT 1 FROM project_memberships m WHERE m.project_id = %[1]s.project_id AND m.user_id = %[1]s.%[2]s)`
+		const openInvite = `EXISTS (SELECT 1 FROM invitations i WHERE i.project_id = %[1]s.project_id AND i.%[2]s = %[1]s.%[3]s AND i.accepted_at IS NULL AND i.revoked_at IS NULL)`
+		const latest = `(SELECT e.new FROM task_events e WHERE e.task_id = t.id AND e.kind = '%s' ORDER BY e.at DESC, e.id DESC LIMIT 1)`
+		for what, query := range map[string]string{
+			"completed_at set exactly for Done tasks": `SELECT count(*) FROM tasks WHERE (status = 'Done') <> (completed_at IS NOT NULL)`,
+			"primary owner is the workspace owner, an owner member": `SELECT count(*) FROM projects p JOIN workspaces w ON w.id = p.workspace_id
+				WHERE p.primary_owner_id IS DISTINCT FROM w.owner_user_id
+				OR NOT EXISTS (SELECT 1 FROM project_memberships m WHERE m.project_id = p.id AND m.user_id = p.primary_owner_id AND m.role = 'owner')`,
+			"lead is an owner": `SELECT count(*) FROM projects p WHERE p.lead_user_id IS NOT NULL
+				AND NOT EXISTS (SELECT 1 FROM project_memberships m WHERE m.project_id = p.id AND m.user_id = p.lead_user_id AND m.role = 'owner')`,
+			"task due rolls up from subtasks":   `SELECT count(*) FROM tasks t WHERE t.due <> coalesce((SELECT max(s.due) FROM subtasks s WHERE s.task_id = t.id), t.due)`,
+			"milestone due rolls up from tasks": `SELECT count(*) FROM milestones m WHERE m.due <> coalesce((SELECT max(t.due) FROM tasks t WHERE t.milestone_id = m.id), m.due)`,
+			// SeedDemo's City Library has a Complete milestone with a Blocked task.
+			"a Complete milestone holds only Done tasks": `SELECT count(*) FROM milestones m JOIN projects p ON p.id = m.project_id
+				JOIN workspaces w ON w.id = p.workspace_id WHERE w.name <> 'Demo workspace' AND m.status = 'Complete'
+				AND EXISTS (SELECT 1 FROM tasks t WHERE t.milestone_id = m.id AND t.status <> 'Done')`,
+			"task assignees are members":      fmt.Sprintf(`SELECT count(*) FROM task_assignments a WHERE NOT `+member, "a", "user_id"),
+			"milestone assignees are members": fmt.Sprintf(`SELECT count(*) FROM milestone_assignments a WHERE NOT `+member, "a", "user_id"),
+			"subtask owners are members or invited": fmt.Sprintf(`SELECT count(*) FROM subtasks s WHERE s.owner_assignee_id IS NOT NULL
+				AND NOT `+fmt.Sprintf(member, "s", "owner_assignee_id")+` AND NOT `+openInvite, "s", "assignee_id", "owner_assignee_id"),
+			"pending task work has an open invitation":      fmt.Sprintf(`SELECT count(*) FROM pending_task_assignments a WHERE NOT `+openInvite, "a", "email", "email"),
+			"pending milestone work has an open invitation": fmt.Sprintf(`SELECT count(*) FROM pending_milestone_assignments a WHERE NOT `+openInvite, "a", "email", "email"),
+			"notes are by people who work on the task": `SELECT count(*) FROM notes n JOIN tasks t ON t.id = n.parent_id WHERE NOT EXISTS (
+				SELECT 1 FROM project_memberships m WHERE m.project_id = n.project_id AND m.user_id = n.author_user_id AND (m.role IN ('owner', 'manager')
+				OR EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = t.id AND a.user_id = m.user_id)
+				OR EXISTS (SELECT 1 FROM milestone_assignments a WHERE a.milestone_id = t.milestone_id AND a.user_id = m.user_id)
+				OR EXISTS (SELECT 1 FROM subtasks s WHERE s.task_id = t.id AND s.owner_assignee_id = m.user_id)))`,
+			"history ends at each task's status":   `SELECT count(*) FROM tasks t WHERE ` + fmt.Sprintf(latest, "status") + ` <> t.status`,
+			"history ends at each task's due date": `SELECT count(*) FROM tasks t WHERE ` + fmt.Sprintf(latest, "due") + ` <> t.due`,
+			"a Done event is stamped completed_at": `SELECT count(*) FROM task_events e JOIN tasks t ON t.id = e.task_id WHERE e.kind = 'status' AND e.new = 'Done' AND e.at <> t.completed_at`,
+			"history is by members of the project": fmt.Sprintf(`SELECT count(*) FROM task_events e WHERE NOT `+member, "e", "user_id"),
+		} {
+			check(t, count(h, query) == 0, "%s: %d rows break it", what, count(h, query))
+		}
+		now, weeks := db.Time(time.Now()), db.Time(time.Now().AddDate(0, 0, -22))
+		today := time.Now().Format("2006-01-02")
+		yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+		check(t, count(h, `SELECT count(*) FROM task_events WHERE at > ? OR at < ?`, now, weeks) == 0, "history outside the last three weeks")
+		for _, c := range []struct {
+			what  string
+			least int64
+			n     int64
+		}{
+			{"status changes", 20, count(h, `SELECT count(*) FROM task_events WHERE kind = 'status'`)},
+			{"due date changes", 3, count(h, `SELECT count(*) FROM task_events WHERE kind = 'due'`)},
+			{"changes from Telegram", 3, count(h, `SELECT count(*) FROM task_events WHERE via = 'telegram'`)},
+			{"tasks done yesterday", 1, count(h, `SELECT count(*) FROM tasks WHERE status = 'Done' AND due = ?`, yesterday)},
+			{"tasks due today", 1, count(h, `SELECT count(*) FROM tasks WHERE status <> 'Done' AND due = ?`, today)},
+			{"overdue tasks", 3, count(h, `SELECT count(*) FROM tasks WHERE status <> 'Done' AND due < ?`, today)},
+			{"tasks waiting on a predecessor", 5, count(h, `SELECT count(*) FROM task_dependencies d JOIN tasks p ON p.id = d.predecessor_task_id WHERE p.status <> 'Done'`)},
+			{"assigned milestones", 3, count(h, `SELECT count(*) FROM milestone_assignments`)},
+			{"switch pairs among members", 4, count(h, `SELECT count(*) FROM (SELECT DISTINCT sees_all, plans FROM project_memberships WHERE role = 'member') x`)},
+		} {
+			check(t, c.n >= c.least, "%s: %d, want at least %d", c.what, c.n, c.least)
+		}
+	})
+
+	t.Run("every persona's screens open", func(t *testing.T) {
+		for _, username := range cast {
+			for _, path := range []string{"/workspace", "/workspace?archived=1"} {
+				projects := list(h.expect(200, "GET", path, nil, cookies[username]).body, "projects")
+				check(t, len(projects) > 0, "%s %s: no projects", username, path)
+			}
+		}
+		for _, client := range []string{"anita", "vikram"} {
+			h.expect(200, "GET", "/admin/workspaces", nil, cookies[client])
+			h.expect(200, "GET", "/admin/audit", nil, cookies[client])
+		}
+		// A co-owner owns no workspace, so the admin panel isn't his.
+		h.expect(404, "GET", "/admin/workspaces", nil, cookies["ravi"])
+		h.expect(404, "GET", "/admin/audit", nil, cookies["ravi"])
+		for _, p := range column(h, `SELECT project_id FROM project_memberships WHERE user_id = ?`, userID("ravi")) {
+			h.expect(200, "GET", "/projects/"+p+"/members", nil, cookies["ravi"])
+		}
+		var names []string
+		for _, w := range list(h.expect(200, "GET", "/system/workspaces", nil, h.root()).body, "workspaces") {
+			names = append(names, str(w, "name"))
+		}
+		check(t, slices.Contains(names, "Rao Constructions") && slices.Contains(names, "Shah Builders"), "System workspaces: %v", names)
+	})
+
+	t.Run("still no notice or email", quiet)
 }
 
 // TestUploadPrecheck: before bytes are read, an upload is refused only when
