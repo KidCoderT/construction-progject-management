@@ -4,7 +4,7 @@ import './subtasks.css';
 import './auth.css';
 import { api } from './api.js';
 import { hideAuthScreen, showAuthScreen } from './auth-ui.js';
-import { leaveAdmin, renderAdmin, usageBar } from './admin.js';
+import { leaveAdmin, renderAdmin, storageBar } from './admin.js';
 import { leaveSystem, renderSystem } from './system.js';
 import { shrinkImage } from './photo.js';
 
@@ -99,9 +99,20 @@ import { shrinkImage } from './photo.js';
   // A workspace owner creates projects against the slots their payments bought.
   const ownedWorkspaces = () => data.workspaces.filter((workspace) => workspace.owned);
   const slotsLeft = (workspace) => workspace.slotsBought - workspace.slotsUsed;
-  const canCreateProjects = () => ownedWorkspaces().some((workspace) => slotsLeft(workspace) > 0);
-  const NO_SLOT = 'Every paid project is in use. Another project needs a payment: contact us to add one.';
-  const NO_WORKSPACE = 'Contact us to get your own workspace';
+  // Where people reach us for another project or their own workspace. Change it here only.
+  const CONTACT_US = { email: 'hello@fieldline.example', phone: '+91 90000 00000' };
+  // Everybody gets the New project button; whoever can't create one is told why and how to reach us.
+  const newProjectButton = (workspaceId = '') => `<button type="button" class="button primary" data-new-project="${escapeHtml(workspaceId || 'any')}">＋ New project</button>`;
+  function showContact() {
+    $('#contactReason').textContent = ownedWorkspaces().length
+      ? 'Every project you have paid for is in use. To add another project, message or call us.'
+      : 'Projects live in a workspace. To get your own workspace, message or call us.';
+    $('#contactEmail').href = `mailto:${CONTACT_US.email}`;
+    $('#contactEmail').textContent = `Email ${CONTACT_US.email}`;
+    $('#contactPhone').href = `tel:${CONTACT_US.phone.replace(/[^+\d]/g, '')}`;
+    $('#contactPhone').textContent = `Call ${CONTACT_US.phone}`;
+    $('#contactDialog').showModal();
+  }
   // Only owners change managers and owners, or cancel their invitations.
   const needsOwner = (role) => role === 'manager' || role === 'owner';
 
@@ -125,6 +136,8 @@ import { shrinkImage } from './photo.js';
     leaveSystem();
     $('#myInvitations').hidden = true;
     $('#myInvitations').innerHTML = '';
+    $('#telegramCard').hidden = true;
+    telegramStatus = null;
     document.querySelectorAll('dialog').forEach((dialog) => {
       if (dialog.open) dialog.close();
       dialog.querySelectorAll('form').forEach((form) => form.reset());
@@ -264,7 +277,7 @@ import { shrinkImage } from './photo.js';
   function renderNavigation() {
     // Workspaces can change on any refresh, so these follow the data.
     const owner = ownedWorkspaces().length > 0;
-    $('#newProjectButton').hidden = $('#addProjectNav').hidden = !owner;
+    renderTelegramCard();
     $('#adminNav').hidden = !owner && currentUser?.platformRole !== 'superadmin';
     $('#systemNav').hidden = currentUser?.platformRole !== 'superadmin';
     $('#projectCount').textContent = data.projects.length;
@@ -323,7 +336,7 @@ import { shrinkImage } from './photo.js';
   }
 
   // The owner's numbers for one workspace, and where a new project starts.
-  const workspaceUsage = (workspace) => `<div class="panel workspace-usage">${usageBar(workspace)}<div class="usage-action">${slotsLeft(workspace) > 0 ? `<button type="button" class="button primary" data-new-project="${escapeHtml(workspace.id)}">＋ New project</button>` : `<p class="muted">${NO_SLOT}</p>`}</div></div>`;
+  const workspaceUsage = (workspace) => `<div class="panel workspace-usage">${storageBar(workspace)}<div class="usage-action">${newProjectButton(workspace.id)}</div></div>`;
 
   function renderOverview() {
     const hasPartProjects = data.projects.some((project) => !seesAll(project.id));
@@ -346,8 +359,8 @@ import { shrinkImage } from './photo.js';
       .filter((group) => group.workspace.owned || group.projects.length);
     const workspaceSections = groups.map(({ workspace, projects }) => `<div class="workspace-group"><div class="section-heading"><h3>${escapeHtml(workspace.name)}</h3><span>${workspace.owned ? 'Your workspace · ' : ''}${projects.length} ${projects.length === 1 ? 'project' : 'projects'}</span></div>
       ${workspace.owned ? workspaceUsage(workspace) : ''}
-      <div class="panel table-wrap">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>${slotsLeft(workspace) > 0 ? 'Create your first project to start tracking work.' : ''}</div>`}</div></div>`).join('');
-    const noWorkspace = ownedWorkspaces().length ? '' : `<p class="contact-note">${NO_WORKSPACE}</p>`;
+      <div class="panel table-wrap">${projects.length ? projectTable(projects) : `<div class="empty"><strong>No projects yet</strong>Create your first project to start tracking work.</div>`}</div></div>`).join('');
+    const noWorkspace = ownedWorkspaces().length ? '' : `<div class="usage-action new-project-row">${newProjectButton()}</div>`;
     $('#view').innerHTML = `<div class="content">
       <div class="page-title-row"><div><p class="eyebrow">Site overview</p><h1>Good ${new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'}.</h1><p class="subhead">A clear view of your active work and upcoming dates.</p></div></div>
       <section class="overview-intro"><div class="intro-copy"><p class="eyebrow">Current workload</p><h2>${hasPartProjects ? `${data.projects.length} projects in your workspace` : `${active} active ${active === 1 ? 'project' : 'projects'} across your sites`}</h2><p>${hasPartProjects ? 'Track the work available to you and keep upcoming dates in view.' : 'Keep deadlines visible, resolve blocked work, and track each project from planning through completion.'}</p></div><div class="intro-right"><div><strong>${open.length}</strong><span>open tasks to move forward</span></div></div></section>
@@ -491,8 +504,10 @@ import { shrinkImage } from './photo.js';
 
   async function openDialog(type, item = null, workspaceId = null) {
     const projectId = item?.projectId || selectedProjectId;
-    if (type === 'project' && !item && !ownedWorkspaces().length) return;
-    if (type === 'project' && !item && !canCreateProjects()) { toast(NO_SLOT); return; }
+    if (type === 'project' && !item) {
+      const target = ownedWorkspaces().find((workspace) => workspace.id === workspaceId);
+      if (!(target ? slotsLeft(target) > 0 : ownedWorkspaces().some((workspace) => slotsLeft(workspace) > 0))) return showContact();
+    }
     if (type === 'project' && item && !can(item.id, 'project')) return;
     if (type === 'milestone' && !can(projectId, 'milestones')) return;
     if (type === 'task' && !(item ? canEdit(item) : canAddTask(projectId))) return;
@@ -803,7 +818,7 @@ import { shrinkImage } from './photo.js';
       }
       return openDialog(target.dataset.add);
     }
-    if (target.dataset.newProject) return openDialog('project', null, target.dataset.newProject);
+    if (target.dataset.newProject) return openDialog('project', null, target.dataset.newProject === 'any' ? null : target.dataset.newProject);
     if (target.dataset.manageMembers) return openMembersDialog(target.dataset.manageMembers);
     if (target.dataset.editProject) return openDialog('project', data.projects.find((item) => item.id === target.dataset.editProject));
     if (target.dataset.editTask) return openDialog('task', data.tasks.find((item) => item.id === target.dataset.editTask));
@@ -1172,15 +1187,31 @@ import { shrinkImage } from './photo.js';
     telegram.textContent = $('#telegramButton').textContent;
     $('#accountDialog').showModal();
   });
-  $('#newProjectButton').addEventListener('click', () => openDialog('project'));
-  $('#addProjectNav').addEventListener('click', () => openDialog('project'));
   // Telegram: the link opens the bot with a one-time code; tapping Start links
   // the chat. The dialog polls until the server sees the link.
   let telegramPoll = null;
   const stopTelegramPoll = () => { clearInterval(telegramPoll); telegramPoll = null; };
+  // A card on My work and the overview offers Telegram until it is connected or
+  // dismissed on this device; the top bar and the Account sheet always offer it.
+  const TELEGRAM_CARD_KEY = 'fieldline.telegramCardDismissed';
+  let telegramStatus = null;
+  function renderTelegramCard() {
+    let dismissed = false;
+    try { dismissed = localStorage.getItem(TELEGRAM_CARD_KEY) === '1'; } catch { /* storage blocked: keep offering */ }
+    $('#telegramCard').hidden = !currentUser || !telegramStatus?.enabled || telegramStatus.connected || dismissed || !(portal === 'work' || (!portal && !selectedProjectId));
+  }
+  $('#telegramCardConnect').addEventListener('click', () => $('#telegramButton').click());
+  $('#telegramCardDismiss').addEventListener('click', () => {
+    try { localStorage.setItem(TELEGRAM_CARD_KEY, '1'); } catch { /* storage blocked */ }
+    renderTelegramCard();
+  });
   function renderTelegram(status, link) {
+    telegramStatus = status;
+    renderTelegramCard();
     $('#telegramButton').hidden = !status.enabled;
-    $('#telegramButton').textContent = status.connected ? 'Telegram ✓' : 'Connect Telegram';
+    $('#telegramButton').textContent = status.connected ? 'Telegram connected ✓' : 'Connect Telegram';
+    $('#telegramButton').classList.toggle('outline', !status.connected);
+    $('#telegramButton').classList.toggle('subtle', status.connected);
     $('#telegramUnlinkButton').hidden = !status.connected;
     if (status.connected) {
       $('#telegramBody').innerHTML = '<p class="subhead">Connected. You get a Telegram message when a task you can see is finished, a milestone is completed, or you are assigned work.</p>';

@@ -28,11 +28,12 @@ export function paymentList(payments) {
   return `<div class="payment-list">${[...payments].reverse().map((payment) => `<div class="payment-row"><div><strong>${escapeHtml(money(payment.amountMinor, payment.currency))}</strong><span>${escapeHtml(payment.receivedOn)} · ${escapeHtml(methodNames[payment.method] ?? payment.method)}${payment.reference ? ` · ${escapeHtml(payment.reference)}` : ''}</span>${payment.note ? `<span>${escapeHtml(payment.note)}</span>` : ''}${payment.recordedBy ? `<span>Recorded by ${escapeHtml(payment.recordedBy)}</span>` : ''}</div><div class="payment-grant">${payment.slots ? `<span>${escapeHtml(signed(payment.slots, `${payment.slots} ${Math.abs(payment.slots) === 1 ? 'project' : 'projects'}`))}</span>` : ''}${payment.storageBytes ? `<span>${escapeHtml(signed(payment.storageBytes, formatBytes(payment.storageBytes)))}</span>` : ''}</div></div>`).join('')}</div>`;
 }
 
-// usageBar shows a workspace's projects left and storage used.
-export function usageBar(workspace) {
+// usageBar shows a workspace's projects left and storage used; storageBar only the storage.
+export const usageBar = (workspace) => `<div class="usage-slots"><strong>${Math.max(0, workspace.slotsBought - workspace.slotsUsed)}</strong> of ${workspace.slotsBought} paid projects left · ${workspace.slotsUsed} used</div>${storageBar(workspace)}`;
+export function storageBar(workspace) {
   const percent = workspace.storageBytes > 0 ? Math.min(100, Math.round((workspace.storageUsed / workspace.storageBytes) * 100)) : 100;
   const full = workspace.storageUsed >= workspace.storageBytes;
-  return `<div class="usage-slots"><strong>${Math.max(0, workspace.slotsBought - workspace.slotsUsed)}</strong> of ${workspace.slotsBought} paid projects left · ${workspace.slotsUsed} used</div><div class="usage-storage"><div class="progress${full ? ' full' : ''}" role="progressbar" aria-label="Storage used" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100"><i style="width:${percent}%"></i></div><span>${full ? '<strong>Storage is full.</strong> ' : ''}${escapeHtml(formatBytes(workspace.storageUsed))} of ${escapeHtml(formatBytes(workspace.storageBytes))} storage used</span></div>`;
+  return `<div class="usage-storage"><div class="progress${full ? ' full' : ''}" role="progressbar" aria-label="Storage used" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100"><i style="width:${percent}%"></i></div><span>${full ? '<strong>Storage is full.</strong> ' : ''}${escapeHtml(formatBytes(workspace.storageUsed))} of ${escapeHtml(formatBytes(workspace.storageBytes))} storage used</span></div>`;
 }
 
 export function auditTable(entries, projectNames, noActor = 'Command line') {
