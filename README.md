@@ -225,6 +225,35 @@ To upgrade:
 3. Run `./fieldline migrate`.
 4. Restart the service.
 
+### On Railway
+
+The `Dockerfile` builds the image and runs `fieldline migrate` before
+`fieldline serve` on every start.
+
+1. **Source.** Service → Settings → Source: the GitHub repository and the
+   `deploy` branch. Every push to that branch deploys.
+2. **Database.** Add a PostgreSQL service to the project. On the app service
+   set `DATABASE_URL` to the reference `${{Postgres.DATABASE_URL}}`.
+3. **Volume.** One volume mounted at `/data` (files are kept in `/data/files`).
+4. **Variables.** `APP_ORIGIN` is the public address with `https://` and no
+   trailing path. `GMAIL_ACCOUNT`, `APP_PASSWORD`, `TELEGRAM_BOT_TOKEN` and
+   `TELEGRAM_OPS_TOKEN` as in `.env`. `CLIENT_IP_HEADER=X-Real-IP`. Don't set
+   `HOST` or `FILES_DIR`; the image sets them.
+5. **Settings.** Builder: Dockerfile. Healthcheck path: `/health`. Restart on
+   failure. Set these in the dashboard: Railway stops reading `railway.json`
+   on 1 January 2027.
+6. **First account and demo data**, once, in the running container
+   (`railway ssh` from the Railway CLI):
+
+   ```sh
+   fieldline user create --superadmin --name "Your Name" your.username you@example.com
+   fieldline seed --demo-password '<a password for the demo accounts>'
+   fieldline telegram connect-ops   # optional: developer alerts; restart after
+   ```
+
+Only one running copy may use a Telegram bot token. Stop any local server
+that has the same `TELEGRAM_BOT_TOKEN` before the Railway service starts.
+
 ### nginx
 
 Proxy `/projects/` to the binary without replacing the existing `/` location:

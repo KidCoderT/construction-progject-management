@@ -290,18 +290,21 @@ real iPhone.
 Tejas does this step himself, once the local version is final. Nothing here
 is done from the development machine by anyone else.
 
-- [ ] Push the branch and point the Railway service at it.
+- [ ] Push the `deploy` branch and point the Railway service at it. The
+      steps are in the README under "On Railway".
 - [ ] Add a Postgres service to the Railway project and set `DATABASE_URL` on
       the app service. The server refuses to start without it.
 - [ ] Replace `railway.json` with dashboard settings. Railway stops reading it
       on 1 January 2027.
 - [ ] `APP_ORIGIN` with `https://`. The server refuses to start on an invalid
       origin.
-- [ ] A separate Telegram bot for local development. Two processes cannot poll
-      one bot token.
+- [ ] Railway uses the same Telegram bots as the local `.env` (decided 19
+      Dec). Two processes cannot poll one bot token, so stop the local server
+      while the Railway service runs.
 - [ ] Send one invitation email from the Railway service to confirm Gmail
       SMTP works there with the `.env` credentials.
-- [ ] Go 1.27.5 and Vite 8.4.4.
+- [x] Go 1.27.5 and Vite 8.4.4, on the `deploy` branch. `go.mod` asks for
+      1.27.5, so an older toolchain refuses to build.
 
 **Check.** The demo address serves the app on Postgres with seeded demo data.
 
